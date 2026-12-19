@@ -133,6 +133,8 @@ For managed operator access, delegated capabilities and record pagination on the
 python3 tests/operator_console.py target/debug/radix-server
 ```
 
+On each stack, expect `Restore rejected extra audit access and a missing invitation. Operator roles preserved.` The test checks two inconsistent copies before starting the service on a fresh restore. It signs in as a diagnostics-only viewer and an administrator, then checks that a disabled operator cannot sign in.
+
 To try managed operators in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console) and bootstrap a local administrator. Use **Operator management** to create separate operators and assign their capabilities. Use **My operator account** to enroll a Passkey with a trusted authenticator.
 
 ## Test TLS approval
