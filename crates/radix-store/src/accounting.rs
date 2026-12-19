@@ -89,9 +89,17 @@ impl Store {
                 let Some(order) = accepted else {
                     return Ok(());
                 };
-                if status == 2 {
-                    // Stop may precede Start. Retire only this grant, leaving
-                    // any different owner of the same NAS session untouched.
+                // A Stop or a newer grant's Start can arrive before this
+                // grant's first Start. Keep the superseded grant closed so
+                // it cannot be replayed or rebound to another session.
+                if status == 2
+                    || db
+                        .prepare_cached(
+                            "SELECT 1 FROM accounting_bindings
+                             WHERE nas_id=?1 AND acct_session_id=?2 AND accept_trace_id>?3",
+                        )?
+                        .exists(params![nas, session, order])?
+                {
                     return expect_one(db.execute(
                         "INSERT INTO accounting_bindings VALUES (?1,?2,?3,?4,unixepoch())",
                         params![grant, nas, session, order],
@@ -107,16 +115,6 @@ impl Store {
 }
 
 fn open(db: &Connection, nas: &str, session: &str, grant: &str, order: i64) -> Result<bool> {
-    // Compare durable acceptance order, never packet arrival or wall-clock time.
-    if db
-        .prepare_cached(
-            "SELECT 1 FROM accounting_bindings
-             WHERE nas_id=?1 AND acct_session_id=?2 AND accept_trace_id>=?3",
-        )?
-        .exists(params![nas, session, order])?
-    {
-        return Ok(false);
-    }
     let owner: Option<(String, bool)> = db
         .query_row(
             "SELECT s.grant_id,b.grant_id IS NOT NULL FROM online_sessions s
@@ -345,6 +343,10 @@ mod tests {
         for grant in ["old", "first", "next"] {
             record(&mut store, "a", grant, 1, 1, &a)?;
         }
+        // The first Start for "old" arrived after the replacement's Stop.
+        // It must no longer be usable for EAP replay or a different session.
+        assert!(!store.grant_valid("a", "old")?);
+        record(&mut store, "a", "old", 2, 1, &a)?;
         assert_eq!(owners(&store)?, ["other"]);
         Ok(())
     }

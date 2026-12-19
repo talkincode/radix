@@ -175,15 +175,24 @@ def dual_stack(binary, root):
         addresses(db, second, FIRST)
         owners(db, ("lab", first), ("other", second))
 
+        delayed = m1.authenticate(root, db, lab.V4, "TLS1.3")
         newer = m1.authenticate(root, db, lab.V4, "TLS1.3")
         replacement = request(START, newer, addresses=(ROTATED,))
         fail_then_retry(db, a, replacement, "INSERT ON session_addresses")
         owners(db, ("lab", newer), ("other", second))
         addresses(db, first, FIRST, PREFIX, ROTATED, V4_HOST, expired=True)
 
+        # The first Start for a superseded grant arrives after the new owner.
+        # Roll back and retry its retirement without disturbing the new owner.
+        fail_then_retry(db, a, request(START, delayed, addresses=(FIRST,)),
+                        "INSERT ON accounting_bindings")
+        owners(db, ("lab", newer), ("other", second))
+        addresses(db, delayed)
+
     # The replay cache is now empty. Ownership checks must survive restart.
     with lab.server(binary, root, **config) as db, accounting(lab.V4) as a, accounting(lab.V6) as b:
-        for packet in (request(STOP, first), request(START, first),
+        for packet in (request(START, delayed, session=b"another"),
+                       request(STOP, first), request(START, first),
                        request(INTERIM, first, addresses=(FIRST,)), request(STOP, second),
                        request(STOP, newer, second), request(STOP)):
             acknowledge(a, packet)

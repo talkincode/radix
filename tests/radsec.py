@@ -23,8 +23,7 @@ PORT = 18208
 NAS_SECRET = lab.KEY
 
 
-@contextmanager
-def service(binary, root, ips, mode, family=None, denied=False, mixed=False):
+def write_config(root, ips, mode, mixed):
     hosts = [f"[{ip}]" if ":" in ip else ip for ip in ips]
     # Pin the wrong-CA peer too, so pinning alone cannot pass that negative case.
     def pin(name):
@@ -63,6 +62,12 @@ key_file = "server.key"
 fragment_size = 300
 post_quantum = "preferred"
 """)
+    return config
+
+
+@contextmanager
+def service(binary, root, ips, mode, family=None, denied=False, mixed=False):
+    config = write_config(root, ips, mode, mixed)
     args = [binary, "--config", config]
     if family:
         args.extend(["--family", str(family)])
@@ -271,35 +276,73 @@ def exercise(binary, root, ips, mode, hybrid):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def bind_conflict(binary, root, ips):
+    # The preceding RadSec-only runs committed registrations without UDP sources.
+    def snapshot(db):
+        return (db.execute("SELECT id,enabled FROM nas_devices ORDER BY id").fetchall(),
+                db.execute("SELECT * FROM nas_endpoints ORDER BY rowid").fetchall())
+
+    config = write_config(root, ips, "preferred", mixed=True)
+    with closing(sqlite3.connect(root / "test.db")) as db:
+        before = snapshot(db)
+        assert before == ([("lab", 1), ("wrong-ca", 1)], [])
+        # Block only the last listener, after the server binds UDP and IPv4 TCP.
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            busy.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            busy.bind((lab.V6, PORT))
+            busy.listen(1)
+            failed = subprocess.run([binary, "--config", config], capture_output=True,
+                                    env=dict(os.environ, RADIX_TEST_SECRET=NAS_SECRET.decode()),
+                                    timeout=5)
+        assert failed.returncode == 1 and b'"ready"' not in failed.stderr
+        events = [json.loads(line) for line in failed.stderr.splitlines() if line.startswith(b"{")]
+        [failure] = [event for event in events if event["event"] == "bind_failed"]
+        assert failure["listener"] == f"[{lab.V6}]:{PORT}" and "in use" in failure["error"]
+        assert snapshot(db) == before
+
+
 def mixed_transports(binary, root):
     """One NAS may switch accounting transports, but cannot move in-flight EAP."""
     ips = [lab.V4, lab.V6]
+    bind_conflict(binary, root, ips)
     with service(binary, root, ips, "preferred", mixed=True), \
             closing(sqlite3.connect(root / "test.db")) as db, \
-            connection(binary, root, ips, "preferred", lab.V6) as stream, \
+            connection(binary, root, ips, "preferred", lab.V4) as stream4, \
+            connection(binary, root, ips, "preferred", lab.V6) as stream6, \
             m1.transport(lab.V4) as udp, m2.accounting(lab.V4) as acct:
-        nas = Nas(root, stream)
-        nas.run(nas.tls.do_handshake)
+        assert db.execute("""SELECT family FROM nas_endpoints WHERE nas_id='lab'
+                             AND transport='udp' AND enabled=1 ORDER BY family""").fetchall() == [
+            (4,), (6,)]
+        print("RadSec bind conflict, NAS snapshot rollback and restart passed")
+        nas4, nas6 = Nas(root, stream4), Nas(root, stream6)
+        nas4.run(nas4.tls.do_handshake)
+        nas6.run(nas6.tls.do_handshake)
         with m1.peer(root, "TLS1.3", m1.CLASSICAL, "b") as tls:
             start = m1.request(1, b"\x01anonymous", None, b"anonymous")
             _, attrs, eap = m1.verify(start, udp(start))
             payload = m1.Fragments(tls).respond(eap)
             with patch.object(lab, "KEY", b"radsec"):
                 other = m1.request(eap[1], payload, attrs[24][0], b"anonymous")
-                assert m1.verify(other, nas.send(other))[0] == 3
-                assert m1.decision(db) == "reject_state"
+                # First vary only the transport, then change address family too.
+                for family, nas in [(4, nas4), (6, nas6)]:
+                    assert m1.verify(other, nas.send(other))[0] == 3
+                    last = db.execute("""SELECT family,transport,decision FROM auth_traces
+                                         ORDER BY id DESC LIMIT 1""").fetchone()
+                    assert last == (family, "radsec", "reject_state")
             own = m1.request(eap[1], payload, attrs[24][0], b"anonymous")
             assert m1.verify(own, udp(own))[0] == 11
 
         grant = m1.authenticate(root, db, lab.V4, "TLS1.3", cert="b")
         m2.acknowledge(acct, m2.request(m2.START, grant))
         with patch.object(lab, "KEY", b"radsec"):
-            m2.acknowledge(nas.send, m2.request(m2.INTERIM, grant, addresses=(m2.ROTATED,)))
+            m2.acknowledge(nas6.send, m2.request(m2.INTERIM, grant, addresses=(m2.ROTATED,)))
             m2.owners(db, ("lab", grant))
             m2.addresses(db, grant, m2.ROTATED)
-            m2.acknowledge(nas.send, m2.request(m2.STOP, grant))
+            m2.acknowledge(nas6.send, m2.request(m2.STOP, grant))
             m2.owners(db)
-        nas.close()
+        nas4.close()
+        nas6.close()
     print("Mixed UDP and RadSec State isolation and accounting continuity passed")
 
 

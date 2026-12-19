@@ -41,3 +41,20 @@ jobs:
         run: python3 tests/m2.py target/debug/radix-server
       - name: M2 RadSec over mutual TLS (IPv4, IPv6, dual stack)
         run: python3 tests/radsec.py target/debug/radix-server
+
+  hybrid:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the server and check system TLS libraries
+        run: |
+          cargo build --locked --bin radix-server
+          pkg-config --atleast-version=3.5 openssl
+          /usr/bin/python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+      - name: Require hybrid EAP-TLS over UDP
+        run: /usr/bin/python3 tests/m1.py target/debug/radix-server --require-hybrid
+      - name: Require hybrid RadSec over TCP
+        run: /usr/bin/python3 tests/radsec.py target/debug/radix-server --require-hybrid
