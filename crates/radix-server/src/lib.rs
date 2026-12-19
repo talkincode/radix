@@ -1,0 +1,74 @@
+//! Shared application entry point. M0 performs offline diagnostics only.
+use radix_policy::{Credential, Deny, Enrollment, authorize};
+use radix_radius::{Code, Packet};
+use std::process::ExitCode;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Exercise framing and policy with synthetic fixtures, without network or disk I/O.
+fn self_check() -> bool {
+    let mut wire = [0; 20];
+    wire[0] = Code::AccessRequest as u8;
+    wire[3] = 20;
+    if Packet::decode(&wire).and_then(|p| p.encode()).as_deref() != Ok(wire.as_slice()) {
+        return false;
+    }
+    let fixture = |serial, vlan| Enrollment {
+        credential: Credential {
+            issuer_id: "demo",
+            serial,
+        },
+        user_enabled: true,
+        device_enabled: true,
+        revoked: false,
+        vlan: Some(vlan),
+    };
+    let mut a = fixture(&[1], 10);
+    let b = fixture(&[2], 20);
+    let before =
+        authorize(a.credential, Some(&a)) == Ok(10) && authorize(b.credential, Some(&b)) == Ok(20);
+    a.revoked = true;
+    before
+        && authorize(a.credential, Some(&a)) == Err(Deny::Revoked)
+        && authorize(b.credential, Some(&b)) == Ok(20)
+        && !radix_store::MIGRATION_001.is_empty()
+}
+
+/// Both binaries use this CLI. Fail before startup on a version mismatch.
+pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
+    if package_version != VERSION {
+        eprintln!("incompatible package {package_version} and core {VERSION}");
+        return ExitCode::FAILURE;
+    }
+    let mut args = std::env::args_os().skip(1);
+    let flag = args.next();
+    match (flag.as_deref().and_then(|v| v.to_str()), args.next()) {
+        (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
+        (Some("--help" | "-h"), None) => {
+            println!("Usage: {name} --version | --self-check\nOffline prototype. No listeners.")
+        }
+        (Some("--self-check"), None) => {
+            if !self_check() {
+                eprintln!("offline self-check failed");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "offline self-check passed: RADIUS framing, two-device policy, embedded schema"
+            );
+        }
+        _ => {
+            eprintln!("Usage: {name} --version | --self-check | --help");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mismatched_downstream_fails_before_startup() {
+        assert_eq!(run_cli("test", "incompatible"), ExitCode::FAILURE);
+    }
+}

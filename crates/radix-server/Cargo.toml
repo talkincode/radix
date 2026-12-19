@@ -1,0 +1,17 @@
+[package]
+name = "radix-server"
+description = "Radix network access gateway and downstream application entry point"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+radix-policy = { path = "../radix-policy" }
+radix-radius = { path = "../radix-radius" }
+radix-store = { path = "../radix-store" }
+
+[lints]
+workspace = true

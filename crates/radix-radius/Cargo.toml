@@ -1,0 +1,11 @@
+[package]
+name = "radix-radius"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Syntax-only RADIUS datagram codec for Radix"
+
+[lints]
+workspace = true
