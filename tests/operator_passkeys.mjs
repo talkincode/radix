@@ -150,6 +150,27 @@ async function layout(width, page) {
             `${page} fits the ${width}px viewport: ${JSON.stringify(dimensions)}`);
 }
 
+async function preferencesLayout(page, screenshot) {
+  const appearance = await inBrowser(() => {
+    const form = document.querySelector(".rx-preferences-panel");
+    form.parentElement.querySelector("summary").click();
+    const panel = form.getBoundingClientRect();
+    const controls = [...form.querySelectorAll("select, button")].map((control) => {
+      const bounds = control.getBoundingClientRect();
+      return { width: bounds.width, left: bounds.left, right: bounds.right };
+    });
+    return { width: innerWidth, left: panel.left, right: panel.right, panelWidth: panel.width, controls };
+  });
+  const { width, left, right, panelWidth, controls } = appearance;
+  assert.ok(panelWidth >= 186 && left >= 0 && right <= width,
+            `${page} preferences panel fits without shrinking: ${JSON.stringify(appearance)}`);
+  assert.equal(controls.length, 3);
+  assert.ok(controls.every((control) => control.width >= 156 && control.left >= left && control.right <= right),
+            `${page} preferences controls fit inside the panel: ${JSON.stringify(appearance)}`);
+  if (screenshot) await capture(screenshot);
+  await inBrowser(() => document.querySelector(".rx-preferences > summary").click());
+}
+
 async function capture(name) {
   if (!screenshots) return;
   await mkdir(screenshots, { recursive: true });
@@ -168,13 +189,21 @@ try {
   const label = "Fixture security key";
 
   await attach();
-  await viewport(1440, 1000, false);
+  await viewport(506, 532, false);
   await navigate(signIn, login);
   assert.ok(await inBrowser(() => isSecureContext && Boolean(window.PublicKeyCredential)));
+  await submit(preferences, { locale: "zh-CN", theme: "dark" });
+  await pageAt(signIn, 'html[lang="zh-CN"][data-theme="dark"]', "Chinese dark login");
+  await preferencesLayout("Chinese dark login at 506px", "compact-login-preferences");
+  await viewport(320, 640, true);
+  await preferencesLayout("Chinese dark login at 320px", "mobile-login-preferences");
+
+  await viewport(1440, 1000, false);
   await submit(preferences, { locale: "en", theme: "light" });
   await pageAt(signIn, 'html[lang="en"][data-theme="light"]', "English light theme");
   assert.equal(await inBrowser(() => getComputedStyle(document.documentElement).colorScheme), "light");
   await layout(1440, "Desktop login");
+  await preferencesLayout("English light desktop login");
   await capture("desktop-login");
 
   await submit(login, credentials);
@@ -209,6 +238,9 @@ try {
   assert.equal(await inBrowser(() => getComputedStyle(document.documentElement).colorScheme), "dark");
   await layout(390, "Mobile Chinese overview");
   await capture("mobile-overview-zh-dark");
+  await viewport(320, 640, true);
+  await preferencesLayout("Chinese dark overview at 320px", "mobile-overview-preferences");
+  await viewport(390, 844, true);
 
   const devices = "/console/devices";
   const filtered = `${devices}?q=private&limit=1`;
