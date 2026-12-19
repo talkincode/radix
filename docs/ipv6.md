@@ -1,6 +1,6 @@
 # IPv6 and dual-stack design
 
-The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. Full device acceptance is pending.
+The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 handler tests](m1.md#evidence-and-gaps) use synthetic source addresses. M1 UDP and full device acceptance are pending.
 
 Test authentication transport and endpoint access independently. A switch can forward EAP over IPv4 while the admitted device reaches services over IPv6. That verifies IPv6 application traffic. RADIUS over IPv6 still needs its own test.
 

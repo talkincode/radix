@@ -1,6 +1,6 @@
 # Radix roadmap
 
-[Current behavior](m0.md) · [Milestones](#milestones) · [Acceptance scenarios](#acceptance-scenarios) · [Acceptance matrix](#acceptance-matrix)
+[Default behavior](m0.md) · [Certificate authentication](m1.md) · [Milestones](#milestones) · [Acceptance scenarios](#acceptance-scenarios) · [Acceptance matrix](#acceptance-matrix)
 
 Radix targets self-hosted enterprise networks. Employees should be able to use device certificates on wired and wireless networks. Administrators should be able to explain each decision and verify exactly which device lost access. The first pilot targets wired MikroTik RouterOS v7 ports.
 
@@ -14,7 +14,7 @@ The first public release also requires [hybrid TLS 1.3 key exchange and issuer r
 
 ## Current capabilities
 
-[M0](m0.md) binds UDP listeners, registers NAS sources, signs rejections and records accounting observations. Check the [workspace](../Cargo.toml) version with `cargo run --locked --bin radix-server -- --version`. The [codec](../crates/radix-radius/src/lib.rs), [policy evaluator](../crates/radix-policy/src/lib.rs), [SQLite regression tests](../crates/radix-store/tests/schema.py) and offline self-check are available. Live admission and hardware acceptance are pending.
+[M0](m0.md) remains the default UDP behavior with signed rejections and accounting observations. [M1](m1.md) adds opt-in EAP-TLS authentication with a single client CA, explicit enrollment, hybrid key exchange policy and a durable grant. The [OpenSSL harness](../tests/m1.py) has passed via handler pipes. UDP interoperability for M1, Linux supplicant results and live admission on hardware remain open. Check the [workspace](../Cargo.toml) version with `cargo run --locked --bin radix-server -- --version`.
 
 ## Boundaries
 
@@ -30,7 +30,7 @@ Scenarios span milestones. Repeat relevant checks as new capabilities land.
 | Milestone | Observable outcome | Checks |
 | --- | --- | --- |
 | M0 Protocol foundation | Reproducible builds, version checks, valid, malformed and repeated packet handling, multiple NAS endpoints and session addresses | Self-check and foundations for A02, A08, A10 |
-| M1 Certificate authentication | Authenticate a real EAP-TLS client by verified certificate identity. Exercise classical and hybrid handshakes with fragmentation | A01, A02, A12 |
+| [M1 Certificate authentication](m1.md) | Authenticate a real EAP-TLS client by verified certificate identity. Exercise classical and hybrid handshakes with fragmentation | A01, A02, A12 |
 | M2 Networks and sessions | Verify RADIUS, RadSec and accounting over both families. Test RadSec negotiation independently of EAP. Apply VLAN policy and retain ownership through address rotation | A03, A05, A08–A10, A12 |
 | M3 Enrollment and revocation | Enroll off-network over IPv6-only HTTPS. Rotate issuers and renew credentials. Revoke one device and verify live enforcement over both families | A01, A04, A06–A08, A11–A13 |
 | M4 Management and diagnostics | Administer over IPv6-only HTTPS, search redacted AuthTrace by address or prefix, inspect negotiated groups and roll back policy | A03, A04, A06, A08, A10, A12 |
@@ -74,10 +74,10 @@ Each row defines the required behavior. A gap leaves all applicable checks outst
 | Version and offline check | M0 | Low | No | No | Report version and pass self-check | Invalid flags never start listeners | N/A | Read only | [CLI](../crates/radix-server/tests/cli.rs) |
 | Configuration and NAS snapshot | M0.1, M0.6 | High | Yes | Yes | Start and stop on signal | Port conflict or ambiguous source | Registered, disabled, unknown | Free port and restart | [Process](../tests/m0.py), [CLI](../crates/radix-server/tests/cli.rs) |
 | UDP and integrity | M0.2–M0.4 | High | Yes | Yes | Signed rejection and accounting acknowledgment on each stack | Drop bad signatures, wrong ports and malformed attributes | Valid vs invalid sender | Replay response and distinguish fresh requests with reused IDs | [Process and radclient](../tests/m0.py), partial A02, A08 |
-| Storage and AuthTrace | M0.5, M0.7 | High | Yes | Yes | Upgrade v1 and record redacted decisions | No acknowledgment on write failure | Only verified NAS requests persist | Roll back migration and retry writes | [Storage](../crates/radix-store/src/tests.rs), [process](../tests/m0.py), A10 model |
+| Storage and AuthTrace | M0–M1 | High | Yes | Yes | Upgrade v1 and v2 and record redacted decisions | No acknowledgment or grant on write failure | Only verified NAS requests persist | Roll back migration and retry writes | [Storage](../crates/radix-store/src/tests.rs), [M0](../tests/m0.py), [M1 handler](m1.md#evidence-and-gaps), A10 model |
 | Transport and administration | Planned | High | Yes | Yes | Authenticate, account and administer on all three stacks | Block invalid endpoints or certificates | Known vs unknown NAS, admin vs employee | Restore endpoint and retry | Gap A08, A09 |
-| Certificate admission | Planned | High | Yes | Yes | Admit enrolled client | Reject untrusted certificate | Enrolled vs unknown | Retry after timeout | Gap A01, A02, A08 |
-| TLS key exchange policy | Planned M1–M5 | High | Yes | Yes | Negotiate hybrid on each service and verify the group | Reject classical-only peer in required mode | Admin vs read-only operator | Reject invalid change, restore valid policy and reconnect | Gap A02, A08, A12 |
+| Certificate admission | M1 lab | High | Yes | Yes | Authenticate enrolled client and verify delivered keys | Reject untrusted, mismatched and revoked certificates | Enrolled vs unknown | Retry after timeout or failed commit, suppress revoked replays | [A01/A02 handler](../tests/m1.py), [wire vectors](../crates/radix-radius/tests/eap.rs). Gap [supplicant](../tests/eapol.py), UDP and hardware A08 |
+| TLS key exchange policy | M1 EAP-TLS, M2–M5 planned | High | Yes | Yes | Negotiate hybrid on each service and verify the group | Reject classical-only peer in required mode | Admin vs read-only operator | Reject invalid change, restore valid policy and reconnect | [EAP-TLS modes](m1.md#evidence-and-gaps). Gap UDP, other services, admin roles and hardware A02, A08, A12 |
 | Issuer rotation | Planned M3–M5 | High | Yes | Yes | Renew and authenticate after issuer change | Reject retired issuer | Admin vs employee | Resume interrupted renewal and retain revocations on rollback | Gap A01, A04, A07, A13 |
 | Policy and dynamic VLAN | Planned | High | Yes | Yes | Reach assigned network | Deny unmatched policy | Different groups | Roll back policy and retain revocations | Gap A03, A05, A09 |
 | Accounting and ownership | Planned | High | Yes | Yes | Match accounting to a grant | Avoid conflicting bindings | Registered vs unknown NAS | Retransmit without duplicate sessions | Gap A03, A08, A10 |

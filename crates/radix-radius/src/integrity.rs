@@ -1,6 +1,7 @@
 use crate::{
     Attribute, Code, Packet,
-    dictionary::{self, EAP_MESSAGE, Field, MESSAGE_AUTHENTICATOR, PROXY_STATE},
+    dictionary::{self, CLASS, EAP_MESSAGE, Field, MESSAGE_AUTHENTICATOR, STATE, VENDOR_SPECIFIC},
+    mppe,
 };
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
@@ -68,13 +69,30 @@ fn verify(packet: &Packet<'_>, bytes: &[u8], secret: &[u8]) -> Result<(), DropRe
     }
 }
 
-/// Only verified requests can produce a reply. The caller MUST persist the
-/// accounting observation before transmitting an Accounting-Response.
-pub fn process<'a>(
+/// Integrity-checked input. The NAS must also be registered by the caller.
+/// An EAP response alone does not prove certificate ownership.
+pub struct VerifiedRequest<'a> {
+    pub eap: Vec<u8>,
+    pub state: Option<&'a [u8]>,
+    identifier: u8,
+    authenticator: [u8; 16],
+    proxies: Vec<Attribute<'a>>,
+    username: Option<&'a [u8]>,
+    has_eap: bool,
+    response_id: Option<u8>,
+    tls_response: bool,
+    status: Option<u32>,
+    session_id: Option<&'a [u8]>,
+    framed_count: usize,
+}
+
+/// Authenticate the request and join consecutive EAP-Message attributes.
+/// The caller handles EAP-TLS fragmentation across separate requests.
+pub fn verify_request<'a>(
     bytes: &'a [u8],
     expected: Code,
     secret: &[u8],
-) -> Result<Response<'a>, DropReason> {
+) -> Result<VerifiedRequest<'a>, DropReason> {
     use DropReason::*;
     let packet = Packet::decode(bytes).map_err(|_| Framing)?;
     let acct = expected == Code::AccountingRequest;
@@ -87,13 +105,9 @@ pub fn process<'a>(
     let len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
     verify(&packet, &bytes[..len], secret)?;
 
-    let mut attrs = vec![];
-    if !acct {
-        attrs.push(Attribute {
-            kind: MESSAGE_AUTHENTICATOR,
-            value: &[0; 16],
-        });
-    }
+    let mut proxies = vec![];
+    let mut username = None;
+    let mut state = None;
     let mut status = None;
     let mut session_id = None;
     let mut nas = false;
@@ -103,14 +117,19 @@ pub fn process<'a>(
     let mut last_eap = false;
     let mut password = false;
     for &a in &packet.attributes {
+        if a.kind == STATE && (acct || state.replace(a.value).is_some()) {
+            return Err(Attributes);
+        }
         for f in dictionary::parse(a).ok_or(Attributes)? {
             match f {
                 Field::NasAddress(_) | Field::NasIdentifier(_) => nas = true,
                 Field::FramedAddress(_) | Field::FramedPrefix(..) => framed_count += 1,
-                Field::ProxyState(v) => attrs.push(Attribute {
-                    kind: PROXY_STATE,
-                    value: v,
-                }),
+                Field::ProxyState(_) => proxies.push(a),
+                Field::UserName(v) => {
+                    if username.replace(v).is_some() {
+                        return Err(Attributes);
+                    }
+                }
                 Field::AcctStatus(n) => {
                     if !acct || status.replace(n).is_some() || !matches!(n, 1..=3 | 7 | 8) {
                         return Err(Attributes);
@@ -145,44 +164,182 @@ pub fn process<'a>(
     {
         return Err(Attributes);
     }
-    let failure;
-    if !eap.is_empty() {
-        if eap.len() < 5
-            || eap[0] != 2
-            || usize::from(u16::from_be_bytes([eap[2], eap[3]])) != eap.len()
-        {
-            return Err(Attributes);
-        }
-        failure = [4, eap[1], 0, 4];
-        attrs.push(Attribute {
-            kind: EAP_MESSAGE,
-            value: &failure,
-        });
+    if !eap.is_empty() && !valid_eap(&eap, 2) {
+        return Err(Attributes);
     }
-    let reply = Packet {
-        code: if acct {
-            Code::AccountingResponse
-        } else {
-            Code::AccessReject
-        },
+    Ok(VerifiedRequest {
         identifier: packet.identifier,
         authenticator: packet.authenticator,
-        attributes: attrs,
-    };
-    let mut wire = reply.encode().map_err(|_| TooLarge)?;
-    if !acct {
-        let tag = mac(&wire, secret).finalize().into_bytes();
-        wire[22..38].copy_from_slice(&tag);
-    }
-    let signature = authenticator(&wire, secret);
-    wire[4..20].copy_from_slice(&signature);
-    Ok(Response {
-        wire,
+        proxies,
+        state,
+        username,
         status,
         session_id,
         framed_count,
-        eap: chunks > 0,
+        has_eap: chunks > 0,
+        response_id: eap.get(1).copied(),
+        tls_response: eap.len() >= 6 && eap[4] == 13 && state.is_some(),
+        eap,
     })
+}
+
+fn valid_eap(eap: &[u8], code: u8) -> bool {
+    eap.len() >= 5
+        && eap[0] == code
+        && usize::from(u16::from_be_bytes([eap[2], eap[3]])) == eap.len()
+}
+
+impl VerifiedRequest<'_> {
+    /// An empty EAP-Start still carries an EAP-Message attribute.
+    pub fn has_eap(&self) -> bool {
+        self.has_eap
+    }
+
+    /// Sign an Access-Challenge carrying one complete EAP-Request and
+    /// opaque server state. The NAS must return that state on the next round.
+    pub fn challenge(
+        &self,
+        secret: &[u8],
+        state: &[u8],
+        eap: &[u8],
+    ) -> Result<Vec<u8>, DropReason> {
+        if !self.has_eap || !(1..=253).contains(&state.len()) || !valid_eap(eap, 1) {
+            return Err(DropReason::Attributes);
+        }
+        self.sign(
+            secret,
+            Code::AccessChallenge,
+            &[Attribute {
+                kind: STATE,
+                value: state,
+            }],
+            eap,
+        )
+    }
+
+    /// A rejection echoes the identifier from the verified EAP-Response.
+    pub fn reject(&self, secret: &[u8]) -> Result<Vec<u8>, DropReason> {
+        let failure = self.response_id.map(|id| [4, id, 0, 4]);
+        self.sign(
+            secret,
+            Code::AccessReject,
+            &[],
+            failure.as_slice().as_flattened(),
+        )
+    }
+
+    /// Build a reply for a completed, authorized EAP-TLS exchange. The caller
+    /// must supply fresh random salt bytes and commit the grant before sending.
+    /// The opaque Class reference is the grant ID. The outer User-Name, if
+    /// present, is echoed for the NAS and has no authority over the grant.
+    pub fn accept(
+        &self,
+        secret: &[u8],
+        eap_id: u8,
+        grant_id: &str,
+        msk: &[u8; 64],
+        salt: [u8; 4],
+    ) -> Result<Vec<u8>, DropReason> {
+        if !self.tls_response
+            || self.response_id != Some(eap_id)
+            || !(1..=253).contains(&grant_id.len())
+        {
+            return Err(DropReason::Attributes);
+        }
+        let (recv, send) = mppe::keys(secret, &self.authenticator, msk, salt);
+        let mut attrs = vec![
+            Attribute {
+                kind: CLASS,
+                value: grant_id.as_bytes(),
+            },
+            Attribute {
+                kind: VENDOR_SPECIFIC,
+                value: &recv,
+            },
+            Attribute {
+                kind: VENDOR_SPECIFIC,
+                value: &send,
+            },
+        ];
+        if let Some(value) = self.username {
+            attrs.push(Attribute { kind: 1, value });
+        }
+        self.sign(secret, Code::AccessAccept, &attrs, &[3, eap_id, 0, 4])
+    }
+
+    fn sign(
+        &self,
+        secret: &[u8],
+        code: Code,
+        extra: &[Attribute<'_>],
+        eap: &[u8],
+    ) -> Result<Vec<u8>, DropReason> {
+        let accounting = code == Code::AccountingResponse;
+        if accounting != self.status.is_some() {
+            return Err(DropReason::WrongPort);
+        }
+        if secret.is_empty() {
+            return Err(DropReason::Integrity);
+        }
+        let mut attributes = Vec::new();
+        if !accounting {
+            // RFC 3579 §3.2. Compute this tag with the request authenticator
+            // and the placeholder zeroed, then sign the complete response.
+            attributes.push(Attribute {
+                kind: MESSAGE_AUTHENTICATOR,
+                value: &[0; 16],
+            });
+        }
+        attributes.extend_from_slice(&self.proxies);
+        attributes.extend_from_slice(extra);
+        attributes.extend(eap.chunks(253).map(|value| Attribute {
+            kind: EAP_MESSAGE,
+            value,
+        }));
+        let reply = Packet {
+            code,
+            identifier: self.identifier,
+            authenticator: self.authenticator,
+            attributes,
+        };
+        let mut wire = reply.encode().map_err(|_| DropReason::TooLarge)?;
+        if !accounting {
+            let tag = mac(&wire, secret).finalize().into_bytes();
+            wire[22..38].copy_from_slice(&tag);
+        }
+        let signature = authenticator(&wire, secret);
+        wire[4..20].copy_from_slice(&signature);
+        Ok(wire)
+    }
+}
+
+/// Preserve the M0 rejection and accounting paths. Commit the observation
+/// before transmitting an Accounting-Response.
+pub fn process<'a>(
+    bytes: &'a [u8],
+    expected: Code,
+    secret: &[u8],
+) -> Result<Response<'a>, DropReason> {
+    verify_request(bytes, expected, secret)?.baseline_response(secret)
+}
+
+impl<'a> VerifiedRequest<'a> {
+    /// Sign the default rejection or accounting acknowledgment after verification.
+    /// Callers still need to persist the observation before sending this reply.
+    pub fn baseline_response(self, secret: &[u8]) -> Result<Response<'a>, DropReason> {
+        let wire = if self.status.is_some() {
+            self.sign(secret, Code::AccountingResponse, &[], &[])?
+        } else {
+            self.reject(secret)?
+        };
+        Ok(Response {
+            wire,
+            status: self.status,
+            session_id: self.session_id,
+            framed_count: self.framed_count,
+            eap: self.has_eap,
+        })
+    }
 }
 
 #[cfg(test)]

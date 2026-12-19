@@ -2,9 +2,27 @@
 
 [English](../deployment.md) · [快速上手](getting-started.md) · [协议行为](../m0.md)
 
-M0 对通过校验且格式受支持的认证请求统一返回拒绝。仅在隔离实验环境使用。以[示例配置](../../radix.example.toml)为起点，准备可写的专用目录，限制配置、数据库和日志的访问权限。不要将本地配置、数据库、日志或密钥提交到 Git。
+[示例配置](../../radix.example.toml)默认拒绝认证。仅在隔离实验环境使用，准备权限受限的专用目录。禁止将私钥、本地配置、数据库和日志提交到 Git。
 
-M0 仅支持 RADIUS/UDP，配置文件中请勿添加 TLS 策略。[混合密钥交换和证书签发机构轮换](../post-quantum.md)将在后续阶段实现。
+## 可选的证书认证
+
+建议先跑[自动化实验](getting-started.md#验证-eap-tls)。在私有配置副本中加入下表，可对所有认证监听地址启用 EAP-TLS。修改后重启。相对路径以配置文件所在目录为准。
+
+```toml
+[eap_tls]
+ca_file = "ca.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+post_quantum = "preferred"
+fragment_size = 900
+timeout_secs = 30
+```
+
+提供单个 PEM 格式客户端 CA、服务器证书链和匹配的未加密 PEM 私钥。服务器和客户端叶证书须分别显式包含 `serverAuth` 和 `clientAuth` 用途。客户端须校验服务器名称和 CA。仅支持该 CA 直接签发的客户端证书。撤权检查使用本地数据库，暂不支持 OCSP 装订、CRL 分发、会话恢复或自动登记。
+
+后三项展示默认值。[密钥交换模式](../post-quantum.md#key-exchange-policy)可选 `preferred`、`required` 和 `disabled`。分片数据上限为 256–1200 字节，整次交换有效期为 1–300 秒。查看启动事件中的 `ready.eap_tls`。配置无效时服务不会就绪。
+
+即使不开启 TLS，迁移 003 也会将 SQLite 升至版本 3。原有记录需显式补齐证书指纹和设备策略才可授权。测试数据格式见[合成登记示例](../../tests/m1_lab.py)。授权记录包含所选 VLAN，路由器实际执行效果待验证。移除配置段并重启可停止新授权，已在线的设备不会因此断开。
 
 ## 监听地址
 
@@ -42,4 +60,4 @@ M0 仅支持 RADIUS/UDP，配置文件中请勿添加 TLS 策略。[混合密钥
 | 没有 `ready` | 核对 TOML 字段、已启用 NAS 的密钥和重复地址。若出现 `bind_failed`，检查本地地址和端口占用后重启。 |
 | `drop` 原因为 `unknown_source` 或 `disabled` | 对照实际来源与生效的登记信息，修改后重启。 |
 | `drop` 原因为 `storage` | 检查目录权限、剩余空间和 SQLite 写冲突。修复后重试，未提交的计费观测不会收到确认。 |
-| 收到签名 `Access-Reject` | 符合 M0 预期，此阶段尚不能放行终端。 |
+| 收到签名 `Access-Reject` | 示例配置下符合预期。已启用 EAP-TLS 时，请查看 `auth_traces` 中最新的脱敏决策。 |

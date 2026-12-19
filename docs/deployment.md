@@ -2,9 +2,27 @@
 
 [简体中文](zh-CN/deployment.md) · [Quickstart](getting-started.md) · [Packet behavior](m0.md)
 
-M0 rejects every supported authentication request that passes integrity checks. Keep the service in an isolated lab. Start from [radix.example.toml](../radix.example.toml). Place the configuration and database in a dedicated, writable directory with restricted access. Keep local configuration, databases, logs and secrets out of Git.
+[The sample](../radix.example.toml) starts in rejection-only mode. Use an isolated lab and a dedicated directory with restricted access. Keep private keys, configuration, databases and logs out of Git.
 
-M0 accepts RADIUS/UDP only. Leave TLS policy settings out of the configuration. [Hybrid key exchange and issuer rotation](post-quantum.md) are planned for later milestones.
+## Optional certificate authentication
+
+Use the [automated lab](getting-started.md#test-eap-tls) first. To enable EAP-TLS on all authentication listeners, add this table to a private copy of the configuration. Restart after changes. Paths resolve relative to the configuration file.
+
+```toml
+[eap_tls]
+ca_file = "ca.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+post_quantum = "preferred"
+fragment_size = 900
+timeout_secs = 30
+```
+
+Supply a single PEM client CA, the server certificate chain and its matching unencrypted PEM key. Require explicit `serverAuth` and `clientAuth` purposes on their respective leaf certificates. Configure clients to verify the server name and CA. Only directly issued client certificates are supported. Revocation checks use the local database. No OCSP stapling, CRL distribution, resumption or automated enrollment is available.
+
+The last three values show defaults. [Key exchange modes](post-quantum.md#key-exchange-policy) are `preferred`, `required` and `disabled`. The fragment data limit is 256–1200 bytes. The exchange lifetime is 1–300 seconds. Check `ready.eap_tls` in the startup event. Invalid settings prevent readiness.
+
+Migration 003 upgrades SQLite to version 3 even without TLS. Existing records need an explicit certificate fingerprint and device policy before authorization. See [synthetic enrollment](../tests/m1_lab.py) for the fixture format. A grant records the selected VLAN. Router enforcement remains unverified. To disable new admissions, remove the table and restart. This does not disconnect live devices.
 
 ## Listeners
 
@@ -42,4 +60,4 @@ If reverting the binary, restore a compatible database snapshot and reconcile al
 | No `ready` event | Check TOML field names, enabled NAS secrets and duplicate addresses. For `bind_failed`, check that the local address exists and the UDP port is free, then restart. |
 | `drop` with `unknown_source` or `disabled` | Compare the observed sender with the active source registrations. Restart after edits. |
 | `drop` with `storage` | Check directory permissions, free space and SQLite writer contention. Fix the cause, then retry. An uncommitted observation receives no acknowledgment. |
-| Signed `Access-Reject` | Expected in M0. The server cannot grant network access yet. |
+| Signed `Access-Reject` | Expected with the sample. With EAP-TLS enabled inspect the latest redacted decision in `auth_traces`. |

@@ -1,15 +1,15 @@
 # Architecture and design decisions
 
-The first complete workflow starts with a new device requesting credentials and ends when an administrator can verify that revocation took effect. The [roadmap](roadmap.md) tracks delivery and the [M0 guide](m0.md) describes the running service.
+The first complete workflow starts with a new device requesting credentials and ends when an administrator can verify that revocation took effect. The [roadmap](roadmap.md) tracks delivery and the [M0 guide](m0.md) describes the default service. [M1](m1.md) adds optional certificate authentication.
 
 ## Current components
 
 | Crate | Implements | Still planned |
 | --- | --- | --- |
-| [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, selected attributes, integrity checks and response signing | Full EAP state machine |
-| [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Certificate validation and policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite connection, schema upgrades, NAS registrations and trace writes | Live session correlation and background jobs |
-| [radix-server](../crates/radix-server/src/lib.rs) | Shared CLI, self-check, dual-stack UDP, NAS snapshot, retransmissions and logs | Certificate admission and management UI |
+| [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
+| [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants and traces | Live session correlation and background jobs |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP, NAS snapshot, retransmissions, EAP-TLS state and client validation | RadSec, enrollment and management UI |
 
 ## Address families and identity
 
@@ -19,12 +19,14 @@ Migration 002 converts legacy single-address registrations. See the [IPv6 design
 
 ## TLS and credential lifecycle
 
-The public core will apply the [post-quantum migration plan](post-quantum.md) independently to EAP-TLS, RadSec, enrollment and administration. Keep key exchange policy separate from certificate signature algorithms and access decisions. Use verified issuer and serial bindings across algorithm changes. A provider upgrade must preserve the configured policy or fail validation. M0 has no TLS listeners or TLS configuration.
+M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. RadSec, enrollment and administration will select policies independently. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
 
-## Planned admission flow
+## Admission flow
+
+M1 implements steps 2–3 and stores the grant and trace. Enrollment, live session tracking and hardware evidence remain planned.
 
 1. **Enroll off the protected network.** Redeem a single-use invitation. Prefer device-held keys and a certificate signing request. Verify the person and device binding on the server. Separate the offline root from the online issuing intermediate CA. Clients verify server name and certificate purpose.
-2. **Validate each exchange.** Check NAS identity, integrity, lengths and EAP state before advancing. Return the original response for completed duplicates. In-flight duplicates must never advance state twice. Bound fragment storage and expire incomplete exchanges.
+2. **Validate each exchange.** Check NAS identity, integrity, lengths and EAP state before advancing. Replay a challenge only while its State is current. Recheck grant validity before replaying an acceptance. In-flight duplicates must never advance state twice. Bound fragment storage and expire incomplete exchanges.
 3. **Authenticate with EAP-TLS.** Validate the chain, purpose, validity period and revocation status. Initially disable session resumption. Look up the verified issuer and serial in local enrollment records. Treat outer usernames and MACs as observations only. Deny missing enrollment, conflicting state or unmatched policy.
 4. **Bind the session.** Return an opaque grant ID in `Class` for accounting correlation. Store the NAS, certificate, policy version, VLAN and trace ID. Scope session IDs by NAS. Verify the grant before applying a late Stop. Never guess a disconnect target.
 5. **Preserve evidence.** Distinguish the authorization decision, NAS acknowledgment and observed endpoint access. Label each observed, inferred or unknown. Future trace batching must keep raw secrets, passwords and unredacted packets out of logs.

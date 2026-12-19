@@ -4,12 +4,13 @@
 
 Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设备凭证书接入有线或无线网络，按策略进入指定 VLAN，管理员可以单独撤销一台设备的访问权限。首个实机目标是 MikroTik RouterOS v7 有线接入。
 
-> **M0 仅供隔离实验。** 当前支持的认证报文通过校验后，服务统一返回带签名的 `Access-Reject`。EAP-TLS、发证、实际放行及硬件验收尚未完成。请保留现有生产认证服务。
+> **仅供隔离实验。** 默认配置拒绝认证。显式启用 EAP-TLS 并登记测试证书后，Radix 可签发 `Access-Accept`。Linux 终端和实机验证仍待完成。请保留现有生产认证服务。
 
 ## 现在能验证什么
 
 - 在 IPv4、IPv6 或双栈上运行 RADIUS/UDP，为同一网络接入服务器（NAS）登记多个来源地址。
 - 校验报文完整性，重传时复用响应，在 SQLite 里查看脱敏决策记录。
+- 用两台外层匿名身份相同的客户端[验证证书认证](docs/zh-CN/getting-started.md#验证-eap-tls)，覆盖 TLS 1.2、TLS 1.3 和可选的混合密钥交换。
 - 计费观测落库后返回 `Accounting-Response`。此阶段不会据此建立在线会话。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
@@ -28,7 +29,21 @@ cargo run --locked --bin radix-server -- --self-check
 
 - [M0 行为与验收](docs/m0.md) · [路线图与验收矩阵](docs/roadmap.md#acceptance-matrix)
 - [系统架构](docs/architecture.md) · [IPv6 与双栈](docs/ipv6.md) · [RouterOS 试点](docs/routeros.md)
-- [后量子迁移计划](docs/post-quantum.md)涵盖混合密钥交换和证书签发机构轮换。M0 尚不支持 TLS。
+- [M1 验证与限制](docs/m1.md) · [后量子迁移计划](docs/post-quantum.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+
+## 协议规范与 RouterOS 手册
+
+以下资料涵盖 M0 和规划中的功能。实现进度和实机验证结果请查阅[验收矩阵](docs/roadmap.md#acceptance-matrix)。
+
+| 主题 | 官方资料 |
+| --- | --- |
+| RADIUS | [认证 (RFC 2865)](https://www.rfc-editor.org/info/rfc2865/) · [计费 (RFC 2866)](https://www.rfc-editor.org/info/rfc2866/) · [断开会话与 CoA (RFC 5176)](https://www.rfc-editor.org/info/rfc5176/) |
+| 802.1X | [RADIUS 承载 EAP (RFC 3579)](https://www.rfc-editor.org/info/rfc3579/) · [VLAN 分配 (RFC 3580)](https://www.rfc-editor.org/info/rfc3580/) · [EAP-TLS 1.3 (RFC 9190)](https://www.rfc-editor.org/info/rfc9190/) |
+| IPv6 | [RADIUS 与 IPv6 (RFC 3162)](https://www.rfc-editor.org/info/rfc3162/) · [IPv6 接入属性 (RFC 6911)](https://www.rfc-editor.org/info/rfc6911/) |
+| TLS | [RadSec (RFC 6614)](https://www.rfc-editor.org/info/rfc6614/) · [混合密钥交换 (RFC 10024)](https://www.rfc-editor.org/info/rfc10024/) |
+| MikroTik RouterOS | [RADIUS 与 RadSec](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/) · [有线 802.1X](https://manual.mikrotik.com/docs/cli-reference/interface/dot1x/server/) · [WiFi 安全设置](https://manual.mikrotik.com/docs/cli-reference/interface/wifi/security/) |
+
+## 许可证
 
 开源许可可选 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

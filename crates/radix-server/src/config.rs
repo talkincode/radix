@@ -13,6 +13,52 @@ struct File {
     acct_bind: Vec<SocketAddr>,
     database: PathBuf,
     nas: Vec<Registration>,
+    eap_tls: Option<EapConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EapConfig {
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
+    #[serde(default = "default_size")]
+    pub fragment_size: usize,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn preferred() -> String {
+    "preferred".to_owned()
+}
+fn default_size() -> usize {
+    900
+}
+fn default_timeout() -> u64 {
+    30
+}
+
+impl EapConfig {
+    fn resolve(&mut self, base: &Path) -> Result<(), &'static str> {
+        if !(256..=1200).contains(&self.fragment_size)
+            || !(1..=300).contains(&self.timeout_secs)
+            || !matches!(
+                self.post_quantum.as_str(),
+                "preferred" | "required" | "disabled"
+            )
+        {
+            return Err("invalid EAP-TLS settings");
+        }
+        for file in [&mut self.ca_file, &mut self.cert_file, &mut self.key_file] {
+            if file.as_os_str().is_empty() {
+                return Err("empty EAP-TLS path");
+            }
+            *file = base.join(&*file);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -29,6 +75,7 @@ pub struct Config {
     pub acct_bind: Vec<SocketAddr>,
     pub database: PathBuf,
     pub devices: Vec<Nas>,
+    pub eap_tls: Option<EapConfig>,
     sources: HashMap<IpAddr, usize>,
     secrets: Vec<Option<String>>,
 }
@@ -109,10 +156,16 @@ impl Config {
                 endpoints: nas.endpoints,
             });
         }
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut eap_tls = file.eap_tls;
+        if let Some(opts) = &mut eap_tls {
+            opts.resolve(base)?;
+        }
         Ok(Self {
+            eap_tls,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
-            database: path.parent().unwrap_or(Path::new(".")).join(file.database),
+            database: base.join(file.database),
             devices,
             sources,
             secrets,

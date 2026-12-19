@@ -1,6 +1,9 @@
-//! Shared application entry point. M0 never issues Access-Accept.
+//! Shared application entry point. Certificate authentication requires explicit configuration.
 mod config;
+mod eap;
+mod fragments;
 mod service;
+mod tls;
 use radix_policy::{Credential, Deny, Enrollment, authorize};
 use radix_radius::{Code, Packet};
 use std::process::ExitCode;
@@ -48,7 +51,7 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\nM0 rejects all verified authentication requests."
+                "Usage: {name} --version | --self-check | --config PATH\nWithout [eap_tls], all verified authentication requests are rejected."
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {

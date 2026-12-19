@@ -9,7 +9,7 @@ fn setup() -> Connection {
         INSERT INTO users VALUES ('u','user','active');
         INSERT INTO devices VALUES ('d','u','active');
         INSERT INTO certificates VALUES ('c','ca',x'01','u','d',0,100);
-        INSERT INTO grants VALUES ('g','n','c','t',1,10,5);
+        INSERT INTO grants VALUES ('g','n','c','42',1,10,5);
         INSERT INTO online_sessions VALUES ('n','s','g',5);
         INSERT INTO certificate_revocations VALUES ('c','operator','lost',7);
     ",
@@ -91,5 +91,187 @@ fn invalid_or_ambiguous_legacy_rows_roll_back() {
                 .unwrap(),
             2
         );
+    }
+}
+
+#[test]
+fn trace_upgrade_rolls_back_then_preserves_old_rows() {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO auth_traces(id,created_at,nas_id,family,identifier,decision,eap,acct_status,session_token,framed_count)
+         VALUES (10,123,'n',4,3,'reject_unsupported',1,NULL,NULL,0),
+                (11,124,'n',6,4,'accounting_recorded',0,1,zeroblob(32),2);
+         CREATE TABLE eap_enrollments(id INTEGER);",
+    ).unwrap();
+    // The conflict occurs after the replacement table has been created.
+    assert!(migrate_v2(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(db.prepare("SELECT mode FROM auth_traces").is_err());
+    db.execute_batch("DROP TABLE eap_enrollments").unwrap();
+    migrate_v2(&mut db).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    for query in [
+        "SELECT 1 FROM auth_traces WHERE id=10 AND created_at=123 AND decision='reject_unsupported' AND mode IS NULL",
+        "SELECT 1 FROM auth_traces WHERE id=11 AND session_token=zeroblob(32) AND acct_status=1 AND framed_count=2",
+        "SELECT 1 FROM grants g JOIN certificate_revocations r ON r.cert_id=g.cert_id WHERE g.id='g' AND r.cert_id='c'",
+    ] {
+        assert!(db.prepare(query).unwrap().exists([]).unwrap());
+    }
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+fn lab_store() -> Store {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    migrate_v2(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO certificates VALUES
+           ('a','issuer-a',x'01','u','d',0,unixepoch()+3600),
+           ('b','issuer-b',x'01','u','d',0,unixepoch()+3600);
+         INSERT INTO certificate_fingerprints VALUES ('a',zeroblob(32)), ('b',randomblob(32));
+         INSERT INTO device_policies VALUES ('d',10,7);",
+    )
+    .unwrap();
+    Store(db)
+}
+
+fn identity() -> Identity<'static> {
+    Identity {
+        issuer_id: "issuer-a",
+        serial: &[1],
+        fingerprint: &[0; 32],
+    }
+}
+
+fn eap_trace() -> EapTrace<'static> {
+    EapTrace {
+        nas_id: "n",
+        family: 6,
+        identifier: 12,
+        tls_version: Some("1.3"),
+        tls_group: Some("X25519MLKEM768"),
+        mode: "preferred",
+    }
+}
+
+#[test]
+fn enrollment_is_explicit_and_scoped_to_the_issuer() {
+    let store = lab_store();
+    let check = |id: Identity<'_>| store.check_identity(&id).unwrap();
+    assert_eq!(check(identity()), Ok(()));
+    assert_eq!(
+        check(Identity {
+            issuer_id: "issuer-b",
+            ..identity()
+        }),
+        Err("reject_mismatched")
+    );
+    assert_eq!(
+        check(Identity {
+            serial: &[2],
+            ..identity()
+        }),
+        Err("reject_unregistered")
+    );
+    assert_eq!(
+        check(Identity {
+            issuer_id: "ca",
+            ..identity()
+        }),
+        Err("reject_unregistered")
+    );
+    store.0.execute("DELETE FROM device_policies", []).unwrap();
+    assert_eq!(check(identity()), Err("reject_no_policy"));
+    store
+        .0
+        .execute("UPDATE users SET status='disabled'", [])
+        .unwrap();
+    assert_eq!(check(identity()), Err("reject_disabled"));
+}
+
+#[test]
+fn failed_grant_rolls_back_accept_trace_and_rechecks_revocation() {
+    let mut store = lab_store();
+    let t = eap_trace();
+    assert!(store.eap_trace(&t, "accept").is_err());
+    let challenge = store.eap_trace(&t, "challenge").unwrap();
+    assert!(challenge > 42); // Legacy grant already references this trace ID.
+    assert!(store.admit(&t, &identity(), "g").is_err()); // Duplicate grant ID.
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM auth_traces WHERE decision='accept'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let success = store.admit(&t, &identity(), "new").unwrap().unwrap();
+    assert!(success > challenge);
+    assert!(store.0.prepare(
+        "SELECT 1 FROM grants g JOIN auth_traces t ON t.id=g.trace_id
+         WHERE g.id='new' AND g.cert_id='a' AND g.vlan_id=10 AND g.policy_version=7
+           AND t.id=?1 AND t.decision='accept' AND t.mode='preferred' AND t.tls_group='X25519MLKEM768'",
+    ).unwrap().exists([success]).unwrap());
+    assert!(store.grant_valid("n", "new").unwrap());
+    assert!(!store.grant_valid("other", "new").unwrap());
+    assert!(store.check_identity(&identity()).unwrap().is_ok());
+    store
+        .0
+        .execute(
+            "INSERT INTO certificate_revocations VALUES ('a','admin','test',unixepoch())",
+            [],
+        )
+        .unwrap();
+    assert!(!store.grant_valid("n", "new").unwrap());
+    let reason = store.admit(&t, &identity(), "again").unwrap().unwrap_err();
+    assert_eq!(reason, "reject_revoked");
+    store.eap_trace(&t, reason).unwrap();
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM grants WHERE id='again'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn replay_requires_unchanged_policy_and_active_bindings() {
+    let mut store = lab_store();
+    store
+        .admit(&eap_trace(), &identity(), "new")
+        .unwrap()
+        .unwrap();
+    for change in [
+        "UPDATE nas_devices SET enabled=0",
+        "UPDATE users SET status='disabled'",
+        "UPDATE devices SET status='disabled'",
+        "UPDATE device_policies SET vlan_id=11",
+        "UPDATE device_policies SET policy_version=8",
+        "DELETE FROM device_policies",
+    ] {
+        store.0.execute_batch("SAVEPOINT test").unwrap();
+        store.0.execute(change, []).unwrap();
+        assert!(!store.grant_valid("n", "new").unwrap(), "{change}");
+        store
+            .0
+            .execute_batch("ROLLBACK TO test; RELEASE test")
+            .unwrap();
+        assert!(store.grant_valid("n", "new").unwrap());
     }
 }

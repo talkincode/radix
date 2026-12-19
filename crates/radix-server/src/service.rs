@@ -1,6 +1,9 @@
-use crate::config::Config;
+use crate::{
+    config::Config,
+    eap::{Engine, Replay},
+};
 use hmac::{Hmac, Mac};
-use radix_radius::{Code, process};
+use radix_radius::{Code, verify_request};
 use radix_store::{Store, Trace};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -28,7 +31,7 @@ struct Key {
 #[derive(Default)]
 struct Cache {
     order: VecDeque<(Instant, Key)>,
-    replies: HashMap<Key, (i64, Vec<u8>)>,
+    replies: HashMap<Key, (i64, Vec<u8>, Replay)>,
 }
 
 impl Cache {
@@ -46,24 +49,39 @@ impl Cache {
             self.replies.remove(&key);
         }
     }
-    fn insert(&mut self, key: Key, id: i64, reply: Vec<u8>) {
+    fn insert(&mut self, key: Key, id: i64, reply: Vec<u8>, replay: Replay) {
         if self.order.len() >= CAPACITY {
             self.evict();
         }
         self.order.push_back((Instant::now(), key));
-        self.replies.insert(key, (id, reply));
+        self.replies.insert(key, (id, reply, replay));
     }
 }
 
-struct Handler {
+pub(crate) struct Handler {
+    eap: Option<Engine>,
     config: Config,
     db: Store,
     cache: Cache,
 }
 
 impl Handler {
+    pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
+        let eap = config.eap_tls.as_ref().map(Engine::new).transpose()?;
+        let mut db = Store::open(&config.database)
+            .map_err(|_| "database unavailable or migration failed")?;
+        db.configure(&config.devices)
+            .map_err(|_| "cannot commit NAS snapshot")?;
+        Ok(Self {
+            config,
+            db,
+            eap,
+            cache: Cache::default(),
+        })
+    }
+
     // Single writer: no second datagram can advance state before commit.
-    fn handle(
+    pub(crate) fn handle(
         &mut self,
         listener: usize,
         expected: Code,
@@ -96,15 +114,69 @@ impl Handler {
             peer,
             fingerprint: Sha256::digest(wire.get(..size).unwrap_or(wire)).into(),
         };
-        self.cache.expire(Instant::now());
-        if let Some((id, reply)) = self.cache.replies.get(&key) {
+        let now = Instant::now();
+        self.cache.expire(now);
+        if let Some(engine) = &mut self.eap {
+            engine.expire(now);
+        }
+        if let Some((id, reply, guard)) = self.cache.replies.get(&key) {
+            let valid = match guard {
+                Replay::Plain => true,
+                Replay::Challenge(state) => {
+                    self.eap.as_ref().is_some_and(|engine| engine.active(state))
+                }
+                Replay::Grant { id, not_after } => {
+                    rustls::pki_types::UnixTime::now().as_secs() < *not_after
+                        && self.db.grant_valid(nas, id).unwrap_or(false)
+                }
+            };
+            if !valid {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"stale_replay","trace_id":id,"family":family})
+                );
+                return None;
+            }
             eprintln!(
                 "{}",
                 json!({"event":"retransmit","trace_id":id,"family":family})
             );
             return Some((*id, reply.clone()));
         }
-        let response = match process(wire, expected, secret) {
+        let req = match verify_request(wire, expected, secret) {
+            Ok(req) => req,
+            Err(reason) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":format!("{reason:?}"),"family":family,"source_candidate":nas})
+                );
+                return None;
+            }
+        };
+        if req.has_eap()
+            && let Some(engine) = &mut self.eap
+        {
+            let response = match engine.handle(nas, family, wire[1], &req, secret, &mut self.db) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"drop","reason":reason,"family":family,"nas":nas})
+                    );
+                    return None;
+                }
+            };
+            let id = response.trace_id;
+            eprintln!(
+                "{}",
+                json!({"event":"decision","trace_id":id,"nas":nas,"family":family,
+                    "identifier":wire[1],"decision":response.decision,"eap":true})
+            );
+            self.cache
+                .insert(key, id, response.wire.clone(), response.replay);
+            return Some((id, response.wire));
+        }
+        let response = match req.baseline_response(secret) {
             Ok(response) => response,
             Err(reason) => {
                 eprintln!(
@@ -143,7 +215,8 @@ impl Handler {
             json!({"event":"decision","trace_id":id,"nas":nas,"family":family,
             "identifier":trace.identifier,"decision":trace.decision(),"eap":trace.eap,"acct_status":trace.status})
         );
-        self.cache.insert(key, id, response.wire.clone());
+        self.cache
+            .insert(key, id, response.wire.clone(), Replay::Plain);
         Some((id, response.wire))
     }
 }
@@ -194,19 +267,11 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             })?,code));
         }
     }
-    let mut db =
-        Store::open(&config.database).map_err(|_| "database unavailable or migration failed")?;
-    db.configure(&config.devices)
-        .map_err(|_| "cannot commit NAS snapshot")?;
+    let mut handler = Handler::new(config)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","auth":config.auth_bind,"acct":config.acct_bind})
+        json!({"event":"ready","auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
-    let mut handler = Handler {
-        config,
-        db,
-        cache: Cache::default(),
-    };
     let mut cursor = 0;
     let mut buf = [0; 65535];
     loop {
@@ -249,7 +314,7 @@ mod tests {
             fingerprint: [0; 32],
         };
         for i in 0..=CAPACITY {
-            cache.insert(key(i), 1, vec![]);
+            cache.insert(key(i), 1, vec![], Replay::Plain);
         }
         assert!(!cache.replies.contains_key(&key(0)));
         assert_eq!(cache.replies.len(), CAPACITY);

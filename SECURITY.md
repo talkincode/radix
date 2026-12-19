@@ -1,6 +1,6 @@
 # Security reporting
 
-Radix is an experimental M0 build for isolated labs. There is no production release. M0 cannot authenticate users or grant network access. See [current behavior](docs/m0.md) and [deployment limits](docs/deployment.md).
+Radix is an experimental build for isolated labs. There is no production release. EAP-TLS can return a signed acceptance when explicitly configured. Keep the RADIUS/UDP hop isolated. Review [certificate authentication](docs/m1.md) and [deployment limits](docs/deployment.md).
 
 ## Report privately
 

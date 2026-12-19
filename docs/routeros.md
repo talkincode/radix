@@ -1,6 +1,6 @@
 # RouterOS hardware pilot
 
-**Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. The remaining steps describe a future pilot. Keep production management and access ports unchanged.
+**Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. [M1 handler checks](m1.md#evidence-and-gaps) cover certificate decisions with synthetic clients only. The remaining steps describe a future pilot. Keep production management and access ports unchanged.
 
 ## Prepare an isolated lab
 

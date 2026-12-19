@@ -1,6 +1,6 @@
 # Post-quantum migration
 
-**Design target for the first public release.** M0 serves RADIUS/UDP only. It has no TLS policy settings. The public core will support hybrid TLS 1.3 key exchange without requiring every device to upgrade at once. Track delivery in [A12 and A13](roadmap.md#acceptance-scenarios).
+**M1 implements the EAP-TLS portion in the public core.** See [configuration](deployment.md#optional-certificate-authentication) and [handler evidence](m1.md#evidence-and-gaps). The default UDP sample has no TLS settings. Track remaining services and issuer rotation in [A12 and A13](roadmap.md#acceptance-scenarios).
 
 ## What each handshake protects
 
@@ -17,7 +17,7 @@ A switch can forward a hybrid EAP-TLS exchange over ordinary RADIUS/UDP. The UDP
 
 Use [rustls with the aws-lc-rs provider](https://docs.rs/rustls/latest/rustls/manual/_04_features/index.html) for the initial implementation. Select groups explicitly and check the provider at startup. The first hybrid group is [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html), combining X25519 with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final). Use the library's implementation.
 
-Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. These names describe intended behavior and are unavailable in M0.
+Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. In M1, set `post_quantum` under `[eap_tls]` and restart. Omit the whole section to keep the rejection-only service.
 
 | Mode | Peer offers hybrid and classical shares | Classical-only peer |
 | --- | --- | --- |
@@ -44,4 +44,4 @@ For each run record the build, TLS provider version, peer version, service, tran
 - **A08–A11 hardware.** Run IPv4 only, IPv6 only and both forced paths on dual stack. Repeat isolation, address rotation and revocation checks under the selected policies. Record the [RouterOS pilot](routeros.md) separately from software interoperability.
 - **A13 issuer rotation.** Test overlapping trust with equal serials from distinct issuers. Reject an unauthorized rotation. Interrupt renewal, restart and retry without duplicate issuance. Retire the old issuer, verify rejection, then roll back trust and confirm revoked credentials remain denied while an unaffected device still works.
 
-All cases are pending. Add executable end-to-end tests with each implementation and link the results in the [acceptance matrix](roadmap.md#acceptance-matrix).
+[M1 evidence](m1.md#evidence-and-gaps) covers EAP-TLS handler negotiation, fragmentation and restart recovery. Other services, role checks, issuer rotation, UDP and hardware remain open. Add executable end-to-end tests with each implementation and link the results in the [acceptance matrix](roadmap.md#acceptance-matrix).

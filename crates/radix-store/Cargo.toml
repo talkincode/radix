@@ -10,4 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
+radix-policy = { path = "../radix-policy" }
 rusqlite = { version = "0.37", features = ["bundled"] }

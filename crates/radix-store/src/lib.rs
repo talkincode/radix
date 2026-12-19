@@ -2,8 +2,12 @@
 use rusqlite::{Connection, Result, TransactionBehavior, params};
 use std::{net::IpAddr, path::Path, time::Duration};
 
+mod eap;
+pub use eap::{EapTrace, Identity};
+
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_eap.sql");
 
 pub struct Store(Connection);
 
@@ -90,26 +94,42 @@ fn migrate_v1(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
 }
 
+fn migrate_v2(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(MIGRATION_003)?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(500))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        // REPLACE must not bypass the immutable enrollment and revocation triggers.
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
+        )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => db.execute_batch(MIGRATION_001)?,
-            1 | 2 => {}
+            1..=3 => {}
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         if version < 2 {
             migrate_v1(&mut db)?;
+        }
+        if version < 3 {
+            migrate_v2(&mut db)?;
         }
         let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if journal != "wal" || db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u8>(0))? != 1
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        db.prepare("SELECT id FROM auth_traces LIMIT 0")?;
+        db.prepare("SELECT id,mode,tls_version,tls_group FROM auth_traces LIMIT 0")?;
+        db.prepare("SELECT * FROM eap_enrollments LIMIT 0")?;
         Ok(Self(db))
     }
 

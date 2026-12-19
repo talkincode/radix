@@ -4,7 +4,7 @@
 
 Use an isolated Linux lab with Git, rustup, a C toolchain for bundled SQLite and the OpenSSL CLI. Run the examples from the repository root. The first build downloads dependencies.
 
-This exercise tests RADIUS/UDP. The OpenSSL command generates a lab secret. M0 cannot negotiate [hybrid TLS](post-quantum.md).
+The sample runs the rejection-only UDP service. The optional EAP-TLS lab below creates its own configuration, keys and database.
 
 ## Check the build
 
@@ -40,3 +40,16 @@ python3 tests/m0.py target/debug/radix-server --radclient
 The test starts its own processes with temporary credentials and a separate database. Expect `Access-Reject` and `Accounting-Response` for each family, then `M0 process checks passed` for each of the three listener configurations. A signed rejection is the expected M0 result.
 
 See [deployment and recovery](deployment.md) for startup errors and [M0 verification](m0.md) for test coverage.
+
+## Test EAP-TLS
+
+On Ubuntu 24.04 install the following lab dependencies. Leave UDP ports 18120–18121 and 18130–18131 free on loopback. The scripts create and delete temporary certificates.
+
+```sh
+sudo apt-get install eapoltest openssl libssl-dev pkg-config gcc
+cargo build --locked --bin radix-server
+python3 tests/m1.py target/debug/radix-server
+python3 tests/eapol.py target/debug/radix-server
+```
+
+A must authenticate and B must be denied. If the linked OpenSSL lacks `X25519MLKEM768`, the first script reports a gap. Use `--require-hybrid` on a capable build to make this mandatory. See [M1 verification](m1.md) for the socket-free alternative and evidence limits.

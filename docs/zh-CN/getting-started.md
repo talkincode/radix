@@ -4,7 +4,7 @@
 
 在隔离的 Linux 测试机上准备 Git、rustup、编译内置 SQLite 所需的 C 工具链和 OpenSSL 命令行工具。以下命令均在仓库根目录运行。首次构建需要下载依赖。
 
-本实验验证 RADIUS/UDP。OpenSSL 命令用于生成实验密钥。M0 尚不支持 [TLS 混合密钥交换](../post-quantum.md)。
+示例配置仅启用拒绝认证的 UDP 服务。下方的可选 EAP-TLS 实验会单独生成配置、密钥和数据库。
 
 ## 检查构建
 
@@ -40,3 +40,16 @@ python3 tests/m0.py target/debug/radix-server --radclient
 测试会自行启动和关闭服务，使用临时密钥和独立数据库。两种地址族均应收到 `Access-Reject` 和 `Accounting-Response`，三种监听模式应分别输出 `M0 process checks passed`。M0 返回签名拒绝即符合预期。
 
 启动失败时参阅[实验部署与恢复](deployment.md)。详细用例见 [M0 验收](../m0.md)。
+
+## 验证 EAP-TLS
+
+在 Ubuntu 24.04 上安装下列实验依赖，确保回环地址的 UDP 18120–18121 和 18130–18131 端口空闲。测试脚本会自动创建和清理临时证书。
+
+```sh
+sudo apt-get install eapoltest openssl libssl-dev pkg-config gcc
+cargo build --locked --bin radix-server
+python3 tests/m1.py target/debug/radix-server
+python3 tests/eapol.py target/debug/radix-server
+```
+
+设备 A 应通过认证，设备 B 应被拒绝。如果链接的 OpenSSL 不支持 `X25519MLKEM768`，第一项测试会报告缺口。在支持该组的环境中，可加 `--require-hybrid` 强制验证。无套接字测试和证据范围见 [M1 验证说明](../m1.md)。
