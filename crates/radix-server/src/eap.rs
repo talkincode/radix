@@ -32,7 +32,7 @@ pub struct Reply {
 }
 
 pub struct Engine {
-    server: tls::Server,
+    pub(crate) server: tls::Server,
     timeout: Duration,
     size: usize,
     mode: String,

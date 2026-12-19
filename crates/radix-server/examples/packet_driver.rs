@@ -101,7 +101,8 @@ fn run() -> Result<(), &'static str> {
     }
     let listeners = config.auth_bind.clone();
     let acct = config.acct_bind.clone();
-    let mut handler = service::Handler::new(config)?;
+    let services = service::tls_policy::Services::load(&config)?;
+    let mut handler = service::Handler::new(config, services)?;
     eprintln!("{}", json!({"event": "ready", "auth": listeners}));
     exchange(&mut handler, &listeners, &acct).map_err(|_| "packet driver I/O failure")?;
     eprintln!("{}", json!({"event": "stopped"}));

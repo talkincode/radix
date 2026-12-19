@@ -53,6 +53,8 @@ jobs:
         run: python3 tests/diagnostics.py target/debug/radix-server
       - name: M4 HTTPS management and policy rollback (IPv4, IPv6, dual stack)
         run: python3 tests/management.py target/debug/radix-server
+      - name: A12 and A13 restart-only TLS approvals and trust rollback
+        run: python3 tests/tls_approval.py target/debug/radix-server
       - name: M5 binary relocation, migration and backup recovery
         run: python3 tests/recovery.py target/debug/radix-server
       - name: M5 independent local operator during HTTPS outages
@@ -80,6 +82,8 @@ jobs:
         run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid
       - name: Require hybrid HTTPS management
         run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
+      - name: A12 verify approved RadSec changes with fresh hybrid connections
+        run: /usr/bin/python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
       - name: A08 isolated loopback, DNS and session rechecks without fallback
         run: bash tests/isolated-loopback.sh target/debug/radix-server
       - name: A08 system resolver and HTTPS across isolated single-stack links

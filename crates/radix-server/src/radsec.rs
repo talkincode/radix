@@ -21,9 +21,8 @@ const WRITE: Duration = Duration::from_secs(10);
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub struct Transport {
-    acceptor: TlsAcceptor,
+    pub(crate) server: tls::Server,
     pins: HashMap<[u8; 32], String>,
-    validity: tls::Window,
 }
 
 /// Only authenticated connections may submit frames to the shared writer.
@@ -49,11 +48,7 @@ impl Transport {
             &options.key_file,
             &options.post_quantum,
         )?;
-        Ok(Self {
-            acceptor: TlsAcceptor::from(server.config()),
-            pins,
-            validity: server.validity(),
-        })
+        Ok(Self { server, pins })
     }
 
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -62,8 +57,9 @@ impl Transport {
         peer: SocketAddr,
         sender: mpsc::Sender<Frame>,
     ) -> Result<()> {
-        self.validity.check()?;
-        let mut stream = timeout(HANDSHAKE, self.acceptor.accept(stream))
+        self.server.check()?;
+        let acceptor = TlsAcceptor::from(self.server.config());
+        let mut stream = timeout(HANDSHAKE, acceptor.accept(stream))
             .await
             .map_err(|_| "radsec_handshake_timeout")?
             .map_err(|_| "radsec_handshake_failed")?;
@@ -71,7 +67,7 @@ impl Transport {
         let chain = session
             .peer_certificates()
             .ok_or("radsec_missing_certificate")?;
-        let validity = self.validity.with_client(chain)?;
+        let validity = self.server.validity().with_client(chain)?;
         let pin: [u8; 32] = Sha256::digest(&chain[0]).into();
         let nas = self.pins.get(&pin).ok_or("radsec_unregistered_peer")?;
         let version = match session.protocol_version() {

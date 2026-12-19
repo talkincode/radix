@@ -7,6 +7,8 @@ use std::{net::IpAddr, path::Path, time::Duration};
 
 mod policy;
 pub use policy::{PolicyAction, PolicyError};
+mod tls_approval;
+pub use tls_approval::{TlsApproval, TlsApprovalError};
 mod diagnostics;
 pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
 mod accounting;
@@ -27,7 +29,8 @@ const MIGRATION_004: &str = include_str!("../migrations/004_accounting.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_local_operators.sql");
 const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
 const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql");
-const SCHEMA_VERSION: i64 = 7;
+const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
+const SCHEMA_VERSION: i64 = 8;
 
 pub struct Store(Connection);
 
@@ -165,6 +168,10 @@ fn migrate_v6(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_007)
 }
 
+fn migrate_v7(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_008)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     tx.query_row(
@@ -240,6 +247,9 @@ impl Store {
         if version < 7 {
             migrate_v6(&mut db)?;
         }
+        if version < 8 {
+            migrate_v7(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -260,15 +270,30 @@ impl Store {
         db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
         db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
         db.prepare("SELECT device_id,policy_version,vlan_id FROM policy_history LIMIT 0")?;
+        db.prepare("SELECT version,digest,actor,approved_at,audit_id FROM tls_approvals LIMIT 0")?;
         Ok(Self(db))
     }
 
     /// Startup TOML owns UDP source registration. Retain history and control
     /// targets. Omitted NAS registrations lose source access on restart.
+    /// Once TLS approval is enabled, use [Self::configure_with_tls] instead.
     pub fn configure(&mut self, entries: &[Nas]) -> Result<()> {
+        self.configure_with_tls(entries, None)
+    }
+
+    /// Publish the NAS snapshot only if the reviewed TLS version and digest
+    /// still match. No approval is valid only before the first approved policy.
+    pub fn configure_with_tls(
+        &mut self,
+        entries: &[Nas],
+        expected: Option<TlsApproval>,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tls_approval::checked(&tx)? != expected {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.execute_batch(
             "UPDATE nas_devices SET enabled=0;
             UPDATE nas_endpoints SET enabled=0 WHERE purpose='source' AND transport='udp';",

@@ -24,6 +24,26 @@ The last three values show defaults. [Key exchange modes](post-quantum.md#key-ex
 
 Authorization requires a registered certificate fingerprint and device policy. See [synthetic enrollment](../tests/m1_lab.py) for the fixture format. To disable new admissions, remove `[enrollment]` and `[eap_tls]` and restart. This does not disconnect live devices.
 
+## Approve TLS changes
+
+Approval is optional for a new database. First initialize or upgrade the database to v8 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
+
+An enabled viewer or administrator can review the proposed modes and certificate fingerprints on a trusted host. Both commands validate the configuration and load the TLS keys without starting listeners. Protect the files and command environment. Never give untrusted callers direct access to the keys or database.
+
+```sh
+target/debug/radix-server tls-review --config ./radix.toml < data/operator.token
+```
+
+Check the [policy details](post-quantum.md#local-approval) and verify the intended trust changes independently. Set `VERSION` to the returned `approved_version` (initially `0`) and `DIGEST` to the reviewed `candidate_sha256`. Use the administrator token for approval.
+
+```sh
+target/debug/radix-server tls-approve --config ./radix.toml --expected-version "$VERSION" --sha256 "$DIGEST" < data/operator.token
+```
+
+The first approval makes matching mandatory for this database. Removing the flag prevents startup. The command records approval and audit together and returns `restart_required=true`. Stop the old process, restart with the reviewed files and verify `tls_approval_version` in the `ready` event. Existing connections retain their old policy until shutdown. Reconnect and check the negotiated group.
+
+On an error or lost output, run `tls-review` again before retrying. Compare `approved_sha256` and the version with the intended change. To roll back, stage the earlier files against the current database, approve the reviewed digest at the current version and restart. Repeat approval whenever the TLS policy changes, including when disabling a service. Check existing revocations after recovery.
+
 ## Listeners
 
 For UDP, `auth_bind` and `acct_bind` each need at least one concrete unicast socket address. Use distinct address and port pairs within each transport. IPv6 listeners accept IPv6 only.
@@ -139,7 +159,7 @@ Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS befor
 
 ## Revoke one device
 
-Start the service once to initialize or upgrade `radix.db`. Schema v7 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
+Start the service once to initialize or upgrade `radix.db`. Schema v8 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
 
 Replace `lab-a` with the exact ID of an enrolled test device. Check the ID before running the command. Revocation permanently invalidates every certificate bound to that device. Choose `lost`, `compromised` or `retired` and supply the 64 hexadecimal token digits through redirected standard input.
 
@@ -192,7 +212,7 @@ Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Veri
 
 ## Upgrade and recover
 
-The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Only server startup upgrades the database to v7. Local operator commands require the current schema. Back up and restrict access to these records.
+The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Migration 008 adds TLS approvals and audit references. Only startup without required approval creates or upgrades the database to v8. Upgrade all readers and writers together. Local operator commands require the current schema. Back up and restrict access to these records.
 
 Keep a separately protected local administrator credential. If both HTTPS listeners are down, use the local revocation command on the host. Follow the [outage rehearsal](m5.md#independent-local-operator) to recover management and verify revocations and policy versions before restoring enrollment. Check backup freshness against independent records.
 

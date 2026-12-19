@@ -41,7 +41,16 @@ impl Service {
 pub(crate) struct Server {
     config: Arc<ServerConfig>,
     issuers: Arc<[Issuer]>,
+    pub(crate) profile: Arc<Profile>,
     validity: Window,
+}
+
+/// Public identities of the certificates actually passed to rustls.
+#[derive(serde::Serialize)]
+pub(crate) struct Profile {
+    pub mode: String,
+    pub server_chain_sha256: Vec<String>,
+    pub client_ca_sha256: Vec<String>,
 }
 
 struct Issuer {
@@ -245,19 +254,19 @@ impl Server {
 
     /// An operator CA must remain separate even if the same key appears in a
     /// different certificate or under another path in a device or NAS bundle.
-    pub(crate) fn require_distinct_ca(&self, other: &Path) -> Result<()> {
+    pub(crate) fn require_distinct_ca(&self, other: &Self) -> Result<()> {
         let [operator] = self.issuers.as_ref() else {
             return Err("tls_single_ca_required");
         };
         let key = parse(&operator.ca)?
             .subject_public_key_info
             .subject_public_key;
-        let cas = certificates(other)?;
-        if cas.is_empty() {
-            return Err("tls_invalid_ca_count");
-        }
-        for ca in cas {
-            if parse(&ca)?.subject_public_key_info.subject_public_key == key {
+        for issuer in other.issuers.iter() {
+            if parse(&issuer.ca)?
+                .subject_public_key_info
+                .subject_public_key
+                == key
+            {
                 return Err("management_requires_separate_ca");
             }
         }
@@ -304,6 +313,14 @@ impl Server {
             &[&TLS13, &TLS12]
         };
         let key = PrivateKeyDer::from_pem_file(key).map_err(|_| "tls_private_key")?;
+        let profile = Arc::new(Profile {
+            mode: mode.into(),
+            server_chain_sha256: chain
+                .iter()
+                .map(|der| format!("{:x}", Sha256::digest(der)))
+                .collect(),
+            client_ca_sha256: issuers.iter().map(|issuer| issuer.id.clone()).collect(),
+        });
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|_| "tls_provider")?
@@ -316,6 +333,7 @@ impl Server {
 
         Ok(Self {
             config: Arc::new(config),
+            profile,
             issuers: issuers.into(),
             validity,
         })

@@ -106,6 +106,17 @@ python3 tests/management.py target/debug/radix-server
 
 The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second reads current policy without prior grants, then checks HTTPS credentials, permissions, revision conflicts and VLANs after rollback. Expect `Current policy lookup without grants and after rollback passed`. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
 
+## Test TLS approval
+
+Use the enrollment lab dependencies, both loopback families, Python linked to OpenSSL 3.5 or later and free UDP 18120–18121 and TCP 18208, 18443 and 19443 ports. The test uses temporary databases and credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
+```
+
+Expect `TLS roles, audit rollback, retry and RadSec restart policy passed` and `Approved issuer replacement, retirement, rollback and persistent revocation passed` on all three stacks. See [how to approve TLS changes](deployment.md#approve-tls-changes). A restart is required for activation.
+
 ## Rehearse an upgrade and restore
 
 Use the EAP-TLS lab dependencies and both loopback families with UDP ports 18120–18121 and TCP ports 18443 and 19443 free. The exercise uses temporary directories and synthetic credentials.

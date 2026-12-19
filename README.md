@@ -13,6 +13,7 @@
 - [Test certificate authentication](docs/getting-started.md#test-eap-tls) with TLS 1.2, TLS 1.3 and optional hybrid key exchange. Compare two clients sharing an anonymous outer identity.
 - Return a policy VLAN and an opaque grant reference in `Class`. Follow the session through accounting Start, Interim-Update and Stop when the NAS echoes that reference.
 - [Enroll and renew a device](docs/deployment.md#enroll-and-renew-a-device) using an administrator-approved signing request over HTTPS. Test a replacement issuer while the previous CA is still trusted.
+- [Review and approve TLS changes](docs/deployment.md#approve-tls-changes) locally. On managed databases, a restart requires an exact match with the latest approved modes, trust anchors, server chains, signer and NAS pins.
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 - [Check Disconnect replies](docs/m3.md#synthetic-disconnect-evidence) with synthetic UDP and RadSec peers on loopback. [Test system DNS without fallback](docs/ipv6.md#isolated-system-resolver) across two Linux network namespaces.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.

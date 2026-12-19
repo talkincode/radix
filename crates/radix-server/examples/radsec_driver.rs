@@ -37,8 +37,12 @@ async fn main() -> Result<(), &'static str> {
     .parse()
     .unwrap();
     let config = config::Config::load(Path::new(&args[2]))?;
-    let transport = service::radsec_transport(&config)?.ok_or("missing RadSec configuration")?;
-    let mut handler = service::Handler::new(config)?;
+    let services = service::tls_policy::Services::load(&config)?;
+    let transport = services
+        .radsec
+        .clone()
+        .ok_or("missing RadSec configuration")?;
+    let mut handler = service::Handler::new(config, services)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     let connection = transport.serve(stream, peer, tx);

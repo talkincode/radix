@@ -15,8 +15,8 @@ import sqlite3
 path = Path("radix.db").resolve(strict=True)
 with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
     db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("PRAGMA user_version").fetchone() != (7,):
-        raise SystemExit("Expected schema v7")
+    if db.execute("PRAGMA user_version").fetchone() != (8,):
+        raise SystemExit("Expected schema v8")
     db.execute("INSERT INTO users VALUES ('lab-owner','lab-owner','active')")
     db.execute("INSERT INTO devices VALUES ('lab-a','lab-owner','active')")
     db.execute("INSERT INTO device_policies VALUES ('lab-a',10,1)")
@@ -56,11 +56,13 @@ Use HTTP/1.1 with `Host`, `Authorization: Bearer <invitation>`, `Content-Type: a
 
 EAP-TLS and HTTPS renewal share the configured client trust bundle. Each issuer ID is the lowercase hexadecimal SHA-256 digest of its DER certificate. [TLS verification](../crates/radix-server/src/tls.rs) checks the direct signature against each candidate. Distinct keys may use the same subject. Duplicate keys, ambiguous signers, mismatched appended roots and intermediate client chains are refused. Only the selected valid issuer can authorize a peer. RadSec keeps its independent single NAS CA.
 
+With [local TLS approval](post-quantum.md#local-approval) enabled, review and approve each changed configuration before restarting, including any rollback.
+
 1. Add the replacement CA to `eap_tls.ca_file` and restart with overlapping trust. Verify existing clients. Distribute any required server trust separately.
 2. Switch `enrollment.issuer_file` and `issuer_key_file` together and restart. Renew one device, confirm the new issuer, unchanged owner and VLAN, then migrate the others. A renewal leaves the previous credential valid until expiry, revocation or trust retirement.
 3. Remove the old CA and restart. Check that old credentials fail and new credentials still work. To recover, restore the last valid trust and signer files and restart against the current database. A trust rollback must preserve disabled devices and revocations. Avoid restoring an old database to change trust.
 
-Only trusted host administrators should be able to change files and restart the service. The local operator role governs invitations and revocations. It does not grant filesystem permissions. [Management HTTPS](m4.md) covers diagnostics and VLAN changes. Role-based control of trust changes, invitation delivery and recovery after losing every valid credential remain open.
+Only trusted host administrators should be able to change files and restart the service. The local operator role governs invitations and revocations. It does not grant filesystem permissions. [Management HTTPS](m4.md) covers diagnostics and VLAN changes. Invitation delivery and recovery after losing every valid credential remain open.
 
 ## Evidence and gaps
 
@@ -78,7 +80,7 @@ RADIX_TEST_PIPE=1 python3 tests/m3.py target/debug/examples/packet_driver --cli 
 | --- | --- | --- |
 | A01, A07 | [Enrollment](../tests/enrollment.py) checks signed issuance, EAP authentication, expired invitations, signature failure, mismatched CSR, disabled admin, viewer, wrong device, write rollback, restart replay and revocation. | Off-network bootstrap and independent recovery during an outage |
 | A08, A12 | The HTTPS peer verifies service identity and tests all three modes with both synthetic address families. A wrong name or disallowed key exchange cannot complete issuance. | [Isolated DNS tests](ipv6.md#isolated-loopback) cover a lab peer. Off-host DNS, off-network HTTPS and hardware NAS paths remain open |
-| A04, A11, A13 | [Renewal](../tests/enrollment.py) changes issuer while preserving ownership. [Rotation](../tests/m3.py) tests identical issuer names and serials, trust retirement, restoration, final ACK denial and restart after revocation. | Operator-controlled trust changes, actual NAS removal and existing and new traffic for both families |
+| A04, A11, A13 | [Renewal](../tests/enrollment.py) changes issuer while preserving ownership. [Rotation](../tests/m3.py) tests identical issuer names and serials, trust retirement, restoration, final ACK denial and restart after revocation. [Approval](../tests/tls_approval.py) checks authorized rotation and denied changes. | Actual NAS removal and existing and new traffic for both families |
 
 A separate disposable Linux 7.3.4+ aarch64 guest ran the musl server on IPv4 loopback with a temporary Rust client. It received a signed UDP rejection and accounting acknowledgment, enrolled and renewed over HTTPS, recovered byte-identical results on retry and received HTTP 403 after device revocation. The five HTTPS exchanges negotiated TLS 1.3 X25519MLKEM768 in preferred mode. This smoke check did not run the full Linux suite or test IPv6. Use the checked-in [HTTPS suite](../tests/enrollment.py) to repeat the flow on a dual-stack Linux host.
 

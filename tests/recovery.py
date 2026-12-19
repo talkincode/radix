@@ -39,7 +39,7 @@ def bindings(db):
 def checkpoint(db):
     # This small independent oracle stays in the test process, outside both backups.
     return bindings(db) + [db.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()
-                            for name in ("policy_history", "auth_traces", "grants")]
+                            for name in ("policy_history", "auth_traces", "grants", "tls_approvals")]
 
 
 def failed_start(driver, root, reason, **kwargs):
@@ -107,7 +107,7 @@ def restore(source, destination, expected):
     # Test harness only. A structurally valid backup may predate a revocation.
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone() != (7,) or checkpoint(db) != expected:
+        if db.execute("PRAGMA user_version").fetchone() != (8,) or checkpoint(db) != expected:
             return False
         backup(db, destination)
     with closing(sqlite3.connect(destination)) as db:

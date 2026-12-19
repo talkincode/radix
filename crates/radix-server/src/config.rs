@@ -9,6 +9,8 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    require_tls_approval: bool,
     auth_bind: Vec<SocketAddr>,
     acct_bind: Vec<SocketAddr>,
     database: PathBuf,
@@ -122,6 +124,7 @@ struct Registration {
 }
 
 pub struct Config {
+    pub require_tls_approval: bool,
     pub auth_bind: Vec<SocketAddr>,
     pub acct_bind: Vec<SocketAddr>,
     pub database: PathBuf,
@@ -294,6 +297,7 @@ impl Config {
             return Err("RadSec requires an enabled pinned NAS");
         }
         Ok(Self {
+            require_tls_approval: file.require_tls_approval,
             eap_tls: file.eap_tls,
             radsec: file.radsec,
             enrollment: file.enrollment,

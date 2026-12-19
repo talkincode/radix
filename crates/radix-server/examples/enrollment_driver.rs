@@ -37,12 +37,14 @@ async fn main() -> Result<(), &'static str> {
     .parse()
     .unwrap();
     let config = config::Config::load(Path::new(&args[2]))?;
+    let services = service::tls_policy::Services::load(&config)?;
     let transport = if env!("CARGO_CRATE_NAME") == "management_driver" {
-        https::Transport::management(&config)?
+        services.management.clone()
     } else {
-        https::Transport::enrollment(&config)?
-    };
-    let mut handler = service::Handler::new(config)?;
+        services.enrollment.clone()
+    }
+    .ok_or("missing HTTPS configuration")?;
+    let mut handler = service::Handler::new(config, services)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     let connection = transport.serve(stream, peer, tx);

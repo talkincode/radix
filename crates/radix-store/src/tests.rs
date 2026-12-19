@@ -55,6 +55,12 @@ fn upgrade_preserves_ownership_revocation_and_address_history() {
             .exists([])
             .unwrap()
     );
+    migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
+    migrate_v4(&mut db).unwrap();
+    migrate_v5(&mut db).unwrap();
+    migrate_v6(&mut db).unwrap();
+    migrate_v7(&mut db).unwrap();
     let mut store = Store(db);
     let nas = |id: &str| Nas {
         id: id.to_string(),
@@ -512,5 +518,39 @@ fn policy_upgrade_retries_and_keeps_only_provisioned_revisions() -> Result<()> {
            AND EXISTS (SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
                        WHERE cert_id='c' AND revoked_at=7)",
     )?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn tls_upgrade_rolls_back_then_preserves_policy_and_revocations() -> Result<()> {
+    let mut db = lab_store().0;
+    migrate_v4(&mut db)?;
+    migrate_v5(&mut db)?;
+    migrate_v6(&mut db)?;
+    db.execute_batch(
+        "CREATE TRIGGER keep_tls_approval BEFORE DELETE ON local_operators
+         BEGIN SELECT RAISE(ABORT, 'simulated name conflict'); END;",
+    )?;
+    assert!(migrate_v7(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        7
+    );
+    assert!(db.prepare("SELECT 1 FROM tls_approvals").is_err());
+    db.execute_batch("DROP TRIGGER keep_tls_approval")?;
+    migrate_v7(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        8
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM policy_history WHERE device_id='d' AND policy_version=7 AND vlan_id=10
+         AND EXISTS (SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
+                     WHERE cert_id='c' AND revoked_at=7)",
+        )?
+        .exists([])?
+    );
+    assert_eq!(Store(db).approved_tls()?, None);
     Ok(())
 }

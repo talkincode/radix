@@ -38,13 +38,13 @@ HTTPS enrollment, renewal and management use a [single-name DNS fixture](../test
 
 [Linux CI](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155429) verified enrollment and management with UDP DNS in each namespace. Before and after the suites, the IPv4-only run reported `EADDRNOTAVAIL` for the IPv6 probe. The IPv6-only run reported `ENETUNREACH` for the IPv4 probe.
 
-EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#synthetic-disconnect-evidence) checks paired UDP frames and reuses a separate synthetic RadSec connection for reverse Disconnect requests. The driver receives evidence over stdio. [Linux CI](https://github.com/talkincode/radix/actions/runs/50494779056) passed paired UDP verification. RadSec control over TCP awaits Linux CI.
+EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#synthetic-disconnect-evidence) checks paired UDP frames and reuses a separate synthetic RadSec connection for reverse Disconnect requests. The driver receives evidence over stdio. [Linux CI](https://github.com/talkincode/radix/actions/runs/50494779056) passed paired UDP verification. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) passed synthetic RadSec control over loopback TCP on both families.
 
 ## Isolated system resolver
 
 The [resolver runner](../tests/isolated-resolver.sh) creates separate client and server namespaces connected by a veth pair. Each run has a single address family and no default route. The script isolates resolver files and sockets in a private mount namespace. The unprivileged DNS fixture listens on UDP 53 in the server namespace. [Clients](../tests/resolver.py) call `getaddrinfo` for `radix.test.` with the selected family. The peer expects one A or AAAA query per lookup, including failures.
 
-Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. Linux verification is pending. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require endpoint tests on both families.
+Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require endpoint tests on both families.
 
 ## Evidence
 

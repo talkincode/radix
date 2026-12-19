@@ -5,6 +5,8 @@ use crate::{
 };
 #[path = "session.rs"]
 mod session;
+#[path = "tls_policy.rs"]
+pub(crate) mod tls_policy;
 use radix_radius::{Code, verify_request};
 use radix_store::{Accounting, Store, Trace, Transport};
 use serde_json::json;
@@ -19,6 +21,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+use tls_policy::Services;
 use tokio::{
     io::ReadBuf,
     net::{TcpListener, UdpSocket},
@@ -71,19 +74,34 @@ pub(crate) struct Handler {
     config: Config,
     db: Store,
     cache: Cache,
+    tls_approval_version: Option<i64>,
 }
 
 impl Handler {
-    pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
-        let eap = config.eap_tls.as_ref().map(Engine::new).transpose()?;
-        let mut db = Store::open(&config.database)
-            .map_err(|_| "database unavailable or migration failed")?;
-        db.configure(&config.devices)
+    pub(crate) fn new(config: Config, services: Services) -> Result<Self, &'static str> {
+        let mut db = if config.require_tls_approval {
+            Store::open_existing(&config.database)
+        } else {
+            Store::open(&config.database)
+        }
+        .map_err(|_| "database unavailable or migration failed")?;
+        let approval = db
+            .approved_tls()
+            .map_err(|_| "invalid TLS approval history")?;
+        match approval {
+            Some(record)
+                if config.require_tls_approval
+                    && record.digest == services.policy(&config).digest()? => {}
+            None if !config.require_tls_approval => {}
+            _ => return Err("TLS approval required or does not match"),
+        }
+        db.configure_with_tls(&config.devices, approval)
             .map_err(|_| "cannot commit NAS snapshot")?;
         Ok(Self {
             config,
             db,
-            eap,
+            tls_approval_version: approval.map(|a| a.version),
+            eap: services.eap,
             cache: Cache::default(),
         })
     }
@@ -314,14 +332,6 @@ fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
-pub(crate) fn radsec_transport(config: &Config) -> Result<Option<radsec::Transport>, &'static str> {
-    config
-        .radsec
-        .as_ref()
-        .map(|opts| radsec::Transport::new(opts, config.radsec_pins.clone()))
-        .transpose()
-}
-
 fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
@@ -439,37 +449,38 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             })?,code));
         }
     }
+    let services = Services::load(&config)?;
     let mut listeners = JoinSet::new();
     let (tx, mut frames) = mpsc::channel(64);
-    if let Some(transport) = radsec_transport(&config)? {
+    if let Some(transport) = &services.radsec {
         start_listeners(
             &mut listeners,
             &config.radsec.as_ref().unwrap().bind,
-            TcpService::RadSec(Arc::new(transport), tx),
+            TcpService::RadSec(transport.clone(), tx),
             64,
         )?;
     }
     let (requests, mut jobs) = mpsc::channel(16);
-    if let Some(opts) = &config.enrollment {
+    if let Some(transport) = &services.enrollment {
         start_listeners(
             &mut listeners,
-            &opts.bind,
-            TcpService::Https(https::Transport::enrollment(&config)?, requests.clone()),
+            &config.enrollment.as_ref().unwrap().bind,
+            TcpService::Https(transport.clone(), requests.clone()),
             16,
         )?;
     }
-    if let Some(opts) = &config.management {
+    if let Some(transport) = &services.management {
         start_listeners(
             &mut listeners,
-            &opts.bind,
-            TcpService::Https(https::Transport::management(&config)?, requests),
+            &config.management.as_ref().unwrap().bind,
+            TcpService::Https(transport.clone(), requests),
             16,
         )?;
     }
-    let mut handler = Handler::new(config)?;
+    let mut handler = Handler::new(config, services)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","management":handler.config.management.as_ref().map(|o| &o.bind),"enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
+        json!({"event":"ready","tls_approval_version":handler.tls_approval_version,"management":handler.config.management.as_ref().map(|o| &o.bind),"enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
     let mut cursor = 0;
     let mut buf = [0; 65535];

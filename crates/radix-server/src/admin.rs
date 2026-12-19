@@ -1,4 +1,6 @@
-//! Local administration and diagnostics. No NAS credentials or listeners are needed.
+//! Local administration and diagnostics. No listeners are started.
+#[path = "admin_tls.rs"]
+pub(crate) mod tls;
 use crate::config::hex32;
 use radix_store::{AuditError, AuditFilter, EnrollmentError, RevocationReason, RevokeError, Store};
 use serde_json::json;

@@ -23,7 +23,7 @@ const BODY_LIMIT: usize = 8192;
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(crate) struct Transport {
-    server: tls::Server,
+    pub(crate) server: tls::Server,
     endpoint: Endpoint,
     mode: String,
 }
@@ -294,12 +294,6 @@ impl Transport {
             &opts.key_file,
             &opts.post_quantum,
         )?;
-        if let Some(eap) = &config.eap_tls {
-            server.require_distinct_ca(&eap.ca_file)?;
-        }
-        if let Some(radsec) = &config.radsec {
-            server.require_distinct_ca(&radsec.ca_file)?;
-        }
         Ok(Arc::new(Self {
             server,
             endpoint: Endpoint::Management {
@@ -308,6 +302,13 @@ impl Transport {
             },
             mode: opts.post_quantum.clone(),
         }))
+    }
+
+    pub(crate) fn issuer_id(&self) -> Option<&str> {
+        match &self.endpoint {
+            Endpoint::Enrollment(issuer) => Some(issuer.id()),
+            Endpoint::Management { .. } => None,
+        }
     }
 
     pub(crate) fn closed_event(&self) -> &'static str {

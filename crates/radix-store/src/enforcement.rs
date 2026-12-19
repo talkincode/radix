@@ -35,7 +35,7 @@ impl Store {
             return Ok(false);
         }
 
-        // Trace IDs order events even within a single second. Schema v7
+        // Trace IDs order events even within a single second. Schema v8
         // retains Class on bindings but not on individual accounting traces.
         // Require one Start and no competing Start, Stop or NAS restart
         // since acceptance. An ambiguous retransmission suppresses eligibility.

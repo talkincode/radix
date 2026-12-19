@@ -150,7 +150,7 @@ timeout_secs = {timeout_secs}
             time.sleep(0.02)
         with closing(sqlite3.connect(root / "test.db")) as db:
             db.execute("PRAGMA foreign_keys=ON")
-            assert db.execute("PRAGMA user_version").fetchone() == (7,)
+            assert db.execute("PRAGMA user_version").fetchone() == (8,)
             yield db
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         if crash:
