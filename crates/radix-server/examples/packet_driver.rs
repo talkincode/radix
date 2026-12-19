@@ -6,6 +6,9 @@
 mod config;
 #[path = "../src/console/mod.rs"]
 mod console;
+#[allow(dead_code)] // This example does not expose operator dispatch.
+#[path = "../src/disconnect.rs"]
+mod disconnect;
 #[path = "../src/eap.rs"]
 mod eap;
 #[path = "../src/fragments.rs"]

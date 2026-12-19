@@ -52,7 +52,7 @@ Use [the checker](../tools/routeros_pilot.py) for a single wired run with one NA
 | `revocation` | Record the durable change in `committed`. Check the target binding independently before control in `owner_confirmed`. Record `reply` as `ack`, `nak` or `timeout` for a verified exchange or observed timeout. Leave it null if no exchange occurred. Record independent NAS state in `removed_a` and `retained_b`. |
 | `reauthenticated` under each device | Record a fresh EAP-TLS result after revocation. Expect `false` for A and `true` for B. Keep cached decisions separate. |
 
-The [revocation command](m3.md#revoke-one-device) queues work. The separate [operator UDP command](m3.md#send-one-udp-disconnect) requires explicit configuration and a fresh management observation. Verify RouterOS support for the actual service. Preserve pre-existing flows for the traffic measurements before starting full reauthentication.
+The [revocation command](m3.md#revoke-one-device) queues work. The separate [operator UDP](m3.md#send-one-udp-disconnect) and [RadSec](m3.md#send-one-radsec-disconnect) commands require explicit configuration and a fresh management observation. Verify RouterOS support for the actual service. Preserve pre-existing flows for the traffic measurements before starting full reauthentication.
 
 The `families` entries summarize traffic alone. A05 and A09 check the initial decision, VLAN, bindings and both families. A11 also checks the commit, owner, NAS removal, B's continuity, both sets of post-action probes and reauthentication. A06 additionally checks the control reply. A timeout leaves the acknowledgment unknown. A NAK fails that check. Neither determines whether the endpoints still have access.
 

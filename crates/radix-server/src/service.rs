@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    disconnect,
     eap::{Engine, Replay},
     https, radsec,
 };
@@ -77,6 +78,13 @@ pub(crate) struct Handler {
     tls_approval_version: Option<i64>,
 }
 
+struct RadSecPeer<'a> {
+    nas: &'a str,
+    version: &'static str,
+    group: &'static str,
+    track_sessions: bool,
+}
+
 impl Handler {
     pub(crate) fn new(config: Config, services: Services) -> Result<Self, &'static str> {
         let mut db = if config.require_tls_approval {
@@ -115,6 +123,7 @@ impl Handler {
         wire: &[u8],
     ) -> Option<(i64, Vec<u8>)> {
         self.process(listener, expected, peer, wire, None)
+            .map(|(id, response)| (id, response.packet))
     }
 
     pub(crate) fn https(&mut self, job: https::Job) {
@@ -135,9 +144,14 @@ impl Handler {
             code,
             frame.peer,
             &frame.packet,
-            Some((&frame.nas, frame.version, frame.group)),
+            Some(RadSecPeer {
+                nas: &frame.nas,
+                version: frame.version,
+                group: frame.group,
+                track_sessions: frame.track_sessions,
+            }),
         );
-        let _ = frame.reply.send(result.map(|(_, wire)| wire));
+        let _ = frame.reply.send(result.map(|(_, response)| response));
     }
 
     fn process(
@@ -146,11 +160,17 @@ impl Handler {
         expected: Code,
         peer: SocketAddr,
         wire: &[u8],
-        tls: Option<(&str, &str, &str)>,
-    ) -> Option<(i64, Vec<u8>)> {
+        tls: Option<RadSecPeer<'_>>,
+    ) -> Option<(i64, radsec::Response)> {
         let family = if peer.is_ipv4() { 4 } else { 6 };
         let mut hash = Sha256::new();
-        let (nas, secret, digest_key, transport) = if let Some((nas, version, group)) = tls {
+        let (nas, secret, digest_key, transport) = if let Some(&RadSecPeer {
+            nas,
+            version,
+            group,
+            ..
+        }) = tls.as_ref()
+        {
             let mode = &self.config.radsec.as_ref()?.post_quantum;
             hash.update(version);
             hash.update([0]);
@@ -228,7 +248,13 @@ impl Handler {
                 "{}",
                 json!({"event":"retransmit","trace_id":id,"family":family})
             );
-            return Some((*id, reply.clone()));
+            return Some((
+                *id,
+                radsec::Response {
+                    packet: reply.clone(),
+                    binding: None,
+                },
+            ));
         }
         let req = match verify_request(wire, expected, secret) {
             Ok(req) => req,
@@ -268,7 +294,13 @@ impl Handler {
             );
             self.cache
                 .insert(key, id, response.wire.clone(), response.replay);
-            return Some((id, response.wire));
+            return Some((
+                id,
+                radsec::Response {
+                    packet: response.wire,
+                    binding: None,
+                },
+            ));
         }
         let response = match req.baseline_response(secret) {
             Ok(response) => response,
@@ -293,18 +325,22 @@ impl Handler {
             framed_count: response.framed_count,
         };
         let result = if expected == Code::AccountingRequest {
-            self.db.record_accounting_over(
-                &trace,
-                &Accounting {
-                    grant_id: req.grant_id,
-                    addresses: &req.addresses,
-                },
-                transport,
-            )
+            let accounting = Accounting {
+                grant_id: req.grant_id,
+                addresses: &req.addresses,
+            };
+            if tls.is_some_and(|peer| peer.track_sessions) {
+                self.db
+                    .record_accounting_with_binding(&trace, &accounting, transport)
+            } else {
+                self.db
+                    .record_accounting_over(&trace, &accounting, transport)
+                    .map(|id| (id, false))
+            }
         } else {
-            self.db.record_over(&trace, transport)
+            self.db.record_over(&trace, transport).map(|id| (id, false))
         };
-        let Ok(id) = result else {
+        let Ok((id, opened)) = result else {
             eprintln!(
                 "{}",
                 json!({"event":"drop","reason":"storage","family":family,"nas":nas})
@@ -318,7 +354,24 @@ impl Handler {
         );
         self.cache
             .insert(key, id, response.wire.clone(), Replay::Plain);
-        Some((id, response.wire))
+        let binding = if opened {
+            req.grant_id
+                .zip(session_token)
+                .map(|(grant, token)| radsec::SessionKey {
+                    nas: nas.to_owned(),
+                    grant: grant.to_owned(),
+                    token,
+                })
+        } else {
+            None
+        };
+        Some((
+            id,
+            radsec::Response {
+                packet: response.wire,
+                binding,
+            },
+        ))
     }
 }
 
@@ -346,7 +399,7 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 #[derive(Clone)]
 enum TcpService {
-    RadSec(Arc<radsec::Transport>, mpsc::Sender<radsec::Frame>),
+    RadSec(Arc<radsec::Transport>, mpsc::Sender<radsec::Frame>, bool),
     Https(Arc<https::Transport>, mpsc::Sender<https::Job>),
 }
 
@@ -397,9 +450,10 @@ async fn accept_tcp(
         tokio::spawn(async move {
             let _slot = slot;
             let (event, result) = match service {
-                TcpService::RadSec(transport, tx) => {
-                    ("radsec_closed", transport.serve(stream, peer, tx).await)
-                }
+                TcpService::RadSec(transport, tx, track_sessions) => (
+                    "radsec_closed",
+                    transport.serve(stream, peer, tx, track_sessions).await,
+                ),
                 TcpService::Https(transport, tx) => (
                     transport.closed_event(),
                     transport.serve(stream, peer, tx).await,
@@ -456,7 +510,7 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         start_listeners(
             &mut listeners,
             &config.radsec.as_ref().unwrap().bind,
-            TcpService::RadSec(transport.clone(), tx),
+            TcpService::RadSec(transport.clone(), tx, config.radsec_disconnect.is_some()),
             64,
         )?;
     }
@@ -477,6 +531,7 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             16,
         )?;
     }
+    disconnect::start_control(&mut listeners, &config, services.radsec.clone())?;
     let mut handler = Handler::new(config, services)?;
     eprintln!(
         "{}",

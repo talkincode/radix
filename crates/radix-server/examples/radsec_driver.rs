@@ -4,6 +4,9 @@
 mod config;
 #[path = "../src/console/mod.rs"]
 mod console;
+#[allow(dead_code)] // This example does not expose operator dispatch.
+#[path = "../src/disconnect.rs"]
+mod disconnect;
 #[path = "../src/eap.rs"]
 mod eap;
 #[path = "../src/fragments.rs"]
@@ -47,7 +50,7 @@ async fn main() -> Result<(), &'static str> {
     let mut handler = service::Handler::new(config, services)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    let connection = transport.serve(stream, peer, tx);
+    let connection = transport.serve(stream, peer, tx, false);
     tokio::pin!(connection);
     eprintln!("{}", json!({"event":"ready"}));
     let result = loop {

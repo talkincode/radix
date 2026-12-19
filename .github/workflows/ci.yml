@@ -51,6 +51,8 @@ jobs:
           python3 tests/enforcement.py target/debug/radix-server
       - name: M3 operator UDP Disconnect on IPv4 and IPv6
         run: python3 tests/udp_disconnect.py target/debug/radix-server
+      - name: M3 reverse RadSec Disconnect on authenticated IPv4 and IPv6 streams
+        run: python3 tests/radsec_disconnect.py target/debug/radix-server
       - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
         run: python3 tests/enrollment.py target/debug/radix-server
       - name: M4 read-only diagnostics over accounting history
@@ -96,6 +98,18 @@ jobs:
         run: /usr/bin/python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
       - name: A08 isolated loopback, DNS and session rechecks without fallback
         run: bash tests/isolated-loopback.sh target/debug/radix-server
+      - name: A08 reverse RadSec Disconnect in an IPv6-only namespace
+        run: |
+          sudo unshare --net -- /bin/bash -euc '
+              [[ $(readlink /proc/self/ns/net) != "$1" ]]
+              [[ $(ip -o link show | wc -l) == 1 ]]
+              ip link set dev lo up
+              ip -4 address flush dev lo scope host
+              [[ -z $(ip -4 -o addr show) && -z $(ip -4 route show table all) ]]
+              exec setpriv --reuid="$2" --regid="$3" --clear-groups --no-new-privs \
+                  env -i PATH=/usr/bin:/bin /usr/bin/python3 tests/radsec_disconnect.py \
+                  target/debug/radix-server --family 6
+          ' radsec-disconnect "$(readlink /proc/self/ns/net)" "$(id -u)" "$(id -g)"
       - name: A08 system resolver and HTTPS across isolated single-stack links
         run: bash tests/isolated-resolver.sh target/debug/radix-server
 

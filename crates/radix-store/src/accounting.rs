@@ -31,6 +31,17 @@ impl Store {
         event: &Accounting<'_>,
         transport: Transport<'_>,
     ) -> Result<i64> {
+        self.record_accounting_with_binding(trace, event, transport)
+            .map(|(id, _)| id)
+    }
+
+    /// Report whether this event opened a new binding in the committed transaction.
+    pub fn record_accounting_with_binding(
+        &mut self,
+        trace: &Trace<'_>,
+        event: &Accounting<'_>,
+        transport: Transport<'_>,
+    ) -> Result<(i64, bool)> {
         let Some(status @ (1..=3 | 7 | 8)) = trace.status else {
             return Err(rusqlite::Error::InvalidQuery);
         };
@@ -38,12 +49,16 @@ impl Store {
         // exclusive mutable borrow of Store serializes this transaction.
         let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
         let id = self.record_over(trace, transport)?;
-        if let (Some(grant), Some(token), 1..=3) = (event.grant_id, trace.session_token, status) {
+        let opened = if let (Some(grant), Some(token), 1..=3) =
+            (event.grant_id, trace.session_token, status)
+        {
             let session: String = tx.query_row("SELECT lower(hex(?1))", [token], |r| r.get(0))?;
-            self.apply_accounting(trace.nas_id, &session, grant, status, event.addresses)?;
-        }
+            self.apply_accounting(trace.nas_id, &session, grant, status, event.addresses)?
+        } else {
+            false
+        };
         tx.commit()?;
-        Ok(id)
+        Ok((id, opened))
     }
 
     fn apply_accounting(
@@ -53,7 +68,7 @@ impl Store {
         grant: &str,
         status: u32,
         addresses: &[(IpAddr, u8)],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let db = &self.0;
         // An established grant cannot migrate to a different session token.
         let binding: Option<bool> = db
@@ -64,18 +79,19 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        match binding {
-            Some(false) => return Ok(()),
+        let opened = match binding {
+            Some(false) => return Ok(false),
             Some(true) => {
                 if status == 2 {
                     // Even after revocation the NAS can report the bound Stop.
-                    return close(db, nas, session, grant);
+                    return close(db, nas, session, grant).map(|()| false);
                 }
+                false
             }
             None => {
                 // An Interim-Update alone cannot establish ownership.
                 if status == 3 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let accepted: Option<i64> = db
                     .query_row(
@@ -87,7 +103,7 @@ impl Store {
                     )
                     .optional()?;
                 let Some(order) = accepted else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 // A Stop or a newer grant's Start can arrive before this
                 // grant's first Start. Keep the superseded grant closed so
@@ -100,17 +116,20 @@ impl Store {
                         )?
                         .exists(params![nas, session, order])?
                 {
-                    return expect_one(db.execute(
+                    expect_one(db.execute(
                         "INSERT INTO accounting_bindings VALUES (?1,?2,?3,?4,unixepoch())",
                         params![grant, nas, session, order],
-                    )?);
+                    )?)?;
+                    return Ok(false);
                 }
                 if !self.grant_valid(nas, grant)? || !open(db, nas, session, grant, order)? {
-                    return Ok(());
+                    return Ok(false);
                 }
+                true
             }
-        }
-        observe(db, grant, addresses)
+        };
+        observe(db, grant, addresses)?;
+        Ok(opened)
     }
 }
 

@@ -70,18 +70,21 @@ For RadSec hybrid offers, use Python linked to OpenSSL 3.5 or later and add `--r
 
 ## Test local revocation
 
-Reuse the Linux dependencies and both loopback families above. The test uses UDP ports 18120–18121 and TCP port 18208 and creates temporary operators and devices in isolated databases.
+Reuse the Linux dependencies and both loopback families above. The tests use UDP ports 18120–18121 and TCP ports 18208 and 18644 and create temporary operators and devices in isolated databases.
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 python3 tests/udp_disconnect.py target/debug/radix-server
+python3 tests/radsec_disconnect.py target/debug/radix-server
 ```
 
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
 The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. It exercises a valid ACK, NAK, timeout and refusal before dispatch.
+
+The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. It checks reverse Disconnect ACK, NAK, loss, role checks and accounting for the target and comparison sessions.
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 

@@ -54,6 +54,9 @@ impl DisconnectRequest {
         acct_session_id: &[u8],
         proxy_state: Option<[u8; 16]>,
     ) -> Result<Self, DropReason> {
+        if secret.len() < 16 {
+            return Err(DropReason::Integrity);
+        }
         Self::encode(
             secret,
             identifier,
@@ -74,6 +77,9 @@ impl DisconnectRequest {
         proxy_state: Option<[u8; 16]>,
         selectors: DisconnectSelectors<'_>,
     ) -> Result<Self, DropReason> {
+        if secret.len() < 16 {
+            return Err(DropReason::Integrity);
+        }
         Self::encode(
             secret,
             identifier,
@@ -81,6 +87,25 @@ impl DisconnectRequest {
             acct_session_id,
             proxy_state,
             Some(selectors),
+        )
+    }
+
+    /// Build a Disconnect for an independently authenticated RadSec stream.
+    /// The public RFC 6614 wire value does not authenticate the peer.
+    pub fn new_radsec(
+        identifier: u8,
+        nas_identifier: &[u8],
+        acct_session_id: &[u8],
+        proxy_state: [u8; 16],
+        selectors: Option<DisconnectSelectors<'_>>,
+    ) -> Result<Self, DropReason> {
+        Self::encode(
+            b"radsec",
+            identifier,
+            nas_identifier,
+            acct_session_id,
+            Some(proxy_state),
+            selectors,
         )
     }
 
@@ -92,9 +117,6 @@ impl DisconnectRequest {
         proxy_state: Option<[u8; 16]>,
         selectors: Option<DisconnectSelectors<'_>>,
     ) -> Result<Self, DropReason> {
-        if secret.len() < 16 {
-            return Err(DropReason::Integrity);
-        }
         if [nas_identifier, acct_session_id]
             .iter()
             .any(|value| !(1..=253).contains(&value.len()))
@@ -152,6 +174,19 @@ impl DisconnectRequest {
         if secret.len() < 16 {
             return Err(DropReason::Integrity);
         }
+        self.verify_reply_with_secret(secret, response)
+    }
+
+    /// Verify the reply on the same independently authenticated RadSec stream.
+    pub fn verify_radsec_reply(&self, response: &[u8]) -> Result<DisconnectReply, DropReason> {
+        self.verify_reply_with_secret(b"radsec", response)
+    }
+
+    fn verify_reply_with_secret(
+        &self,
+        secret: &[u8],
+        response: &[u8],
+    ) -> Result<DisconnectReply, DropReason> {
         if !(HEADER..=MAX_PACKET).contains(&response.len())
             || response[1] != self.wire[1]
             || usize::from(u16::from_be_bytes([response[2], response[3]])) != response.len()

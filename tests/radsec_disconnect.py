@@ -1,0 +1,280 @@
+"""A08. Exercise live RadSec Disconnect against a disposable loopback NAS."""
+import argparse
+from contextlib import closing, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import ssl
+import stat
+import subprocess
+import tempfile
+from unittest.mock import patch
+
+import enforcement
+import lab_disconnect
+import m1
+import m1_lab as lab
+import m2
+import m3
+import radsec
+from m0 import ZERO, attr
+from udp_disconnect import NAS, NAS_IDENTIFIER, PORT, SELECTORS
+
+
+WIRE_KEY = b"radsec"
+RADSEC_PORT = 18644
+PRIMARY = m2.SESSION + b"-a"
+SIBLING = m2.SESSION + b"-b"
+LOST = m2.SESSION + b"-lost\x00\xff"
+UNBOUND = m2.SESSION + b"-unbound"
+
+
+@contextmanager
+def operator(binary, config, session, grant, *, token=m3.ADMIN,
+             device=m3.DEVICE, selectors=SELECTORS):
+    env = dict(os.environ, RADIX_TEST_SECRET=radsec.NAS_SECRET.decode("ascii"))
+    args = [binary, "disconnect-session", "--config", config, "--transport", "radsec"]
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            intent = dict(token=token.hex(), device=device, nas=NAS, session=session.hex(),
+                          grant=grant.decode("ascii"), port=PORT)
+            if selectors is not None:
+                intent["selectors"] = selectors
+            enforcement.send(proc, intent)
+            yield proc
+            assert proc.poll() is not None, "Missing RadSec Disconnect result"
+            assert not proc.stdout.read() and not proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def expect_result(proc, outcome):
+    # The local CLI deadline is longer than the reverse RadSec deadline.
+    if not select.select([proc.stdout], [], [], 14)[0]:
+        raise TimeoutError("Missing RadSec Disconnect result")
+    assert json.loads(proc.stdout.readline(2048)) == dict(
+        event="result", outcome=outcome, enforcement="unknown"), outcome
+    assert proc.wait(timeout=5) == 0
+
+
+class Inventory:
+    """Use the NAS session table rather than the IP or the server's database."""
+
+    def __init__(self):
+        self.grants = {}
+        self.nonces = set()
+
+    def observe(self, proc, session):
+        event = enforcement.receive(proc)
+        nonce = event.get("id")
+        assert event == dict(event="observe", id=nonce), event
+        assert len(bytes.fromhex(nonce)) == 16 and nonce not in self.nonces
+        self.nonces.add(nonce)
+        return dict(id=nonce, nas=NAS, nas_identifier=NAS_IDENTIFIER,
+                    session=session.hex(), grant=self.grants[session].decode("ascii"),
+                    port=PORT, selectors=SELECTORS)
+
+
+def received_request(nas, inventory, session, observation):
+    nonce = bytes.fromhex(observation["id"])
+    attrs = (attr(32, NAS_IDENTIFIER.encode("ascii")) + attr(44, session)
+             + attr(5, SELECTORS["nas_port"].to_bytes(4, "big"))
+             + attr(87, PORT.encode("ascii"))
+             + attr(31, SELECTORS["calling_station_id"].encode("ascii"))
+             + attr(1, SELECTORS["user_name"].encode("ascii")))
+    proxy = attr(33, nonce)
+    wire = nas.reply()
+    assert wire == lab_disconnect._frame(40, nonce[0], attrs + proxy, ZERO, WIRE_KEY)
+    assert inventory.grants[session] == observation["grant"].encode("ascii")
+    return wire, proxy
+
+
+def answer(nas, request, code):
+    wire, proxy = request
+    result = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], WIRE_KEY)
+    # Split the ACK header from the rest, independent of TCP segmentation.
+    write(nas, result[:2])
+    write(nas, result[2:])
+
+
+def write(nas, packet):
+    assert nas.run(nas.tls.write, packet) == len(packet)
+
+
+def check_no_request(*sockets):
+    assert not select.select(sockets, [], [], 0.05)[0], "Unsolicited RadSec output"
+
+
+def account(nas, status, session, grant):
+    m2.acknowledge(nas.send, m2.request(status, grant, session=session))
+
+
+def peer(sock, root):
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    # OpenSSL 3.0 builds of Python may expose only set_ecdh_curve, which
+    # rejects X25519 although it appears in the provider's default offer.
+    groups = m1.CLASSICAL if hasattr(ssl.SSLContext, "set_groups") else m1.BOTH
+    nas = radsec.Nas(root, (sock.sendall, lambda: sock.recv(65536)),
+                     cert="mismatch", groups=groups)
+    nas.run(nas.tls.do_handshake)
+    assert nas.tls.version() == "TLSv1.3"
+    return nas
+
+
+def exercise(binary, root, ip):
+    m1.build_peer(root)
+    lab.fixtures(root)
+    write_config = radsec.write_config
+
+    def configured(*args):
+        config = write_config(*args)
+        # Use a dedicated NAS public key with a certificate distinct from A and B.
+        def fingerprint(name):
+            certificate = ssl.PEM_cert_to_DER_cert((root / f"{name}.pem").read_text())
+            return hashlib.sha256(certificate).hexdigest()
+
+        text = config.read_text().replace(fingerprint("a"), fingerprint("mismatch"))
+        config.write_text(text + """
+[radsec_disconnect]
+nas = "lab"
+nas_identifier = "lab"
+socket = "control.sock"
+require_accounting_selectors = true
+""")
+        return config
+
+    config = root / "radix.toml"
+    path = root / "test.db"
+    inventory = Inventory()
+    with patch.object(radsec, "write_config", configured), \
+            patch.object(radsec, "PORT", RADSEC_PORT), \
+            radsec.service(binary, root, [ip], "preferred"), \
+            closing(sqlite3.connect(path)) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as other_wire, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as stray_wire, \
+            patch.object(lab, "KEY", WIRE_KEY):
+        control_mode = (root / "control.sock").stat().st_mode
+        assert stat.S_ISSOCK(control_mode) and stat.S_IMODE(control_mode) == 0o600
+        m3.enroll(root, db)
+        nas, other = peer(wire, root), peer(other_wire, root)
+        stray = peer(stray_wire, root)
+        for session, cert, vlan, stream in ((PRIMARY, "a", 10, nas), (SIBLING, "b", 20, nas),
+                                            (LOST, "a", 10, other),
+                                            (UNBOUND, "a", 10, other)):
+            grant = m1.authenticate(root, db, ip, "TLS1.3", cert=cert,
+                                    expected_vlan=vlan, send_fn=stream.send)
+            inventory.grants[session] = grant
+            if session != UNBOUND:
+                account(stream, m2.START, session, grant)
+        a, b, lost = (inventory.grants[session] for session in (PRIMARY, SIBLING, LOST))
+
+        def begin(session=PRIMARY, **kwargs):
+            return operator(binary, config, session, inventory.grants[session], **kwargs)
+
+        with begin() as proc:
+            expect_result(proc, "ineligible")
+        check_no_request(wire, other_wire, stray_wire)
+        m3.revoke(binary, path, expected=2)
+        committed = m3.snapshot(db)
+
+        for token in (m3.VIEWER, m3.DISABLED):
+            with begin(token=token) as proc:
+                expect_result(proc, "denied")
+        with begin(UNBOUND) as proc:
+            expect_result(proc, "ineligible")
+        with begin(SIBLING, device="b") as proc:
+            expect_result(proc, "ineligible")
+        with begin(selectors=None) as proc:
+            expect_result(proc, "ineligible")
+        with begin() as proc:
+            observation = inventory.observe(proc, PRIMARY)
+            enforcement.send(proc, {**observation, "port": "ether2"})
+            expect_result(proc, "ineligible")
+        with begin() as proc:
+            observation = inventory.observe(proc, PRIMARY)
+            with db:
+                db.execute("UPDATE local_operators SET role='viewer' WHERE id='owner'")
+            enforcement.send(proc, observation)
+            expect_result(proc, "denied")
+        with db:
+            db.execute("UPDATE local_operators SET role='admin' WHERE id='owner'")
+        check_no_request(wire, other_wire, stray_wire)
+
+        with begin(LOST) as proc:
+            observation = inventory.observe(proc, LOST)
+            enforcement.send(proc, observation)
+            request = received_request(other, inventory, LOST, observation)
+            # Another TLS stream for the same pinned NAS cannot complete it.
+            answer(stray, request, lab_disconnect.ACK)
+            expect_result(proc, "unknown")
+        # A lost result neither retransmits on another authenticated stream nor
+        # consumes the persistent revocation. Keep B's stream live for the retry.
+        check_no_request(wire)
+        assert m3.snapshot(db) == committed
+        with socket.create_connection((ip, radsec.PORT), timeout=5) as replacement_wire:
+            replacement = peer(replacement_wire, root)
+            with begin(LOST) as proc:
+                observation = inventory.observe(proc, LOST)
+                enforcement.send(proc, observation)
+                expect_result(proc, "unavailable")
+            check_no_request(wire, replacement_wire)
+            # A reconnect can serve a new authentication even when the old
+            # session has no live control stream.
+            m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                            send_fn=replacement.send)
+        with begin() as proc:
+            observation = inventory.observe(proc, PRIMARY)
+            enforcement.send(proc, observation)
+            answer(nas, received_request(nas, inventory, PRIMARY, observation),
+                   lab_disconnect.NAK)
+            expect_result(proc, "nak")
+        with begin() as proc:
+            observation = inventory.observe(proc, PRIMARY)
+            # An Accounting frame starts before Radix sends the Disconnect.
+            # Both the Accounting response and the reverse ACK must work.
+            interim = m2.request(m2.INTERIM, b, session=SIBLING)
+            write(nas, interim[:2])
+            enforcement.send(proc, observation)
+            request = received_request(nas, inventory, PRIMARY, observation)
+            write(nas, interim[2:])
+            answer(nas, request, lab_disconnect.ACK)
+            del inventory.grants[PRIMARY]
+            m2.acknowledge(lambda _: nas.reply(), interim)
+            expect_result(proc, "ack")
+        assert inventory.grants[SIBLING] == b and PRIMARY not in inventory.grants
+        m2.owners(db, (NAS, a), (NAS, b), (NAS, lost))
+        account(nas, m2.STOP, PRIMARY, a)
+        m2.owners(db, (NAS, b), (NAS, lost))
+        m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked", send_fn=nas.send)
+        m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20, send_fn=nas.send)
+        assert db.execute("SELECT DISTINCT family,transport FROM auth_traces").fetchall() == [
+            (6 if ip == lab.V6 else 4, "radsec")]
+    control = root / "control.sock"
+    assert not control.exists(), "Graceful shutdown left the control socket behind"
+    control.write_text("keep preexisting file\n")
+    env = dict(os.environ, RADIX_TEST_SECRET=radsec.NAS_SECRET.decode("ascii"))
+    failed = subprocess.run([binary, "--config", config], env=env, capture_output=True, timeout=5)
+    assert failed.returncode != 0 and b'"ready"' not in failed.stderr
+    assert control.read_text() == "keep preexisting file\n"
+    print(f"{ip}: live reverse RadSec ACK, NAK, loss, role checks and accounting passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--family", choices=("4", "6"))
+    args = parser.parse_args()
+    if m1.PIPE or not __debug__:
+        raise SystemExit("This test requires assertions and TCP loopback")
+    addresses = {"4": [lab.V4], "6": [lab.V6]}.get(args.family, [lab.V4, lab.V6])
+    for address in addresses:
+        with tempfile.TemporaryDirectory() as directory:
+            exercise(args.binary.resolve(), Path(directory), address)

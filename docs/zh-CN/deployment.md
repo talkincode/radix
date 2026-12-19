@@ -169,7 +169,9 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
 
-如需在兼容的 NAS 上尝试立即移除会话，请显式配置 UDP 控制端点，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。[操作协议](../m3.md#send-one-udp-disconnect)说明如何提交管理员令牌、获取最新 NAS 会话观测并校验应答。请独立确认目标会话状态和两台终端的实际流量。
+如需在兼容的 NAS 上尝试立即移除会话，请配置 [UDP 控制端点](../m3.md#send-one-udp-disconnect)，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。使用 [RadSec 控制套接字](../m3.md#send-one-radsec-disconnect)时，配置 `[radsec_disconnect]`，并以守护进程的操作系统用户运行 `radix-server disconnect-session --config radix.toml --transport radsec`。套接字的父目录须已存在，归守护进程用户所有，权限为 `0700`。目标会话的 Accounting Start 须已在当前经过证书指纹校验的 RadSec 连接上提交。
+
+两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
 

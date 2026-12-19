@@ -21,6 +21,18 @@ struct File {
     management: Option<MutualTlsConfig>,
     console: Option<ConsoleConfig>,
     udp_disconnect: Option<UdpDisconnectConfig>,
+    radsec_disconnect: Option<RadSecDisconnectConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RadSecDisconnectConfig {
+    pub nas: String,
+    pub nas_identifier: String,
+    pub socket: PathBuf,
+    #[serde(default)]
+    #[allow(dead_code)] // Also built into the receive-only examples.
+    pub require_accounting_selectors: bool,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +167,7 @@ pub struct Config {
     pub management: Option<MutualTlsConfig>,
     pub console: Option<ConsoleConfig>,
     pub radsec_pins: HashMap<[u8; 32], String>,
+    pub(crate) radsec_disconnect: Option<RadSecDisconnectConfig>,
     sources: HashMap<IpAddr, usize>,
     secrets: HashMap<String, String>,
 }
@@ -355,6 +368,17 @@ impl Config {
                 return Err("invalid UDP Disconnect settings");
             }
         }
+        if let Some(opts) = &mut file.radsec_disconnect {
+            if !cfg!(unix)
+                || !radsec_pins.values().any(|nas| nas == &opts.nas)
+                || !(1..=253).contains(&opts.nas_identifier.len())
+                || opts.nas_identifier.chars().any(char::is_control)
+                || opts.socket.file_name().is_none()
+            {
+                return Err("invalid RadSec Disconnect settings");
+            }
+            opts.socket = base.join(&opts.socket);
+        }
         let config = Self {
             require_tls_approval: file.require_tls_approval,
             eap_tls: file.eap_tls,
@@ -363,6 +387,7 @@ impl Config {
             management: file.management,
             console: file.console,
             radsec_pins,
+            radsec_disconnect: file.radsec_disconnect,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
             database: base.join(file.database),

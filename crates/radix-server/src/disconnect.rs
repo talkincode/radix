@@ -1,6 +1,7 @@
-//! Explicit operator dispatch of one UDP Disconnect for an observed revoked session.
+//! Explicit operator dispatch of one Disconnect for an observed revoked session.
 use crate::{
     config::{Config, UdpDisconnectConfig, hex32},
+    radsec::SessionKey,
     service::session,
 };
 use radix_radius::{DisconnectReply, DisconnectRequest, DisconnectSelectors};
@@ -19,7 +20,26 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) const USAGE: &str = "disconnect-session --config PATH";
+#[cfg(unix)]
+#[path = "disconnect/local.rs"]
+mod local;
+#[cfg(unix)]
+pub(crate) use local::start_control;
+
+#[cfg(not(unix))]
+pub(crate) fn start_control(
+    _: &mut tokio::task::JoinSet<io::Result<()>>,
+    config: &Config,
+    _: Option<std::sync::Arc<crate::radsec::Transport>>,
+) -> Result<(), &'static str> {
+    if config.radsec_disconnect.is_some() {
+        Err("RadSec Disconnect requires Unix")
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) const USAGE: &str = "disconnect-session --config PATH [--transport udp|radsec]";
 const FRAME_LIMIT: u64 = 4096;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,9 +99,8 @@ fn frames() -> Frames {
     receive
 }
 
-fn receive<T: DeserializeOwned>(frames: &Frames) -> Option<T> {
-    let raw = frames.recv_timeout(OBSERVATION_TIMEOUT).ok()?;
-    serde_json::from_slice(&raw).ok()
+fn parse<T: DeserializeOwned>(raw: Zeroizing<Vec<u8>>) -> Result<T, &'static str> {
+    serde_json::from_slice(&raw).map_err(|_| "unknown")
 }
 
 fn emit(event: Value) -> io::Result<()> {
@@ -107,8 +126,20 @@ fn session_bytes(text: &str) -> Option<Zeroizing<Vec<u8>>> {
         .map(Zeroizing::new)
 }
 
-fn check(store: &Store, token: &[u8; 32], claim: &SessionClaim<'_>) -> Result<(), &'static str> {
-    match store.recheck_revoked_session(token, claim) {
+fn check(
+    database: &Path,
+    token: &[u8; 32],
+    device: &str,
+    key: &SessionKey,
+) -> Result<(), &'static str> {
+    let claim = SessionClaim {
+        device_id: device,
+        nas_id: &key.nas,
+        grant_id: &key.grant,
+        session_token: &key.token,
+    };
+    let store = Store::open_readonly(database).map_err(|_| "unavailable")?;
+    match store.recheck_revoked_session(token, &claim) {
         Ok(true) => Ok(()),
         Ok(false) | Err(RevokeError::NotFound) => Err("ineligible"),
         Err(RevokeError::Forbidden) => Err("denied"),
@@ -116,42 +147,59 @@ fn check(store: &Store, token: &[u8; 32], claim: &SessionClaim<'_>) -> Result<()
     }
 }
 
-fn dispatch(
-    config: &Config,
-    target: &UdpDisconnectConfig,
-    frames: &Frames,
-) -> Result<&'static str, &'static str> {
-    let attempt: Attempt = receive(frames).ok_or("unknown")?;
-    let token = Zeroizing::new(hex32(Zeroizing::new(attempt.token).as_bytes()).ok_or("denied")?);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Udp,
+    RadSec,
+}
+
+struct Target<'a> {
+    nas: &'a str,
+    identifier: &'a str,
+    require_selectors: bool,
+    wire: Wire,
+}
+
+struct Prepared {
+    key: SessionKey,
+    device: String,
+    operator: Zeroizing<[u8; 32]>,
+    request: DisconnectRequest,
+}
+
+fn prepare(
+    database: &Path,
+    target: Target<'_>,
+    secret: &[u8],
+    mut exchange: impl FnMut(Option<Value>) -> Result<Zeroizing<Vec<u8>>, &'static str>,
+) -> Result<Prepared, &'static str> {
+    let attempt: Attempt = parse(exchange(None)?)?;
+    let operator = Zeroizing::new(hex32(Zeroizing::new(attempt.token).as_bytes()).ok_or("denied")?);
     let session = session_bytes(&Zeroizing::new(attempt.session)).ok_or("ineligible")?;
     if attempt.nas != target.nas
         || attempt.port.is_empty()
         || attempt.port.chars().any(char::is_control)
-        || attempt.selectors.is_some() != target.require_accounting_selectors
+        || attempt.selectors.is_some() != target.require_selectors
     {
         return Err("ineligible");
     }
-    let secret = config.nas_secret(&target.nas).ok_or("unavailable")?;
-    let claim = SessionClaim {
-        device_id: &attempt.device,
-        nas_id: &attempt.nas,
-        grant_id: &attempt.grant,
-        session_token: &session::token(secret, &attempt.nas, &session),
+    let key = SessionKey {
+        token: session::token(secret, &attempt.nas, &session),
+        nas: attempt.nas,
+        grant: attempt.grant,
     };
-    let store = Store::open_readonly(&config.database).map_err(|_| "unavailable")?;
-    check(&store, &token, &claim)?;
+    check(database, &operator, &attempt.device, &key)?;
 
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| "unavailable")?;
     let id = format!("{:032x}", u128::from_be_bytes(nonce));
-    emit(json!({"event":"observe","id":id})).map_err(|_| "unknown")?;
-    let observed: Observation = receive(frames).ok_or("unknown")?;
+    let observed: Observation = parse(exchange(Some(json!({"event":"observe","id":id})))?)?;
     if observed.id != id {
         return Err("unknown");
     }
-    if observed.nas != attempt.nas
-        || observed.nas_identifier != target.nas_identifier
-        || observed.grant != attempt.grant
+    if observed.nas != key.nas
+        || observed.nas_identifier != target.identifier
+        || observed.grant != key.grant
         || observed.port != attempt.port
         || observed.selectors != attempt.selectors
         || session_bytes(&Zeroizing::new(observed.session)).as_ref() != Some(&session)
@@ -159,49 +207,120 @@ fn dispatch(
         return Err("ineligible");
     }
 
-    let nas_identifier = target.nas_identifier.as_bytes();
-    let request = match attempt.selectors {
-        Some(selectors) => DisconnectRequest::with_selectors(
+    let identity = target.identifier.as_bytes();
+    let selectors = attempt
+        .selectors
+        .as_ref()
+        .map(|selectors| DisconnectSelectors {
+            nas_port: selectors.nas_port,
+            nas_port_id: &attempt.port,
+            calling_station_id: &selectors.calling_station_id,
+            user_name: &selectors.user_name,
+        });
+    let request = match (target.wire, selectors) {
+        (Wire::RadSec, selectors) => {
+            DisconnectRequest::new_radsec(nonce[0], identity, &session, nonce, selectors)
+                .map_err(|_| "ineligible")?
+        }
+        (Wire::Udp, Some(selectors)) => DisconnectRequest::with_selectors(
             secret,
             nonce[0],
-            nas_identifier,
+            identity,
             &session,
             Some(nonce),
-            DisconnectSelectors {
-                nas_port: selectors.nas_port,
-                nas_port_id: &attempt.port,
-                calling_station_id: &selectors.calling_station_id,
-                user_name: &selectors.user_name,
-            },
+            selectors,
         )
         .map_err(|_| "ineligible")?,
-        None => DisconnectRequest::new(secret, nonce[0], nas_identifier, &session, Some(nonce))
-            .map_err(|_| "unavailable")?,
+        (Wire::Udp, None) => {
+            DisconnectRequest::new(secret, nonce[0], identity, &session, Some(nonce))
+                .map_err(|_| "unavailable")?
+        }
     };
+    Ok(Prepared {
+        key,
+        device: attempt.device,
+        operator,
+        request,
+    })
+}
+
+fn outcome(reply: DisconnectReply) -> &'static str {
+    match reply {
+        DisconnectReply::Ack => "ack",
+        DisconnectReply::Nak => "nak",
+    }
+}
+
+fn result_event(outcome: &'static str) -> Value {
+    json!({"event":"result","outcome":outcome,"enforcement":"unknown"})
+}
+
+fn dispatch(
+    config: &Config,
+    target: &UdpDisconnectConfig,
+    frames: &Frames,
+) -> Result<&'static str, &'static str> {
+    let secret = config.nas_secret(&target.nas).ok_or("unavailable")?;
+    let prepared = prepare(
+        &config.database,
+        Target {
+            nas: &target.nas,
+            identifier: &target.nas_identifier,
+            require_selectors: target.require_accounting_selectors,
+            wire: Wire::Udp,
+        },
+        secret,
+        |event| {
+            if let Some(event) = event {
+                emit(event).map_err(|_| "unknown")?;
+            }
+            frames
+                .recv_timeout(OBSERVATION_TIMEOUT)
+                .map_err(|_| "unknown")
+        },
+    )?;
     let socket = UdpSocket::bind(target.bind).map_err(|_| "unavailable")?;
     socket.connect(target.endpoint).map_err(|_| "unavailable")?;
     socket
         .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(|_| "unavailable")?;
-    // Repeat the database check after the independent observation. Leave the
+    // Repeat the database check after observing the NAS. Leave the
     // transaction before network I/O and never resend an uncertain request.
-    check(&store, &token, &claim)?;
-    if socket.send(request.as_bytes()).map_err(|_| "unknown")? != request.as_bytes().len() {
+    check(
+        &config.database,
+        &prepared.operator,
+        &prepared.device,
+        &prepared.key,
+    )?;
+    if socket
+        .send(prepared.request.as_bytes())
+        .map_err(|_| "unknown")?
+        != prepared.request.as_bytes().len()
+    {
         return Err("unknown");
     }
     let mut response = [0u8; 4097];
     let size = socket.recv(&mut response).map_err(|_| "unknown")?;
-    match request.verify_reply(secret, &response[..size]) {
-        Ok(DisconnectReply::Ack) => Ok("ack"),
-        Ok(DisconnectReply::Nak) => Ok("nak"),
-        Err(_) => Err("unknown"),
-    }
+    prepared
+        .request
+        .verify_reply(secret, &response[..size])
+        .map(outcome)
+        .map_err(|_| "unknown")
 }
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
-    let [flag, path] = args else {
-        eprintln!("Usage: {USAGE}");
-        return ExitCode::from(2);
+    let (flag, path, wire) = match args {
+        [flag, path] => (flag, path, Wire::Udp),
+        [flag, path, option, wire] if option == "--transport" && wire == "udp" => {
+            (flag, path, Wire::Udp)
+        }
+        [flag, path, option, wire] if option == "--transport" && wire == "radsec" => {
+            (flag, path, Wire::RadSec)
+        }
+        _ => {
+            eprintln!("Usage: {USAGE}");
+            return ExitCode::from(2);
+        }
     };
     if flag != "--config" || path.is_empty() || io::stdin().is_terminal() {
         eprintln!("Usage: {USAGE} with redirected standard input");
@@ -210,16 +329,25 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let (config, target) = match Config::load_with_disconnect(Path::new(path)) {
         Ok(config) => config,
         Err(reason) => {
-            eprintln!("UDP Disconnect configuration failed: {reason}");
+            eprintln!("Disconnect configuration failed: {reason}");
             return ExitCode::FAILURE;
         }
     };
+    if wire == Wire::RadSec {
+        #[cfg(unix)]
+        return local::run(&config);
+        #[cfg(not(unix))]
+        {
+            eprintln!("RadSec Disconnect requires Unix");
+            return ExitCode::FAILURE;
+        }
+    }
     let Some(target) = target else {
         eprintln!("UDP Disconnect requires explicit configuration");
         return ExitCode::FAILURE;
     };
     let outcome = dispatch(&config, &target, &frames()).unwrap_or_else(|outcome| outcome);
-    if emit(json!({"event":"result","outcome":outcome,"enforcement":"unknown"})).is_ok() {
+    if emit(result_event(outcome)).is_ok() {
         ExitCode::SUCCESS
     } else {
         eprintln!("UDP Disconnect result output failed");

@@ -70,18 +70,21 @@ UDP 实验检查 VLAN 10 和 20、地址轮换、迟到的计费报文和写入�
 
 ## 验证本地撤权
 
-沿用上述 Linux 依赖和双栈回环环境。测试使用 UDP 18120–18121 和 TCP 18208 端口，在独立数据库里创建临时操作员和设备。
+沿用上述 Linux 依赖和双栈回环环境。测试使用 UDP 18120–18121 和 TCP 18208、18644 端口，在独立数据库里创建临时操作员和设备。
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 python3 tests/udp_disconnect.py target/debug/radix-server
+python3 tests/radsec_disconnect.py target/debug/radix-server
 ```
 
 第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
 第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。
+
+第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。检查反向 Disconnect 的 ACK、NAK、应答丢失、角色授权，以及目标会话和对照会话的计费。
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 

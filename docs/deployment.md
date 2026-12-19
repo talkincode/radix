@@ -169,7 +169,9 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
 
-To attempt immediate removal on a compatible NAS, explicitly configure the UDP control endpoint and run `radix-server disconnect-session --config radix.toml` from a trusted local controller. The [operator protocol](m3.md#send-one-udp-disconnect) describes the fresh NAS observation, administrator token and reply validation. Confirm the affected session and both clients' traffic independently.
+To attempt immediate removal on a compatible NAS, configure the [UDP control endpoint](m3.md#send-one-udp-disconnect) and run `radix-server disconnect-session --config radix.toml` from a trusted local controller. For a [RadSec control socket](m3.md#send-one-radsec-disconnect), configure `[radsec_disconnect]` and run `radix-server disconnect-session --config radix.toml --transport radsec` under the daemon's operating system user. The socket requires an existing daemon-owned directory with mode `0700`. The exact Accounting Start must have committed on the active pinned RadSec stream.
+
+Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
 For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), set `require_accounting_selectors = true` and supply the matching port, caller and username evidence in both controller frames.
 
