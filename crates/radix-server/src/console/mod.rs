@@ -17,9 +17,9 @@ use crate::{
 use http::{Endpoint, Fields};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
-    AuditError, ConsoleError, ConsolePage, ConsoleSessionFilter, EnrollmentError, OperatorAccess,
-    OperatorAuth, OperatorCapability, OperatorLevel, Paged, PolicyAction, PolicyError, Revocation,
-    RevocationReason, RevokeError, Store,
+    AuditError, ConsoleAuditTimeRange, ConsoleError, ConsolePage, ConsoleSessionFilter,
+    EnrollmentError, OperatorAccess, OperatorAuth, OperatorCapability, OperatorLevel, Paged,
+    PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError, Store,
 };
 use rustls::pki_types::UnixTime;
 use sessions::{Identity, Peer, Proof, Sessions, hex, secret};
@@ -33,6 +33,7 @@ use tokio::{
     time::timeout,
 };
 use ui::{Actor, Locale, Preferences, Theme, Tone};
+use x509_cert::der::DateTime;
 use zeroize::Zeroizing;
 
 const DEFAULT_LIMIT: u16 = 25;
@@ -147,6 +148,7 @@ pub(crate) struct Console {
 #[derive(Clone, Copy)]
 enum Error {
     Invalid,
+    AuditTime,
     Password,
     Limited,
     Forbidden,
@@ -163,6 +165,11 @@ impl Error {
     fn response_to(self, preferences: Preferences, back: Option<&BackTarget>) -> Response {
         let (status, title, message) = match self {
             Self::Invalid => (400, "Invalid request", "Check the input and try again."),
+            Self::AuditTime => (
+                400,
+                "Invalid request",
+                "Enter a valid UTC range. The start must be at or before the end.",
+            ),
             Self::Password => (
                 400,
                 "Password requirements",
@@ -1055,10 +1062,11 @@ impl Console {
                     results: None,
                 }),
                 Page::Audit => {
-                    let (rows, snapshot) = db.console_audit_page(
+                    let (rows, snapshot) = db.console_audit_page_in_range(
                         identity.auth(),
                         query.action.as_deref(),
                         query.q.as_deref(),
+                        query.audit_time_range(),
                         window,
                         query.snapshot,
                     )?;
@@ -1277,6 +1285,37 @@ impl BackTarget {
     }
 }
 
+#[derive(Clone)]
+struct AuditMinute {
+    input: String,
+    unix_seconds: i64,
+}
+
+impl AuditMinute {
+    fn parse(value: &str) -> Result<Self> {
+        if value.len() != 16 {
+            return Err(Error::AuditTime);
+        }
+        let utc: DateTime = format!("{value}:00Z")
+            .parse()
+            .map_err(|_| Error::AuditTime)?;
+        let unix_seconds =
+            i64::try_from(utc.unix_duration().as_secs()).map_err(|_| Error::AuditTime)?;
+        Ok(Self {
+            input: value.to_owned(),
+            unix_seconds,
+        })
+    }
+
+    fn field(fields: &Fields, name: &str) -> Result<Option<Self>> {
+        fields
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .map(Self::parse)
+            .transpose()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Query {
     device: Option<String>,
@@ -1286,6 +1325,8 @@ struct Query {
     open: Option<String>,
     transport: Option<String>,
     action: Option<String>,
+    audit_from: Option<AuditMinute>,
+    audit_to: Option<AuditMinute>,
     limit: Option<u16>,
     page: Option<u32>,
     snapshot: Option<i64>,
@@ -1311,7 +1352,9 @@ impl Query {
             Page::Credentials | Page::Policies | Page::Enforcement => {
                 &["device", "limit", "page", "back"]
             }
-            Page::Audit => &["action", "q", "limit", "page", "snapshot", "back"],
+            Page::Audit => &[
+                "action", "q", "from", "to", "limit", "page", "snapshot", "back",
+            ],
             Page::Operators => &["limit", "page", "back"],
             _ => &["back"],
         }) {
@@ -1334,6 +1377,13 @@ impl Query {
         {
             return Err(Error::Invalid);
         }
+        let audit_from = AuditMinute::field(fields, "from")?;
+        let audit_to = AuditMinute::field(fields, "to")?;
+        if let (Some(from), Some(to)) = (&audit_from, &audit_to)
+            && from.unix_seconds > to.unix_seconds
+        {
+            return Err(Error::AuditTime);
+        }
         Ok(Self {
             device: field_id(fields.get("device"))?.map(str::to_owned),
             session,
@@ -1342,6 +1392,8 @@ impl Query {
             open: open.map(str::to_owned),
             transport: transport.map(str::to_owned),
             action: field_id(fields.get("action"))?.map(str::to_owned),
+            audit_from,
+            audit_to,
             limit: fields
                 .get("limit")
                 .map(|value| limit(Some(value)))
@@ -1369,9 +1421,22 @@ impl Query {
             open: self.open.as_deref(),
             transport: self.transport.as_deref(),
             action: self.action.as_deref(),
+            from: self.audit_from.as_ref().map(|minute| minute.input.as_str()),
+            to: self.audit_to.as_ref().map(|minute| minute.input.as_str()),
             limit: self.limit,
             page: self.page,
             snapshot: self.snapshot,
+        }
+    }
+
+    fn audit_time_range(&self) -> ConsoleAuditTimeRange {
+        ConsoleAuditTimeRange {
+            from: self.audit_from.as_ref().map(|minute| minute.unix_seconds),
+            // An end entered with minute precision includes all of that minute.
+            before: self
+                .audit_to
+                .as_ref()
+                .map(|minute| minute.unix_seconds + 60),
         }
     }
 
@@ -1498,4 +1563,36 @@ fn set_preferences(fields: &Fields) -> Result<Response> {
         return Err(Error::Invalid);
     }
     Ok(Response::redirect(next).preferences_cookie(Preferences { locale, theme }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_minute_accepts_native_utc_input_and_rejects_invalid_dates() {
+        for (value, seconds) in [
+            ("1970-01-01T00:00", 0),
+            ("2000-02-29T12:34", 951_827_640),
+            ("9999-12-31T23:59", 253_402_300_740),
+        ] {
+            assert_eq!(
+                AuditMinute::parse(value).ok().map(|m| m.unix_seconds),
+                Some(seconds)
+            );
+        }
+        for value in [
+            "1969-12-31T23:59",
+            "2100-02-29T00:00",
+            "2026-04-31T12:00",
+            "2026-01-01T24:00",
+            "2026-01-01T12:00Z",
+            "2026-01-01 12:00",
+        ] {
+            assert!(
+                matches!(AuditMinute::parse(value), Err(Error::AuditTime)),
+                "{value}"
+            );
+        }
+    }
 }

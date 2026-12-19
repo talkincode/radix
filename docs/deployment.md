@@ -245,7 +245,7 @@ target/debug/radix-server operator-bootstrap --database radix.db --username admi
 
 Open `https://radix.test:19444/console/` and sign in with the username and password. In **My operator account**, confirm the current password to enroll a Passkey. Later sign-ins can use the username and Passkey. In **Operator management**, an administrator can create separate operators, select `viewer`, `operator` or `admin`, assign individual capabilities, disable an account and reset its password. A new account or administrator reset requires a password change at the next sign-in. A reset revokes that account’s existing Passkeys and sessions. Use **My operator account** to change your own password or remove an authenticator. The interface supports English, Simplified Chinese, and light, dark or system appearance.
 
-Records are paginated. Audit paging preserves the filters and result window. Start a fresh search to see new entries. Returning from a detail restores the source page.
+Records are paginated. In **Audit**, select the number of records per page and optionally filter by start and end times in UTC. Both endpoint minutes are included. Paging preserves the filters and result window. Apply the filters again to start at page one and see new entries. Returning from a detail restores the source page.
 
 For administrator recovery on the trusted host, use the same password input convention. Recovery replaces the password for an existing managed administrator and revokes its previous Passkeys and sessions.
 

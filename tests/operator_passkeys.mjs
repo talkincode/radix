@@ -1,4 +1,4 @@
-// Drive Radix's native WebAuthn forms against Chromium's disposable authenticator.
+// Exercise the operator console and native WebAuthn forms in a disposable Chromium profile.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
@@ -10,7 +10,7 @@ const [chromium, fixture, origin, screenshots] = process.argv.slice(2);
 let stdin = "";
 process.stdin.setEncoding("utf8");
 for await (const chunk of process.stdin) stdin += chunk;
-const credentials = JSON.parse(stdin);
+const { credentials, audit_filter: auditFilter } = JSON.parse(stdin);
 const certificate = new X509Certificate(await readFile(join(fixture, "browser.pem")));
 const spki = certificate.publicKey.export({ type: "spki", format: "der" });
 const pin = createHash("sha256").update(spki).digest("base64");
@@ -323,22 +323,84 @@ try {
   await layout(390, "Mobile device pagination");
   await capture("mobile-device-pager-zh-dark");
 
-  await navigate("/console/audit?limit=1", next);
-  const auditPage = await inBrowser((selector) => {
-    const url = new URL(document.querySelector(selector).href);
-    return { number: url.searchParams.get("page"), snapshot: url.searchParams.get("snapshot") };
-  }, next);
-  assert.equal(auditPage.number, "2");
-  assert.ok(Number(auditPage.snapshot) > 0);
+  const audit = "/console/audit";
+  const auditForm = `form[action="${audit}"]`;
+  const previous = 'nav.rx-pagination a[rel="prev"]';
+  const reset = `${auditForm} a[href="${audit}"]`;
+  await navigate(`${audit}?limit=1`, next);
+  const pageSize = await inBrowser((selector) => {
+    const select = document.querySelector(selector).elements.namedItem("limit");
+    return { value: select.value, choices: [...select.options].map(({ value }) => value) };
+  }, auditForm);
+  assert.equal(pageSize.value, "1");
+  assert.deepEqual(pageSize.choices.map(Number).sort((a, b) => a - b), [1, 5, 10, 25, 50, 100]);
   await inBrowser((selector) => document.querySelector(selector).click(), next);
-  await waitFor("the mobile audit list's second page", () => inBrowser((snapshot) => {
-    const query = new URLSearchParams(location.search);
-    return location.pathname === "/console/audit" && query.get("page") === "2" && query.get("snapshot") === snapshot;
-  }, auditPage.snapshot));
-  await layout(390, "Mobile audit pagination");
-  await capture("mobile-audit-pager-zh-dark");
+  await waitFor("the audit page at its original size", () => inBrowser((selector) => (
+    Boolean(document.querySelector(selector)) && new URLSearchParams(location.search).get("page") === "2"
+  ), previous));
 
+  await viewport(320, 640, true);
+  await layout(320, "Narrow audit filters");
+  await viewport(390, 844, true);
+  const auditControls = await inBrowser((selector) => {
+    const form = document.querySelector(selector);
+    const controls = form.querySelectorAll("input, select, button, a");
+    return [...controls].map((control) => {
+      const { left, right, width, height } = control.getBoundingClientRect();
+      return { name: control.name || control.textContent.trim(), left, right, width, height };
+    });
+  }, auditForm);
+  assert.equal(auditControls.length, 7);
+  assert.ok(auditControls.every(({ left, right, width, height }) => left >= 0 && right <= 390
+    && width >= 44 && height >= 44), `Audit filters fit touch controls: ${JSON.stringify(auditControls)}`);
+
+  const criteria = { ...auditFilter, limit: "5" };
+  const checkAudit = (page, snapshot, rows) => inBrowser((path, fields, number, token, count) => {
+    const form = document.querySelector(`form[action="${path}"]`);
+    if (location.pathname !== path || !form || document.readyState !== "complete") return false;
+    const query = new URLSearchParams(location.search);
+    return query.get("page") === number && query.get("snapshot") === token
+      && Object.entries(fields).every(([name, value]) => (
+        query.get(name) === value && form.elements.namedItem(name).value === value
+      ))
+      && document.querySelectorAll("main tbody tr").length === count;
+  }, audit, criteria, page, snapshot, rows);
+
+  await submit(auditForm, criteria, 'button[type="submit"]');
+  await waitFor("audit filters applied from page two", () => checkAudit(null, null, 5));
+  await layout(390, "Mobile audit filters");
+  await capture("mobile-audit-filters-zh-dark");
+  const [snapshot, nextHeight] = await inBrowser((selector) => {
+    const control = document.querySelector(selector);
+    return [new URL(control.href).searchParams.get("snapshot"), control.getBoundingClientRect().height];
+  }, next);
+  assert.ok(Number(snapshot) > 0);
+  assert.ok(nextHeight >= 44, `Next page touch target is ${nextHeight}px tall`);
+  await inBrowser((selector) => document.querySelector(selector).click(), next);
+  await waitFor("the filtered mobile audit list's second page", () => checkAudit("2", snapshot, 2));
+  await layout(390, "Mobile audit pagination");
+  const previousBounds = await inBrowser((selector) => {
+    const control = document.querySelector(selector);
+    control.closest("nav").scrollIntoView({ block: "center" });
+    const { top, bottom, height } = control.getBoundingClientRect();
+    return { top, bottom, height, viewport: innerHeight };
+  }, previous);
+  assert.ok(previousBounds.height >= 44 && previousBounds.top >= 0 && previousBounds.bottom <= previousBounds.viewport,
+            `Previous page touch target is visible: ${JSON.stringify(previousBounds)}`);
+  await capture("mobile-audit-pager-zh-dark");
+  await inBrowser((selector) => document.querySelector(selector).click(), previous);
+  await waitFor("return to filtered audit page one", () => checkAudit("1", snapshot, 5));
   await viewport(1440, 1000, false);
+  await layout(1440, "Desktop audit filters");
+  await capture("desktop-audit-filters-zh-dark");
+  await inBrowser((selector) => document.querySelector(selector).click(), reset);
+  await waitFor("reset audit filters", () => inBrowser((path, selector) => {
+    const form = document.querySelector(selector);
+    return location.pathname === path && !location.search && form
+      && ["action", "q", "from", "to"].every((name) => form.elements.namedItem(name).value === "")
+      && form.elements.namedItem("limit").value === "25";
+  }, audit, auditForm));
+
   await navigate("/console/operators", createOperator);
   assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "操作员管理");
   await capture("desktop-operators-zh-dark");

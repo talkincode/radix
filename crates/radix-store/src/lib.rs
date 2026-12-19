@@ -10,10 +10,11 @@ mod diagnostics;
 pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
 mod console;
 pub use console::{
-    ConsoleAddress, ConsoleAudit, ConsoleCertificate, ConsoleDecision, ConsoleDevice,
-    ConsoleEndpoint, ConsoleEnforcement, ConsoleEnrollment, ConsoleError, ConsoleInvitation,
-    ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview, ConsolePage, ConsolePolicy,
-    ConsoleRevocation, ConsoleRole, ConsoleSession, ConsoleSessionFilter, Paged,
+    ConsoleAddress, ConsoleAudit, ConsoleAuditTimeRange, ConsoleCertificate, ConsoleDecision,
+    ConsoleDevice, ConsoleEndpoint, ConsoleEnforcement, ConsoleEnrollment, ConsoleError,
+    ConsoleInvitation, ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview,
+    ConsolePage, ConsolePolicy, ConsoleRevocation, ConsoleRole, ConsoleSession,
+    ConsoleSessionFilter, Paged,
 };
 mod operators;
 pub use operators::{

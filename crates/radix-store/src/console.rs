@@ -257,6 +257,15 @@ pub struct ConsoleAudit {
     pub created_at: i64,
 }
 
+/// Optional Unix-second bounds on audit event timestamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConsoleAuditTimeRange {
+    /// Include events at or after this timestamp.
+    pub from: Option<i64>,
+    /// Include events strictly before this timestamp.
+    pub before: Option<i64>,
+}
+
 fn list<T>(
     tx: &Transaction<'_>,
     sql: &str,
@@ -296,6 +305,7 @@ fn audit(
     action: Option<&str>,
     target: Option<&str>,
     query: Option<&str>,
+    range: ConsoleAuditTimeRange,
     window: ConsolePage,
     snapshot: Option<i64>,
 ) -> Result<Paged<Vec<ConsoleAudit>>, ConsoleError> {
@@ -314,6 +324,7 @@ fn audit(
                  AND a.action IN ('certificate_issued','certificate_renewed','certificate_revoked')
              WHERE (?1 IS NULL OR a.action=?1) AND (?2 IS NULL OR a.target_id=?2)
                AND a.id<=?6
+               AND (?7 IS NULL OR a.created_at>=?7) AND (?8 IS NULL OR a.created_at<?8)
                AND a.action IN ('device_disabled','certificate_revoked','invitation_created',
                     'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved',
                     'operator_bootstrapped','operator_recovered','operator_created','operator_access_changed',
@@ -323,7 +334,16 @@ fn audit(
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
          ORDER BY id DESC LIMIT ?4 OFFSET ?5",
-        params![action, target, query, limit, offset, snapshot.unwrap_or(i64::MAX)],
+        params![
+            action,
+            target,
+            query,
+            limit,
+            offset,
+            snapshot.unwrap_or(i64::MAX),
+            range.from,
+            range.before,
+        ],
         |row| {
             Ok(ConsoleAudit {
                 id: row.get(0)?,
@@ -421,7 +441,16 @@ impl Store {
                 queued_revocations,
                 decisions,
                 audit: if access.allows(OperatorCapability::Audit) {
-                    audit(tx, None, None, None, ConsolePage::first(limit), None)?.data
+                    audit(
+                        tx,
+                        None,
+                        None,
+                        None,
+                        ConsoleAuditTimeRange::default(),
+                        ConsolePage::first(limit),
+                        None,
+                    )?
+                    .data
                 } else {
                     Vec::new()
                 },
@@ -823,7 +852,15 @@ impl Store {
                     })
                 },
             )?;
-            let mut devices = audit(tx, Some("device_disabled"), device, None, window, None)?;
+            let mut devices = audit(
+                tx,
+                Some("device_disabled"),
+                device,
+                None,
+                ConsoleAuditTimeRange::default(),
+                window,
+                None,
+            )?;
             if !show_audit {
                 for entry in &mut devices.data {
                     entry.actor.clear();
@@ -864,12 +901,38 @@ impl Store {
         window: ConsolePage,
         snapshot: Option<i64>,
     ) -> Result<(Paged<Vec<ConsoleAudit>>, i64), ConsoleError> {
+        self.console_audit_page_in_range(
+            auth,
+            action,
+            query,
+            ConsoleAuditTimeRange::default(),
+            window,
+            snapshot,
+        )
+    }
+
+    /// Page matching audit events in descending row ID order under a stable snapshot.
+    /// When both timestamp bounds are present, `from` must precede `before`.
+    pub fn console_audit_page_in_range<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        action: Option<&str>,
+        query: Option<&str>,
+        range: ConsoleAuditTimeRange,
+        window: ConsolePage,
+        snapshot: Option<i64>,
+    ) -> Result<(Paged<Vec<ConsoleAudit>>, i64), ConsoleError> {
         self.console_read(auth, |tx, access| {
             if !access.allows(OperatorCapability::Audit) {
                 return Err(ConsoleError::Forbidden);
             }
             check_text(action)?;
             check_text(query)?;
+            if let (Some(from), Some(before)) = (range.from, range.before)
+                && from >= before
+            {
+                return Err(ConsoleError::Invalid);
+            }
             let high_water: i64 = tx.query_row(
                 "SELECT max(0,coalesce(max(id),0)) FROM audit_logs",
                 [],
@@ -880,7 +943,7 @@ impl Store {
                 return Err(ConsoleError::Invalid);
             }
             Ok((
-                audit(tx, action, None, query, window, Some(snapshot))?,
+                audit(tx, action, None, query, range, window, Some(snapshot))?,
                 snapshot,
             ))
         })
@@ -1034,6 +1097,84 @@ mod tests {
             .unwrap();
         assert!(latest > snapshot);
         assert_eq!(page.data[0].target_id, "fixture-latest");
+    }
+
+    #[test]
+    fn console_audit_time_range_filters_before_paging_under_the_same_snapshot() {
+        let store = fixture().unwrap();
+        let insert = |action, target, created_at| {
+            store
+                .0
+                .execute(
+                    "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+                     VALUES ('operator',?1,?2,'policy change',?3)",
+                    params![action, target, created_at],
+                )
+                .unwrap();
+        };
+        insert("policy_set", "fixture-too-early", 19);
+        insert("policy_set", "fixture-inside", 22);
+        insert("policy_set", "fixture-at-start", 20);
+        insert("policy_set", "fixture-at-end", 23);
+        insert("operator_created", "fixture-other-action", 21);
+        insert("policy_set", "unmatched-target", 21);
+
+        let range = ConsoleAuditTimeRange {
+            from: Some(20),
+            before: Some(23),
+        };
+        let page = |range, offset, snapshot| {
+            store.console_audit_page_in_range(
+                &VIEWER,
+                Some("policy_set"),
+                Some("FIXTURE"),
+                range,
+                ConsolePage { limit: 1, offset },
+                snapshot,
+            )
+        };
+        let (first, snapshot) = page(range, 0, None).unwrap();
+        assert!(first.has_next);
+        assert_eq!(first.data[0].target_id, "fixture-at-start");
+        insert("policy_set", "fixture-new-arrival", 21);
+        let (second, anchor) = page(range, 1, Some(snapshot)).unwrap();
+        assert_eq!(anchor, snapshot);
+        assert!(!second.has_next);
+        assert_eq!(second.data[0].target_id, "fixture-inside");
+
+        for (range, expected) in [
+            (
+                ConsoleAuditTimeRange {
+                    from: None,
+                    before: Some(20),
+                },
+                "fixture-too-early",
+            ),
+            (
+                ConsoleAuditTimeRange {
+                    from: Some(23),
+                    before: None,
+                },
+                "fixture-at-end",
+            ),
+        ] {
+            let (result, _) = page(range, 0, None).unwrap();
+            assert!(!result.has_next);
+            assert_eq!(result.data[0].target_id, expected);
+        }
+        for before in [19, 20] {
+            assert!(matches!(
+                page(
+                    ConsoleAuditTimeRange {
+                        from: Some(20),
+                        before: Some(before),
+                    },
+                    0,
+                    None
+                ),
+                Err(ConsoleError::Invalid)
+            ));
+        }
     }
 
     #[test]
