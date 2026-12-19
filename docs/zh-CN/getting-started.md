@@ -142,7 +142,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
+检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。每种网络配置还应输出 `Recovered MCP viewer rotation, rollback and restart passed`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
 
 ## 验证单栈无回退
 

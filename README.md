@@ -21,7 +21,7 @@
 - [Disconnect enrollment](docs/m5.md#separate-management-link) while keeping management on a separate virtual link. Verify a policy rollback after a restart and reject a replayed invitation when the link returns.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.
-- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running.
+- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running. After viewer token rotation, restart the reader and verify that the old token is denied.
 
 ## Try it locally
 
