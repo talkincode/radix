@@ -34,7 +34,7 @@ Unauthorized access through either family fails the test. Mark unsupported capab
 
 On an RB4011iGS+ with RouterOS 7.22.3, the [accounting selector profile](m3.md#require-the-accounting-selectors) removed one wired 802.1X session after an authenticated IPv4/UDP Disconnect-ACK. Before sending, the operator matched the live session ID to an authenticated accounting packet and its Radix grant. A request with NAS-Identifier and Acct-Session-Id alone returned NAK in the same setup. The request with the additional observed port, caller and username fields removed the targeted session. The other physical port retained its original session and IPv4 and IPv6 traffic. A separate run had already observed an ACK while both sessions stayed active with the shorter request.
 
-Use the exact fields from this NAS session. Keep the controller and NAS registration isolated from existing RADIUS services. Preserve independent management and verify the reply, the NAS session and endpoint traffic separately. [Field evidence](evidence.md) records the result and remaining scope.
+Use the exact fields from this NAS session. Keep the controller and NAS registration isolated from existing RADIUS services. Preserve independent management and verify the reply, the NAS session and endpoint traffic separately. The [field acceptance record](field-evidence/a06-routeros-2026-12-19.md) gives the observed results, traffic counts and restoration checks.
 
 ## Offline record checks
 
