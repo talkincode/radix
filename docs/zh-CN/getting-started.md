@@ -123,6 +123,14 @@ python3 tests/console.py target/debug/radix-server
 
 IPv4、IPv6 和双栈监听配置各应输出 `Console pages, roles, workflows and recovery passed`。如需用自己的实验凭据在浏览器中打开管理台，参见[启用浏览器管理台](deployment.md#启用浏览器管理台)。
 
+要验证独立管理台监听器上的操作员密码与 Passkey，请在现有令牌管理台测试完成后运行操作员管理台测试。
+
+```sh
+python3 tests/operator_console.py target/debug/radix-server
+```
+
+要在浏览器中试用操作员账号，请按[启用浏览器管理台](deployment.md#启用浏览器管理台)配置独立监听器，从可信主机创建第一位管理员，再到账号页用受信任的认证器登记 Passkey。
+
 ## 验证 TLS 审批
 
 沿用证书登记实验依赖，启用两种地址族的回环，使用链接到 OpenSSL 3.5 或更高版本的 Python。确保 UDP 18120–18121、TCP 18208、18443 和 19443 端口空闲。测试使用临时数据库与凭据。

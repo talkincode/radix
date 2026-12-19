@@ -12,6 +12,7 @@ pub(crate) struct Services {
     pub radsec: Option<Arc<radsec::Transport>>,
     pub enrollment: Option<Arc<https::Transport>>,
     pub management: Option<Arc<https::Transport>>,
+    pub console: Option<Arc<https::Transport>>,
 }
 
 // Keep this projection limited to public, reviewable TLS identity data.
@@ -22,8 +23,17 @@ pub(crate) struct Policy<'a> {
     radsec: Option<&'a Profile>,
     enrollment: Option<&'a Profile>,
     management: Option<&'a Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    console: Option<ConsolePolicy<'a>>,
     issuing_ca_sha256: Option<&'a str>,
     nas_pins_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConsolePolicy<'a> {
+    tls: &'a Profile,
+    origins: &'a [String],
+    rp_id: Option<&'a str>,
 }
 
 impl Policy<'_> {
@@ -61,6 +71,17 @@ impl Services {
                 )
             })
             .transpose()?;
+        let console = config
+            .console
+            .as_ref()
+            .filter(|settings| settings.managed())
+            .map(|_| {
+                https::Transport::operator_console(
+                    config,
+                    enrollment.as_ref().and_then(|service| service.issuer_id()),
+                )
+            })
+            .transpose()?;
 
         // Compare in-memory anchors. Reopening a path could check a different
         // trust bundle if the operator replaces files during startup.
@@ -82,10 +103,11 @@ impl Services {
             radsec,
             enrollment,
             management,
+            console,
         })
     }
 
-    pub fn policy(&self, config: &Config) -> Policy<'_> {
+    pub fn policy<'a>(&'a self, config: &'a Config) -> Policy<'a> {
         let nas_pins_sha256 = self.radsec.as_ref().map(|_| {
             let mut pins = config.radsec_pins.iter().collect::<Vec<_>>();
             pins.sort_unstable();
@@ -104,6 +126,13 @@ impl Services {
             radsec: self.radsec.as_ref().map(|s| s.server.profile.as_ref()),
             enrollment: self.enrollment.as_ref().map(|s| s.server.profile.as_ref()),
             management: self.management.as_ref().map(|s| s.server.profile.as_ref()),
+            console: self.console.as_ref().zip(config.console.as_ref()).map(
+                |(service, settings)| ConsolePolicy {
+                    tls: service.server.profile.as_ref(),
+                    origins: &settings.origins,
+                    rp_id: settings.rp_id.as_deref(),
+                },
+            ),
             issuing_ca_sha256: self.enrollment.as_ref().and_then(|s| s.issuer_id()),
             nas_pins_sha256,
         }

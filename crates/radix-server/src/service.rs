@@ -88,7 +88,7 @@ struct RadSecPeer<'a> {
 impl Handler {
     pub(crate) fn new(config: Config, services: Services) -> Result<Self, &'static str> {
         let mut db = if config.require_tls_approval {
-            Store::open_existing(&config.database)
+            Store::open_for_tls_service(&config.database, &services.policy(&config).digest()?)
         } else {
             Store::open(&config.database)
         }
@@ -527,6 +527,14 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         start_listeners(
             &mut listeners,
             &config.management.as_ref().unwrap().bind,
+            TcpService::Https(transport.clone(), requests.clone()),
+            16,
+        )?;
+    }
+    if let Some(transport) = &services.console {
+        start_listeners(
+            &mut listeners,
+            &config.console.as_ref().unwrap().bind,
             TcpService::Https(transport.clone(), requests),
             16,
         )?;
@@ -535,7 +543,17 @@ async fn serve(config: Config) -> Result<(), &'static str> {
     let mut handler = Handler::new(config, services)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","tls_approval_version":handler.tls_approval_version,"management":handler.config.management.as_ref().map(|o| &o.bind),"enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
+        json!({
+            "event": "ready",
+            "tls_approval_version": handler.tls_approval_version,
+            "management": handler.config.management.as_ref().map(|o| &o.bind),
+            "console": handler.config.console.as_ref().filter(|o| o.managed()).map(|o| &o.bind),
+            "enrollment": handler.config.enrollment.as_ref().map(|o| &o.bind),
+            "radsec": handler.config.radsec.as_ref().map(|o| &o.bind),
+            "auth": handler.config.auth_bind,
+            "acct": handler.config.acct_bind,
+            "eap_tls": handler.eap.is_some()
+        })
     );
     let mut cursor = 0;
     let mut buf = [0; 65535];

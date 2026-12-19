@@ -174,6 +174,32 @@ key_file = "server.key"
         stage(managed=False)
         unavailable()
         stage()
+        # A new browser HTTPS listener and its relying-party binding require approval.
+        original_config = config.read_text()
+        browser_binds = [f"[{ip}]:20444" if ":" in ip else f"{ip}:20444" for ip in ips]
+        origin = "https://radix.test:20444"
+        browser_config = original_config + f"""
+[console]
+bind = {json.dumps(browser_binds)}
+origins = [{json.dumps(origin)}]
+cert_file = "server.pem"
+key_file = "server.key"
+rp_id = "radix.test"
+"""
+        config.write_text(browser_config)
+        candidate = command("tls-review")
+        assert candidate["candidate_sha256"] != initial
+        assert candidate["policy"]["console"] == {
+            "tls": {"mode": "preferred", "server_chain_sha256": [fingerprint("server")],
+                    "client_ca_sha256": []}, "origins": [origin], "rp_id": "radix.test",
+        }
+        unavailable()
+        config.write_text(browser_config.replace(origin, "https://radix.test:20445"))
+        assert command("tls-review")["candidate_sha256"] != candidate["candidate_sha256"]
+        config.write_text(browser_config.replace('rp_id = "radix.test"', 'rp_id = "elsewhere.test"'))
+        command("tls-review", denied=True)
+        stage()
+        assert review(1, initial) == initial
         # A fresh review of modified files must not authorize the old digest.
         trust.write_bytes(original)
         unavailable()

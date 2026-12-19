@@ -65,6 +65,19 @@ pub type RadSecConfig = MutualTlsConfig;
 #[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     pub origins: Vec<String>,
+    #[serde(default)]
+    pub bind: Vec<SocketAddr>,
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
+    pub rp_id: Option<String>,
+}
+
+impl ConsoleConfig {
+    pub(crate) fn managed(&self) -> bool {
+        !self.bind.is_empty()
+    }
 }
 
 #[derive(Deserialize)]
@@ -259,12 +272,10 @@ impl Config {
                 .iter()
                 .chain(&file.management)
                 .flat_map(|r| &r.bind)
-                .chain(file.enrollment.iter().flat_map(|e| &e.bind)),
+                .chain(file.enrollment.iter().flat_map(|e| &e.bind))
+                .chain(file.console.iter().flat_map(|c| &c.bind)),
         )?;
-        if let Some(console) = &file.console {
-            if file.management.is_none() {
-                return Err("console requires management HTTPS");
-            }
+        if let Some(console) = &mut file.console {
             if !(1..=16).contains(&console.origins.len())
                 || console.origins.iter().collect::<HashSet<_>>().len() != console.origins.len()
                 || !console
@@ -273,6 +284,26 @@ impl Config {
                     .all(|origin| crate::console::valid_origin(origin))
             {
                 return Err("invalid console origins");
+            }
+            if console.managed() {
+                match (&mut console.cert_file, &mut console.key_file) {
+                    (Some(cert), Some(key)) => resolve_tls(
+                        base,
+                        &console.post_quantum,
+                        [cert, key],
+                        "invalid console TLS settings",
+                    )?,
+                    _ => return Err("console HTTPS requires a certificate and key"),
+                }
+                if console.rp_id.is_some() && console.origins.len() != 1 {
+                    return Err("console Passkeys require one canonical HTTPS origin");
+                }
+            } else if file.management.is_none()
+                || console.cert_file.is_some()
+                || console.key_file.is_some()
+                || console.rp_id.is_some()
+            {
+                return Err("configure a console HTTPS listener or use the management listener");
             }
         }
         if let Some(opts) = &mut file.eap_tls {

@@ -9,6 +9,7 @@ mod https;
 mod issuer;
 mod management;
 mod operations;
+mod operator_admin;
 mod radsec;
 mod service;
 mod tls;
@@ -55,6 +56,11 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     }
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
+    if let Some(command @ ("operator-bootstrap" | "operator-recover")) =
+        flag.as_deref().and_then(|value| value.to_str())
+    {
+        return operator_admin::run(command == "operator-recover", &args.collect::<Vec<_>>());
+    }
     if let Some(command @ ("tls-review" | "tls-approve")) = flag.as_deref().and_then(|v| v.to_str())
     {
         return admin::tls::run(command == "tls-approve", &args.collect::<Vec<_>>());
@@ -85,7 +91,12 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
                 admin::tls::REVIEW,
                 admin::tls::APPROVE,
                 disconnect::USAGE
-            )
+            );
+            println!(
+                "       {name} {}\n       {name} {}\nBrowser operator commands read a password from redirected stdin.",
+                operator_admin::BOOTSTRAP,
+                operator_admin::RECOVER
+            );
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
             if let Err(reason) = service::run(path.as_ref()) {

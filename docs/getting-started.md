@@ -123,6 +123,14 @@ python3 tests/console.py target/debug/radix-server
 
 Expect `Console pages, roles, workflows and recovery passed` for each IPv4, IPv6 and dual-stack listener configuration. To open the console in a browser with your own lab credentials, follow [Enable the browser console](deployment.md#enable-the-browser-console).
 
+For managed password and Passkey accounts on the separate console listener, run the operator console test after the existing token-based test.
+
+```sh
+python3 tests/operator_console.py target/debug/radix-server
+```
+
+To try managed accounts in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console), bootstrap a local administrator and follow the account page to enroll a Passkey with a trusted authenticator.
+
 ## Test TLS approval
 
 Use the enrollment lab dependencies, both loopback families, Python linked to OpenSSL 3.5 or later and free UDP 18120–18121 and TCP 18208, 18443 and 19443 ports. The test uses temporary databases and credentials.

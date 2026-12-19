@@ -1,9 +1,10 @@
-//! Bounded, process-local browser sessions, bound to the verified client certificate and origin.
+//! Bounded, process-local sessions tied to the origin and any verified client certificate.
 use super::{Action, Page};
-use radix_store::ConsoleOperator;
+use radix_store::{ConsoleOperator, OperatorAccount, OperatorAuth};
 use std::{
     collections::HashMap,
     fmt::Write,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -33,21 +34,53 @@ pub(super) fn hex(bytes: &[u8; 32]) -> Zeroizing<String> {
 
 #[derive(Clone)]
 pub(super) struct Peer {
-    pub(super) fingerprint: [u8; 32],
+    pub(super) fingerprint: Option<[u8; 32]>,
     pub(super) host: String,
     pub(super) not_after: u64,
+    pub(super) remote: IpAddr,
 }
 
+#[derive(Clone)]
 pub(super) struct Identity {
-    pub(super) token: Zeroizing<[u8; 32]>,
+    credential: Credential,
     pub(super) operator: ConsoleOperator,
 }
 
-impl Clone for Identity {
-    fn clone(&self) -> Self {
+#[derive(Clone)]
+enum Credential {
+    Token(Zeroizing<[u8; 32]>),
+    Browser(i64),
+}
+
+impl Identity {
+    pub(super) fn legacy(token: Zeroizing<[u8; 32]>, operator: ConsoleOperator) -> Self {
         Self {
-            token: self.token.clone(),
-            operator: self.operator.clone(),
+            credential: Credential::Token(token),
+            operator,
+        }
+    }
+
+    pub(super) fn browser(account: OperatorAccount) -> Self {
+        Self {
+            credential: Credential::Browser(account.revision),
+            operator: ConsoleOperator {
+                id: account.id,
+                role: account.role,
+            },
+        }
+    }
+
+    pub(super) fn managed(&self) -> bool {
+        matches!(self.credential, Credential::Browser(_))
+    }
+
+    pub(super) fn auth(&self) -> OperatorAuth<'_> {
+        match &self.credential {
+            Credential::Token(token) => OperatorAuth::Token(token),
+            Credential::Browser(revision) => OperatorAuth::Browser {
+                id: &self.operator.id,
+                revision: *revision,
+            },
         }
     }
 }
@@ -64,8 +97,9 @@ struct Pending {
 }
 
 struct Session {
-    fingerprint: [u8; 32],
+    fingerprint: Option<[u8; 32]>,
     host: String,
+    remote: IpAddr,
     created: Instant,
     used: Instant,
     csrf: Zeroizing<[u8; 32]>,
@@ -85,7 +119,9 @@ impl Session {
     }
 
     fn matches(&self, peer: &Peer) -> bool {
-        self.fingerprint == peer.fingerprint && self.host == peer.host
+        self.fingerprint == peer.fingerprint
+            && self.host == peer.host
+            && (self.identity.is_some() || self.fingerprint.is_some() || self.remote == peer.remote)
     }
 }
 
@@ -122,6 +158,7 @@ impl Sessions {
             Session {
                 fingerprint: peer.fingerprint,
                 host: peer.host.clone(),
+                remote: peer.remote,
                 created: now,
                 used: now,
                 csrf: csrf.clone(),
@@ -162,6 +199,11 @@ impl Sessions {
     pub(super) fn csrf(&mut self, proof: &Proof, supplied: &[u8; 32]) -> bool {
         self.get(proof)
             .is_some_and(|session| bool::from(session.csrf.ct_eq(supplied)))
+    }
+
+    pub(super) fn pending_login(&mut self, proof: &Proof) -> bool {
+        self.get(proof)
+            .is_some_and(|session| session.identity.is_none())
     }
 
     pub(super) fn authenticate(&mut self, proof: &Proof, identity: Identity) -> Option<[u8; 32]> {
@@ -275,13 +317,13 @@ mod tests {
         let id = sessions
             .authenticate(
                 &start,
-                Identity {
-                    token: Zeroizing::new([0; 32]),
-                    operator: ConsoleOperator {
+                Identity::legacy(
+                    Zeroizing::new([0; 32]),
+                    ConsoleOperator {
                         id: operator.to_owned(),
                         role: ConsoleRole::Viewer,
                     },
-                },
+                ),
             )
             .unwrap();
         Proof {
@@ -293,9 +335,10 @@ mod tests {
     #[test]
     fn confirmed_sessions_are_limited_per_operator_across_origins() {
         let peer = Peer {
-            fingerprint: [1; 32],
+            fingerprint: Some([1; 32]),
             host: "radix.test".to_owned(),
             not_after: u64::MAX,
+            remote: "::1".parse().unwrap(),
         };
         let mut second_origin = peer.clone();
         second_origin.host.push_str(":8443");

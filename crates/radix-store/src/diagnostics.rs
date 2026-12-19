@@ -1,7 +1,6 @@
 //! Read-only, redacted acceptance history for local operators.
 use crate::Store;
 use rusqlite::Transaction;
-use sha2::{Digest, Sha256};
 use std::{net::IpAddr, str::FromStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,11 +78,10 @@ pub(crate) fn can_read(
     token: &[u8; 32],
     allow_admin: bool,
 ) -> rusqlite::Result<bool> {
-    tx.prepare(
-        "SELECT 1 FROM local_operators
-         WHERE token_hash=?1 AND enabled=1 AND (role='viewer' OR (?2 AND role='admin'))",
-    )?
-    .exists(rusqlite::params![&Sha256::digest(token)[..], allow_admin])
+    Ok(
+        crate::operators::resolve_operator(tx, crate::OperatorAuth::Token(token))?
+            .is_some_and(|operator| allow_admin || operator.role == crate::ConsoleRole::Viewer),
+    )
 }
 
 impl Store {
@@ -95,7 +93,7 @@ impl Store {
         filter: AuditFilter,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
-        self.search_as(token, filter, limit, true)
+        self.audit_search_as(crate::OperatorAuth::Token(token), filter, limit)
     }
 
     /// Optional read-only integrations must never receive an administrator credential.
@@ -105,18 +103,30 @@ impl Store {
         filter: AuditFilter,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
-        self.search_as(token, filter, limit, false)
+        self.search_as(crate::OperatorAuth::Token(token), filter, limit, false)
+    }
+
+    pub fn audit_search_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        filter: AuditFilter,
+        limit: u16,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        self.search_as(auth, filter, limit, true)
     }
 
     fn search_as(
         &self,
-        token: &[u8; 32],
+        auth: crate::OperatorAuth<'_>,
         filter: AuditFilter,
         limit: u16,
         allow_admin: bool,
     ) -> Result<Vec<AuditEvent>, AuditError> {
         let tx = self.0.unchecked_transaction()?;
-        if !can_read(&tx, token, allow_admin)? {
+        let operator = crate::operators::resolve_operator(&tx, auth)?;
+        if operator
+            .is_none_or(|operator| !allow_admin && operator.role == crate::ConsoleRole::Admin)
+        {
             return Err(AuditError::Forbidden);
         }
         if !(1..=100).contains(&limit) {

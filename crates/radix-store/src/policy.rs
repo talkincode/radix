@@ -78,8 +78,16 @@ impl Store {
         token: &[u8; 32],
         device: &str,
     ) -> Result<PolicySnapshot, PolicyError> {
+        self.current_policy_as(crate::OperatorAuth::Token(token), device)
+    }
+
+    pub fn current_policy_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+    ) -> Result<PolicySnapshot, PolicyError> {
         let tx = self.0.unchecked_transaction()?;
-        if !crate::diagnostics::can_read(&tx, token, true)? {
+        if crate::operators::resolve_operator(&tx, auth)?.is_none() {
             return Err(PolicyError::Forbidden);
         }
         if device.is_empty() || device.chars().any(char::is_control) {
@@ -100,10 +108,25 @@ impl Store {
         expected_version: i64,
         action: PolicyAction,
     ) -> Result<PolicySnapshot, PolicyError> {
+        self.change_policy_as(
+            crate::OperatorAuth::Token(token),
+            device,
+            expected_version,
+            action,
+        )
+    }
+
+    pub fn change_policy_as(
+        &mut self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        expected_version: i64,
+        action: PolicyAction,
+    ) -> Result<PolicySnapshot, PolicyError> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actor = crate::administrator(&tx, token)?.ok_or(PolicyError::Forbidden)?;
+        let actor = crate::administrator_as(&tx, auth)?.ok_or(PolicyError::Forbidden)?;
         if expected_version <= 0 {
             return Err(PolicyError::Invalid);
         }

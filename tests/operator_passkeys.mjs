@@ -1,0 +1,250 @@
+// Drive Radix's native WebAuthn forms against Chromium's disposable authenticator.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const [chromium, fixture, origin, screenshots] = process.argv.slice(2);
+let stdin = "";
+process.stdin.setEncoding("utf8");
+for await (const chunk of process.stdin) stdin += chunk;
+const credentials = JSON.parse(stdin);
+const certificate = new X509Certificate(await readFile(join(fixture, "browser.pem")));
+const spki = certificate.publicKey.export({ type: "spki", format: "der" });
+const pin = createHash("sha256").update(spki).digest("base64");
+const browserProfile = join(fixture, "chromium");
+const browser = spawn(chromium, [
+  "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+  "--remote-debugging-port=0", `--user-data-dir=${browserProfile}`,
+  `--ignore-certificate-errors-spki-list=${pin}`, "about:blank",
+], { stdio: "ignore" });
+const browserClosed = new Promise((resolve) => browser.once("close", resolve));
+let browserError;
+browser.on("error", (error) => { browserError = error; });
+
+const waitFor = async (description, check) => {
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(100);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+};
+
+let websocket;
+const requests = new Map();
+const responses = new Map();
+let sequence = 0;
+
+function cdp(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => {
+      requests.delete(id);
+      reject(new Error(`DevTools request timed out: ${method}`));
+    }, 6_000);
+    requests.set(id, { resolve, reject, timer });
+    websocket.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function attach() {
+  const port = await waitFor("Chromium's DevTools port", async () => {
+    if (browserError) throw browserError;
+    if (browser.exitCode !== null) throw new Error(`Chromium exited (${browser.exitCode})`);
+    try {
+      return (await readFile(join(browserProfile, "DevToolsActivePort"), "utf8")).split("\n")[0];
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    }
+  });
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const page = targets.find(({ type }) => type === "page");
+  assert.ok(page, "Chromium created a DevTools page target");
+  websocket = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    websocket.addEventListener("open", resolve, { once: true });
+    websocket.addEventListener("error", reject, { once: true });
+  });
+
+  websocket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    const request = requests.get(message.id);
+    if (request) {
+      requests.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.error) request.reject(new Error(message.error.message));
+      else request.resolve(message.result);
+    }
+    if (message.method === "Network.responseReceived") {
+      const { url, status } = message.params.response;
+      if (url.startsWith(`${origin}/`)) responses.set(new URL(url).pathname, status);
+    }
+  });
+
+  await cdp("Network.enable");
+  await cdp("WebAuthn.enable", { enableUI: false });
+  await cdp("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
+      isUserVerified: true, automaticPresenceSimulation: true,
+    },
+  });
+}
+
+async function inBrowser(fn, ...args) {
+  const value = await cdp("Runtime.evaluate", {
+    expression: `(${fn})(${args.map((arg) => JSON.stringify(arg)).join(",")})`,
+    returnByValue: true, awaitPromise: true, userGesture: true,
+  });
+  if (value.exceptionDetails) {
+    throw new Error(value.exceptionDetails.exception?.description || value.exceptionDetails.text);
+  }
+  return value.result.value;
+}
+
+async function pageAt(path, element, operation = path) {
+  const expected = new URL(path, origin);
+  try {
+    await waitFor(operation, () => inBrowser((pathname, search, selector) => (
+      location.pathname === pathname && (!search || location.search === search)
+      && document.readyState === "complete" && Boolean(document.querySelector(selector))
+    ), expected.pathname, expected.search, element));
+  } catch (error) {
+    const status = await inBrowser(() => document.querySelector("[data-passkey-status]")?.textContent);
+    throw new Error(`${error.message}. Browser status: ${status || "none"}. HTTP status: ${JSON.stringify([...responses])}`);
+  }
+}
+
+async function navigate(path, element) {
+  const result = await cdp("Page.navigate", { url: `${origin}${path}` });
+  assert.equal(result.errorText, undefined, `Navigate to ${path}`);
+  await pageAt(path, element);
+}
+
+async function submit(selector, fields = {}, button) {
+  await inBrowser((formSelector, values, trigger) => {
+    const form = document.querySelector(formSelector);
+    for (const [name, value] of Object.entries(values)) form.elements.namedItem(name).value = value;
+    if (trigger) form.querySelector(trigger).click();
+    else form.requestSubmit();
+  }, selector, fields, button ?? null);
+}
+
+async function viewport(width, height, mobile) {
+  await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: 1 });
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+}
+
+async function layout(width, page) {
+  const dimensions = await inBrowser(() => {
+    const title = document.querySelector("h1").getBoundingClientRect();
+    return { width: innerWidth, scroll: document.documentElement.scrollWidth, left: title.left, right: title.right };
+  });
+  assert.equal(dimensions.width, width, `${page} viewport width`);
+  assert.ok(dimensions.scroll <= width && dimensions.left >= 0 && dimensions.right <= width,
+            `${page} fits the ${width}px viewport: ${JSON.stringify(dimensions)}`);
+}
+
+async function capture(name) {
+  if (!screenshots) return;
+  await mkdir(screenshots, { recursive: true });
+  const { data } = await cdp("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+  await writeFile(join(screenshots, `${name}.png`), Buffer.from(data, "base64"));
+}
+
+try {
+  const login = "form[data-passkey-login]";
+  const register = "form[data-passkey-register]";
+  const remove = 'form[action="/console/account/passkeys/remove"]';
+  const preferences = 'form[action="/console/preferences"]';
+  const account = "/console/account";
+  const signIn = "/console/login";
+  const home = "/console/";
+  const label = "Fixture security key";
+
+  await attach();
+  await viewport(1440, 1000, false);
+  await navigate(signIn, login);
+  assert.ok(await inBrowser(() => isSecureContext && Boolean(window.PublicKeyCredential)));
+  await submit(preferences, { locale: "en", theme: "light" });
+  await pageAt(signIn, 'html[lang="en"][data-theme="light"]', "English light theme");
+  assert.equal(await inBrowser(() => getComputedStyle(document.documentElement).colorScheme), "light");
+  await layout(1440, "Desktop login");
+  await capture("desktop-login");
+
+  await submit(login, credentials);
+  await pageAt(home, "main h1", "password sign-in");
+  await layout(1440, "Desktop overview");
+  await capture("desktop-overview");
+  await navigate(account, register);
+  await submit(register, { label, password: "Synthetic incorrect passkey confirmation" });
+  await waitFor("the failed Passkey confirmation", () => inBrowser(() => {
+    const form = document.querySelector("form[data-passkey-register]");
+    return form.querySelector("[data-passkey-status]").textContent === form.dataset.passkeyFailed;
+  }));
+  await submit(register, { label, password: credentials.password });
+  await pageAt(signIn, login, "Passkey enrollment");
+
+  await viewport(390, 844, true);
+  await layout(390, "Mobile login");
+  assert.ok(await inBrowser(() => matchMedia("(pointer: coarse)").matches));
+  assert.ok(await inBrowser(() => document.querySelector("[data-passkey-submit]").getBoundingClientRect().height >= 44));
+  await capture("mobile-login");
+  await submit(login, { username: credentials.username }, "[data-passkey-submit]");
+  await pageAt(home, "main h1", "Passkey sign-in");
+  await layout(390, "Mobile overview");
+  assert.ok(await inBrowser(() => document.querySelector(".rx-mobile-nav summary").checkVisibility()));
+  await inBrowser(() => document.querySelector(".rx-mobile-nav summary").click());
+  assert.ok(await inBrowser(() => document.querySelector(".rx-mobile-nav").open));
+  await inBrowser(() => document.querySelector(".rx-mobile-nav summary").click());
+  await capture("mobile-overview");
+
+  await submit(preferences, { locale: "zh-CN", theme: "dark" });
+  await pageAt(home, 'html[lang="zh-CN"][data-theme="dark"]', "Chinese dark theme");
+  assert.equal(await inBrowser(() => getComputedStyle(document.documentElement).colorScheme), "dark");
+  await layout(390, "Mobile Chinese overview");
+  await capture("mobile-overview-zh-dark");
+
+  const devices = "/console/devices";
+  const filtered = `${devices}?q=private&limit=1`;
+  const detailsLink = 'main a[href*="device="]';
+  await navigate(filtered, detailsLink);
+  await inBrowser((selector) => document.querySelector(selector).click(), detailsLink);
+  await pageAt(devices, "main a.rx-back", "device details with a return link");
+  const back = await inBrowser(() => {
+    const link = document.querySelector("main a.rx-back");
+    return {
+      path: link.pathname, filters: Object.fromEntries(new URL(link.href).searchParams),
+      text: link.lastChild.textContent.trim(), visible: link.checkVisibility(),
+    };
+  });
+  assert.deepEqual(back, {
+    path: devices, filters: { q: "private", limit: "1" }, text: "返回设备", visible: true,
+  });
+  await layout(390, "Mobile filtered device detail");
+  await capture("mobile-device-zh-dark");
+  await inBrowser(() => document.querySelector("main a.rx-back").click());
+  await waitFor("the original filtered device list", () => inBrowser((path) => {
+    const filters = new URLSearchParams(location.search);
+    return location.pathname === path && filters.get("q") === "private" && filters.get("limit") === "1"
+      && !document.querySelector("main a.rx-back");
+  }, devices));
+
+  await navigate(account, remove);
+  assert.ok(await inBrowser((expected) => document.body.textContent.includes(expected), label));
+  await submit(remove, { current_password: credentials.password });
+  await pageAt(signIn, login, "Passkey removal");
+  await submit(login, credentials);
+  await pageAt(home, "main h1", "password recovery after removal");
+  await navigate(account, register);
+  assert.equal(await inBrowser((selector) => Boolean(document.querySelector(selector)), remove), false);
+} finally {
+  websocket?.close();
+  browser.kill();
+  await browserClosed;
+}

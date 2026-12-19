@@ -17,7 +17,7 @@ A switch can forward a hybrid EAP-TLS exchange over ordinary RADIUS/UDP. The UDP
 
 Use [rustls with the aws-lc-rs provider](https://docs.rs/rustls/latest/rustls/manual/_04_features/index.html) for the initial implementation. Select groups explicitly and check the provider at startup. The first hybrid group is [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html), combining X25519 with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final). Use the library's implementation.
 
-Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. Set `post_quantum` separately under `[eap_tls]`, `[radsec]`, `[enrollment]` and `[management]`, then restart. Omitting `[eap_tls]` keeps authentication in rejection-only mode. Omitting `[radsec]` disables the RadSec listeners. Omitting `[enrollment]` disables issuance and renewal. HTTPS enrollment requires EAP-TLS. Omitting `[management]` disables remote administration.
+Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. Set `post_quantum` separately under `[eap_tls]`, `[radsec]`, `[enrollment]`, `[management]` and a dedicated `[console]` listener, then restart. Omitting `[eap_tls]` keeps authentication in rejection-only mode. Omitting `[radsec]` disables the RadSec listeners. Omitting `[enrollment]` disables issuance and renewal. HTTPS enrollment requires EAP-TLS. `[management]` serves the machine management API, and the dedicated `[console]` listener serves managed browser sign-in.
 
 | Mode | Peer offers hybrid and classical shares | Classical-only peer |
 | --- | --- | --- |
