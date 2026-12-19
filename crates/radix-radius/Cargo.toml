@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Syntax-only RADIUS datagram codec for Radix"
+description = "RADIUS datagram codec and integrity checks for Radix"
 
 [lints]
 workspace = true
+
+[dependencies]
+md-5 = "0.10"
+hmac = "0.12"
+subtle = "2.6"

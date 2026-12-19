@@ -26,3 +26,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 crates/radix-store/tests/schema.py -v
       - run: cargo run --locked --bin radix-server -- --self-check
+      - name: M0 UDP and FreeRADIUS interop (IPv4, IPv6, dual stack)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends freeradius-utils
+          python3 tests/m0.py target/debug/radix-server --radclient

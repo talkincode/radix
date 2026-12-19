@@ -1,8 +1,8 @@
-//! Syntax-only codec for a single RADIUS datagram (RFC 2865/2866 §3).
-//!
-//! All fields, including the opaque authenticator, are untrusted. This crate
-//! neither verifies nor signs packets. It does not handle passwords, enforce
-//! attribute semantics or authorize requests. Never log raw packets.
+//! RADIUS datagrams. Packet::decode checks framing only. Use process for
+//! verified M0 responses. Never log attribute values or authenticators.
+pub mod dictionary;
+mod integrity;
+pub use integrity::{DropReason, Response, process};
 
 const HEADER: usize = 20;
 

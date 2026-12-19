@@ -1,0 +1,10 @@
+# Local lab only. Paths are relative to this file. Use a fresh secret per NAS.
+database = "radix.db"
+auth_bind = ["127.0.0.1:1812", "[::1]:1812"]
+acct_bind = ["127.0.0.1:1813", "[::1]:1813"]
+
+[[nas]]
+id = "lab"
+enabled = true
+endpoints = ["127.0.0.1", "::1"]
+secret_env = "RADIX_LAB_SECRET"

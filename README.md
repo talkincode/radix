@@ -4,7 +4,7 @@
 
 Radix 让员工用设备证书接入企业网络，让管理员看清哪台设备依据哪条策略进入哪个 VLAN，并能按设备撤权。目标是单二进制、本地存储、无需外部身份服务在线。
 
-**当前为 M0 开发原型。** 可离线检查 RADIUS 报文格式、双设备授权规则和内嵌数据库迁移。尚不监听网络端口，尚未实现报文鉴权、EAP-TLS 握手或证书签发。请勿用于生产认证。
+**当前为 M0 协议原型。** 支持 IPv4 和 IPv6 上的 RADIUS/UDP、NAS 来源校验、重传去重及 SQLite 追踪。通过完整性校验的受支持格式认证请求一律返回 Access-Reject，计费记录成功后才应答。尚未实现 EAP-TLS、证书签发和生产准入。
 
 **首版网络目标**是原生支持纯 IPv4、纯 IPv6 和双栈部署。开源核心须覆盖认证、计费、领证、管理与撤权。IPv6 及双栈实机验收尚未完成。
 
@@ -19,7 +19,15 @@ cargo test --workspace --locked
 python3 crates/radix-store/tests/schema.py -v
 ```
 
-自检使用合成数据。完整数据库约束由独立的临时库测试执行。首个试点要求两台终端以相同匿名外层身份接入，按设备证书分配不同 VLAN，单独吊销 A 后不影响 B。
+在隔离测试环境中启动双栈服务。示例只监听回环地址。首次运行复制配置，避免覆盖已有文件。
+
+```sh
+cp -n radix.example.toml radix.toml
+export RADIX_LAB_SECRET="$(openssl rand -hex 32)"
+cargo run --locked --bin radix-server -- --config ./radix.toml
+```
+
+参阅 [M0 运行与验收](docs/m0.md) 了解 NAS 登记、日志、迁移、失败恢复和客户端验证。自检使用合成数据。完整数据库约束由独立的临时库测试执行。首个试点要求两台终端以相同匿名外层身份接入，按设备证书分配不同 VLAN，单独吊销 A 后不影响 B。
 
 ## 文档
 

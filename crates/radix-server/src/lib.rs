@@ -1,4 +1,6 @@
-//! Shared application entry point. M0 performs offline diagnostics only.
+//! Shared application entry point. M0 never issues Access-Accept.
+mod config;
+mod service;
 use radix_policy::{Credential, Deny, Enrollment, authorize};
 use radix_radius::{Code, Packet};
 use std::process::ExitCode;
@@ -45,7 +47,15 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     match (flag.as_deref().and_then(|v| v.to_str()), args.next()) {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
-            println!("Usage: {name} --version | --self-check\nOffline prototype. No listeners.")
+            println!(
+                "Usage: {name} --version | --self-check | --config PATH\nM0 rejects all verified authentication requests."
+            )
+        }
+        (Some("--config"), Some(path)) if args.next().is_none() => {
+            if let Err(reason) = service::run(path.as_ref()) {
+                eprintln!("startup or service failure: {reason}");
+                return ExitCode::FAILURE;
+            }
         }
         (Some("--self-check"), None) => {
             if !self_check() {
@@ -57,7 +67,7 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
             );
         }
         _ => {
-            eprintln!("Usage: {name} --version | --self-check | --help");
+            eprintln!("Usage: {name} --version | --self-check | --config PATH | --help");
             return ExitCode::from(2);
         }
     }

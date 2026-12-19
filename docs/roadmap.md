@@ -12,7 +12,7 @@ Radix 面向自托管企业网络。员工用设备证书接入有线或无线�
 
 ## 当前能力清单
 
-工程起点为 Rust 工作区和版本自检。入口见 [Cargo.toml](../Cargo.toml)，运行 `cargo run --locked --bin radix-server -- --version` 核对工作区版本。另有[报文编解码](../crates/radix-radius/src/lib.rs)、[授权判断](../crates/radix-policy/src/lib.rs)、[SQLite 约束回归](../crates/radix-store/tests/schema.py)和离线自检。当前未完成真实网络准入或设备验收。
+[M0 服务](m0.md) 支持独立监听 IPv4、IPv6、双栈 UDP，登记 NAS，签名拒绝认证并记录计费事件。入口见 [Cargo.toml](../Cargo.toml)，运行 `cargo run --locked --bin radix-server -- --version` 核对工作区版本。另有[报文编解码](../crates/radix-radius/src/lib.rs)、[授权判断](../crates/radix-policy/src/lib.rs)、[SQLite 约束回归](../crates/radix-store/tests/schema.py)和离线自检。当前未完成真实网络准入或设备验收。
 
 ## 非目标（铁律）
 
@@ -68,6 +68,9 @@ M0–M6 是能力里程碑。括号内的验收编号标明关联场景，完整
 | 一级功能 | 阶段 | 风险 | 权限 | 改状态 | Happy Path E2E | 失败路径 | 角色验证 | 失败恢复或回滚 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 版本与离线自检 | 现有工程 | 低 | 否 | 否 | 输出版本且离线自检通过 | 错误参数不启动服务 | 不适用，无角色 | 不适用，只读 | [CLI 测试](../crates/radix-server/tests/cli.rs) ✅ |
+| 配置与 NAS 快照 | M0.1、.6 | 高 | 是 | 是 | 按配置启动、信号退出 | 端口冲突、歧义来源 | 登记、停用、未知 | 释放端口再启 | [进程测试](../tests/m0.py)、[配置](../crates/radix-server/tests/cli.rs) |
+| UDP 与完整性 | M0.2–.4 | 高 | 是 | 是 | 单栈与双栈签名拒绝、计费确认 | 错签、错端口、异常属性静默丢弃 | 合法密钥与错签 | 原响应重发、同号新包独立处理 | [进程测试与 radclient](../tests/m0.py) · A02、A08 部分 |
+| 存储与 AuthTrace | M0.5、.7 | 高 | 是 | 是 | 升级 v1、记录脱敏决定 | 写失败不回执 | 仅通过校验的 NAS 落库 | 迁移回滚、解除写故障重试 | [存储](../crates/radix-store/src/tests.rs)、[进程测试](../tests/m0.py) · A10 模型 |
 | 网络传输与管理入口 | 规划/未实现 | 高 | 是 | 是 | 单栈与双栈下认证、计费及管理独立可用 | 错误端点或证书不得放行 | 已登记与未知 NAS，管理员与员工 | 恢复端点后安全重试 | ❌ 缺口 A08、A09 |
 | 证书准入 | 规划/未实现 | 高 | 是 | 是 | 合法终端通过 | 非信任证书被拒 | 已登记与未登记 | 超时后重新认证 | ❌ 缺口 A01、A02、A08 |
 | 策略和动态 VLAN | 规划/未实现 | 高 | 是 | 是 | 实测目标网段可达 | 无匹配拒绝 | 不同授权组 | 错误策略回退，撤权保留 | ❌ 缺口 A03、A05、A09 |

@@ -6,16 +6,16 @@
 
 | 模块 | 当前职责 | 未提供 |
 | --- | --- | --- |
-| [radix-radius](../crates/radix-radius/src/lib.rs) | 认证与计费报文的长度、属性边界、编解码 | 完整性验证、请求语义、传输 |
+| [radix-radius](../crates/radix-radius/src/lib.rs) | 报文编解码、属性子集、完整性验证和响应签名 | 完整 EAP 状态机、传输 |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | 对已验证的凭据和登记快照返回 VLAN 或拒绝原因 | 证书校验、策略发布 |
-| [radix-store](../crates/radix-store/migrations/001_initial.sql) | 空库迁移和可执行的关系约束 | Rust 连接池、快照分发、后台任务 |
-| [radix-server](../crates/radix-server/src/lib.rs) | 可复用 CLI、版本约束及离线自检 | 网络监听、管理页面 |
+| [radix-store](../crates/radix-store/migrations/001_initial.sql) | SQLite 连接、001→002 迁移、NAS 和追踪写入 | 会话关联、后台任务 |
+| [radix-server](../crates/radix-server/src/lib.rs) | 共用 CLI、自检、双栈 UDP、NAS 快照、重传和日志 | 证书准入、管理页面 |
 
 ## 地址族与设备身份
 
 首版公开核心必须原生支持纯 IPv4、纯 IPv6 和双栈。NAS 到 Radix 的传输、管理和领证入口、终端业务网络分别选择地址族。任何单一 IP 均不能作为设备身份或会话主键。IPv4 与 IPv6 必须执行同一授权意图，隔离与断流按地址族分别取证。
 
-M0 确定地址类型与多地址关系，M2 起分场景验证。现有 001 迁移仍是单地址原型。后续迁移的 `nas_endpoints`、`session_addresses` 约束及协议范围见 [IPv6 与双栈设计](ipv6.md)。
+M0 确定地址类型与多地址关系，M2 起分场景验证。002 迁移已转换旧库的单地址记录。 `nas_endpoints`、`session_addresses` 约束及协议范围见 [IPv6 与双栈设计](ipv6.md)。
 
 ## 首版数据流
 

@@ -1,0 +1,260 @@
+use crate::config::Config;
+use hmac::{Hmac, Mac};
+use radix_radius::{Code, process};
+use radix_store::{Store, Trace};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::poll_fn,
+    net::SocketAddr,
+    path::Path,
+    task::Poll,
+    time::{Duration, Instant},
+};
+use tokio::{io::ReadBuf, net::UdpSocket};
+
+const TTL: Duration = Duration::from_secs(30);
+const CAPACITY: usize = 4096;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Key {
+    listener: usize,
+    peer: SocketAddr,
+    fingerprint: [u8; 32],
+}
+
+#[derive(Default)]
+struct Cache {
+    order: VecDeque<(Instant, Key)>,
+    replies: HashMap<Key, (i64, Vec<u8>)>,
+}
+
+impl Cache {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= TTL)
+        {
+            self.evict();
+        }
+    }
+    fn evict(&mut self) {
+        if let Some((_, key)) = self.order.pop_front() {
+            self.replies.remove(&key);
+        }
+    }
+    fn insert(&mut self, key: Key, id: i64, reply: Vec<u8>) {
+        if self.order.len() >= CAPACITY {
+            self.evict();
+        }
+        self.order.push_back((Instant::now(), key));
+        self.replies.insert(key, (id, reply));
+    }
+}
+
+struct Handler {
+    config: Config,
+    db: Store,
+    cache: Cache,
+}
+
+impl Handler {
+    // Single writer: no second datagram can advance state before commit.
+    fn handle(
+        &mut self,
+        listener: usize,
+        expected: Code,
+        peer: SocketAddr,
+        wire: &[u8],
+    ) -> Option<(i64, Vec<u8>)> {
+        let family = if peer.is_ipv4() { 4 } else { 6 };
+        let Some((nas, secret)) = self.config.lookup(peer.ip()) else {
+            eprintln!(
+                "{}",
+                json!({"event":"drop","reason":"unknown_source","family":family})
+            );
+            return None;
+        };
+        let Some(secret) = secret else {
+            eprintln!(
+                "{}",
+                json!({"event":"drop","reason":"disabled","family":family,"nas":nas})
+            );
+            return None;
+        };
+        // Ignore padding exactly as the codec does. Only verified, committed
+        // responses from this immutable startup snapshot ever enter the cache.
+        let size = wire
+            .get(2..4)
+            .map(|v| usize::from(u16::from_be_bytes([v[0], v[1]])))
+            .unwrap_or(0);
+        let key = Key {
+            listener,
+            peer,
+            fingerprint: Sha256::digest(wire.get(..size).unwrap_or(wire)).into(),
+        };
+        self.cache.expire(Instant::now());
+        if let Some((id, reply)) = self.cache.replies.get(&key) {
+            eprintln!(
+                "{}",
+                json!({"event":"retransmit","trace_id":id,"family":family})
+            );
+            return Some((*id, reply.clone()));
+        }
+        let response = match process(wire, expected, secret) {
+            Ok(response) => response,
+            Err(reason) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":format!("{reason:?}"),"family":family,"source_candidate":nas})
+                );
+                return None;
+            }
+        };
+        let session_token = response.session_id.map(|session| {
+            let mut tag = Hmac::<Sha256>::new_from_slice(secret).expect("valid HMAC key");
+            tag.update(b"radix/session/v1\0");
+            tag.update(nas.as_bytes());
+            tag.update(&[0]);
+            tag.update(session);
+            tag.finalize().into_bytes().into()
+        });
+        let trace = Trace {
+            nas_id: nas,
+            family,
+            identifier: wire[1],
+            eap: response.eap,
+            status: response.status,
+            session_token,
+            framed_count: response.framed_count,
+        };
+        let Ok(id) = self.db.record(&trace) else {
+            eprintln!(
+                "{}",
+                json!({"event":"drop","reason":"storage","family":family,"nas":nas})
+            );
+            return None;
+        };
+        eprintln!(
+            "{}",
+            json!({"event":"decision","trace_id":id,"nas":nas,"family":family,
+            "identifier":trace.identifier,"decision":trace.decision(),"eap":trace.eap,"acct_status":trace.status})
+        );
+        self.cache.insert(key, id, response.wire.clone());
+        Some((id, response.wire))
+    }
+}
+
+fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+pub fn run(path: &Path) -> Result<(), &'static str> {
+    let config = Config::load(path)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|_| "runtime unavailable")?
+        .block_on(serve(config))
+}
+
+async fn serve(config: Config) -> Result<(), &'static str> {
+    #[cfg(unix)]
+    let shutdown = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|_| "signal handler unavailable")?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|_| "signal handler unavailable")?;
+        async move {
+            tokio::select! {_=interrupt.recv()=>{},_=terminate.recv()=>{}}
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let mut sockets = vec![];
+    for (addrs, code) in [
+        (&config.auth_bind, Code::AccessRequest),
+        (&config.acct_bind, Code::AccountingRequest),
+    ] {
+        for &addr in addrs {
+            sockets.push((bind(addr).map_err(|err| {
+                eprintln!("{}",json!({"event":"bind_failed","listener":addr,"error":err.kind().to_string()}));
+                "required listener unavailable"
+            })?,code));
+        }
+    }
+    let mut db =
+        Store::open(&config.database).map_err(|_| "database unavailable or migration failed")?;
+    db.configure(&config.devices)
+        .map_err(|_| "cannot commit NAS snapshot")?;
+    eprintln!(
+        "{}",
+        json!({"event":"ready","auth":config.auth_bind,"acct":config.acct_bind})
+    );
+    let mut handler = Handler {
+        config,
+        db,
+        cache: Cache::default(),
+    };
+    let mut cursor = 0;
+    let mut buf = [0; 65535];
+    loop {
+        // Rotate the first listener polled so a busy port cannot starve others.
+        let next = poll_fn(|cx| {
+            for offset in 0..sockets.len() {
+                let i = (cursor + offset) % sockets.len();
+                let mut b = ReadBuf::new(&mut buf);
+                if let Poll::Ready(result) = sockets[i].0.poll_recv_from(cx, &mut b) {
+                    return Poll::Ready(result.map(|peer| (i, peer, b.filled().len())));
+                }
+            }
+            Poll::Pending
+        });
+        let (i, peer, n) = tokio::select! {
+            biased;
+            _=&mut shutdown=>break,
+            result=next=>result.map_err(|_|"UDP receive failed")?,
+        };
+        cursor = (i + 1) % sockets.len();
+        let (socket, code) = &sockets[i];
+        if let Some((id, reply)) = handler.handle(i, *code, peer, &buf[..n]) {
+            let sent = socket.send_to(&reply, peer).await.is_ok();
+            eprintln!("{}", json!({"event":"send","trace_id":id,"sent":sent}));
+        }
+    }
+    eprintln!("{}", json!({"event":"stopped"}));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_replay_window_and_expiration() {
+        let mut cache = Cache::default();
+        let key = |listener| Key {
+            listener,
+            peer: "[::1]:1010".parse().unwrap(),
+            fingerprint: [0; 32],
+        };
+        for i in 0..=CAPACITY {
+            cache.insert(key(i), 1, vec![]);
+        }
+        assert!(!cache.replies.contains_key(&key(0)));
+        assert_eq!(cache.replies.len(), CAPACITY);
+        cache.expire(Instant::now() + TTL);
+        assert!(cache.replies.is_empty());
+        assert!(cache.order.is_empty());
+    }
+}
