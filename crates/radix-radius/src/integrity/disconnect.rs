@@ -6,16 +6,23 @@ use crate::{
     dictionary::{CLASS, MESSAGE_AUTHENTICATOR, PROXY_STATE},
 };
 use hmac::Mac;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    num::NonZeroU32,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use subtle::ConstantTimeEq;
 
 const REQUEST: u8 = 40;
 const ACK: u8 = 41;
 const NAK: u8 = 42;
+const USER_NAME: u8 = 1;
+const NAS_PORT: u8 = 5;
+const CALLING_STATION_ID: u8 = 31;
 const NAS_IDENTIFIER: u8 = 32;
 const ACCT_SESSION_ID: u8 = 44;
 const ACCT_TERMINATE_CAUSE: u8 = 49;
 const EVENT_TIMESTAMP: u8 = 55;
+const NAS_PORT_ID: u8 = 87;
 const ERROR_CAUSE: u8 = 101;
 const MAX_PACKET: usize = 4096;
 
@@ -25,6 +32,15 @@ const MAX_PACKET: usize = 4096;
 pub struct DisconnectRequest {
     wire: Vec<u8>,
     proxy_state: Option<[u8; 16]>,
+}
+
+/// Additional exact selectors from authenticated accounting for the same
+/// live session. They supplement the NAS-Identifier and Acct-Session-Id.
+pub struct DisconnectSelectors<'a> {
+    pub nas_port: NonZeroU32,
+    pub nas_port_id: &'a str,
+    pub calling_station_id: &'a str,
+    pub user_name: &'a str,
 }
 
 impl DisconnectRequest {
@@ -37,6 +53,44 @@ impl DisconnectRequest {
         nas_identifier: &[u8],
         acct_session_id: &[u8],
         proxy_state: Option<[u8; 16]>,
+    ) -> Result<Self, DropReason> {
+        Self::encode(
+            secret,
+            identifier,
+            nas_identifier,
+            acct_session_id,
+            proxy_state,
+            None,
+        )
+    }
+
+    /// Build a request that also includes the observed port, client and user
+    /// selectors. The text values must be printable ASCII.
+    pub fn with_selectors(
+        secret: &[u8],
+        identifier: u8,
+        nas_identifier: &[u8],
+        acct_session_id: &[u8],
+        proxy_state: Option<[u8; 16]>,
+        selectors: DisconnectSelectors<'_>,
+    ) -> Result<Self, DropReason> {
+        Self::encode(
+            secret,
+            identifier,
+            nas_identifier,
+            acct_session_id,
+            proxy_state,
+            Some(selectors),
+        )
+    }
+
+    fn encode(
+        secret: &[u8],
+        identifier: u8,
+        nas_identifier: &[u8],
+        acct_session_id: &[u8],
+        proxy_state: Option<[u8; 16]>,
+        selectors: Option<DisconnectSelectors<'_>>,
     ) -> Result<Self, DropReason> {
         if secret.len() < 16 {
             return Err(DropReason::Integrity);
@@ -52,6 +106,21 @@ impl DisconnectRequest {
         wire[1] = identifier;
         append(&mut wire, NAS_IDENTIFIER, nas_identifier);
         append(&mut wire, ACCT_SESSION_ID, acct_session_id);
+        if let Some(selectors) = selectors {
+            append(&mut wire, NAS_PORT, &selectors.nas_port.get().to_be_bytes());
+            for (kind, value) in [
+                (NAS_PORT_ID, selectors.nas_port_id),
+                (CALLING_STATION_ID, selectors.calling_station_id),
+                (USER_NAME, selectors.user_name),
+            ] {
+                if !(1..=253).contains(&value.len())
+                    || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                {
+                    return Err(DropReason::Attributes);
+                }
+                append(&mut wire, kind, value.as_bytes());
+            }
+        }
         if let Some(state) = &proxy_state {
             append(&mut wire, PROXY_STATE, state);
         }

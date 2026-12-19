@@ -29,6 +29,9 @@ pub(crate) struct UdpDisconnectConfig {
     pub nas_identifier: String,
     pub bind: SocketAddr,
     pub endpoint: SocketAddr,
+    #[serde(default)]
+    #[allow(dead_code)] // Shared with receive-only examples.
+    pub require_accounting_selectors: bool,
 }
 
 #[derive(Deserialize)]
@@ -449,6 +452,15 @@ radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
         );
         let control = parse_with_disconnect(&valid).unwrap().1.unwrap();
         assert_eq!(control.endpoint, "[::1]:3799".parse().unwrap());
+        assert!(!control.require_accounting_selectors);
+        let enhanced = format!("{valid}\nrequire_accounting_selectors=true");
+        assert!(
+            parse_with_disconnect(&enhanced)
+                .unwrap()
+                .1
+                .unwrap()
+                .require_accounting_selectors
+        );
         for invalid in [
             valid.replace("nas='lab'", "nas='other'"),
             valid.replace("enabled = true", "enabled = false"),

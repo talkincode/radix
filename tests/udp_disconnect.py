@@ -22,8 +22,11 @@ NAS = "lab"
 NAS_IDENTIFIER = "lab"
 PRIMARY = b"synthetic-session-a"
 LOST = b"synthetic-session-a-lost"
+BOUND_PORT = b"synthetic-session-a-bound-port"
 SIBLING = b"synthetic-session-b"
 PORT = "ether3"
+SELECTORS = dict(nas_port=17, calling_station_id="02-00-00-00-00-03",
+                 user_name="synthetic-client-a")
 
 
 def endpoint(ip, port):
@@ -31,14 +34,18 @@ def endpoint(ip, port):
 
 
 @contextmanager
-def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE):
+def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE,
+            selectors=None):
     env = dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode("ascii"))
     args = [binary, "disconnect-session", "--config", config]
     with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
-            enforcement.send(proc, dict(token=token.hex(), device=device, nas=NAS,
-                                        session=session.hex(), grant=grant.decode(), port=PORT))
+            intent = dict(token=token.hex(), device=device, nas=NAS, session=session.hex(),
+                          grant=grant.decode(), port=PORT)
+            if selectors is not None:
+                intent["selectors"] = selectors
+            enforcement.send(proc, intent)
             yield proc
             assert proc.poll() is not None, "Missing Disconnect result"
             assert not proc.stdout.read() and not proc.stderr.read()
@@ -67,10 +74,15 @@ class Peer:
         return dict(id=nonce, nas=NAS, nas_identifier=NAS_IDENTIFIER, session=session.hex(),
                     grant=self.slots.get(session, b"").decode(), port=PORT)
 
-    def request(self, session):
+    def request(self, session, selectors=None):
         wire, sender = self.sock.recvfrom(4096)
         assert sender[0] == self.ip
         first = attr(32, NAS_IDENTIFIER.encode()) + attr(44, session)
+        if selectors is not None:
+            first += (attr(5, selectors["nas_port"].to_bytes(4, "big"))
+                      + attr(87, PORT.encode())
+                      + attr(31, selectors["calling_station_id"].encode())
+                      + attr(1, selectors["user_name"].encode()))
         rest = wire[20:]
         assert rest.startswith(first)
         proxy = rest[len(first):]
@@ -83,8 +95,8 @@ class Peer:
         assert session in self.slots
         return wire, sender, attr(33, nonce)
 
-    def reply(self, session, *, code=lab_disconnect.ACK, drop=False):
-        wire, sender, proxy = self.request(session)
+    def reply(self, session, *, code=lab_disconnect.ACK, drop=False, selectors=None):
+        wire, sender, proxy = self.request(session, selectors)
         if code == lab_disconnect.ACK:
             del self.slots[session]
         if not drop:
@@ -93,6 +105,33 @@ class Peer:
 
     def expect_no_datagram(self):
         assert not select.select([self.sock], [], [], 0)[0], "Unexpected Disconnect datagram"
+
+
+def check_accounting_selectors(binary, config, peer, grant):
+    with attempt(binary, config, BOUND_PORT, grant) as proc:
+        enforcement.result(proc, "ineligible")
+    peer.expect_no_datagram()
+
+    with attempt(binary, config, BOUND_PORT, grant, selectors=SELECTORS) as proc:
+        enforcement.send(proc, peer.observe(proc, BOUND_PORT))
+        enforcement.result(proc, "ineligible")
+    peer.expect_no_datagram()
+
+    mismatches = (dict(nas_port=18), dict(calling_station_id="02-00-00-00-00-04"),
+                  dict(user_name="synthetic-client-b"))
+    for mismatch in mismatches:
+        with attempt(binary, config, BOUND_PORT, grant, selectors=SELECTORS) as proc:
+            observation = peer.observe(proc, BOUND_PORT)
+            enforcement.send(proc, {**observation, "selectors": {**SELECTORS, **mismatch}})
+            enforcement.result(proc, "ineligible")
+        peer.expect_no_datagram()
+
+    with attempt(binary, config, BOUND_PORT, grant, selectors=SELECTORS) as proc:
+        observation = peer.observe(proc, BOUND_PORT)
+        enforcement.send(proc, {**observation, "selectors": SELECTORS})
+        peer.reply(BOUND_PORT, selectors=SELECTORS)
+        enforcement.result(proc, "ack")
+    peer.expect_no_datagram()
 
 
 def scenario(binary, root, ip):
@@ -107,7 +146,8 @@ def scenario(binary, root, ip):
         with lab.server(binary, root, [ip], port=auth_port, fragment_size=300) as db:
             m3.enroll(root, db)
             slots = {}
-            for session, cert, vlan in ((PRIMARY, "a", 10), (LOST, "a", 10), (SIBLING, "b", 20)):
+            for session, cert, vlan in ((PRIMARY, "a", 10), (LOST, "a", 10),
+                                        (BOUND_PORT, "a", 10), (SIBLING, "b", 20)):
                 grant = slots[session] = m1.authenticate(root, db, ip, "TLS1.2", cert=cert,
                                                          expected_vlan=vlan)
                 enforcement.record(ip, (NAS, session), m2.START, grant)
@@ -135,6 +175,9 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                     enforcement.result(proc, "denied")
                 peer.expect_no_datagram()
             with start(SIBLING) as proc:
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+            with start(BOUND_PORT, selectors=SELECTORS) as proc:
                 enforcement.result(proc, "ineligible")
             peer.expect_no_datagram()
 
@@ -181,14 +224,20 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 peer.reply(PRIMARY)
                 enforcement.result(proc, "ack")
             peer.expect_no_datagram()
+            assert peer.slots == {BOUND_PORT: slots[BOUND_PORT], SIBLING: slots[SIBLING]}
+
+            enriched = root / "disconnect-accounting.toml"
+            enriched.write_text(config.read_text() + "require_accounting_selectors = true\n")
+            check_accounting_selectors(binary, enriched, peer, slots[BOUND_PORT])
             assert peer.slots == {SIBLING: slots[SIBLING]}
             assert m3.snapshot(db) == committed, "CLI altered accounting state without a NAS Stop"
-            for session in (LOST, PRIMARY):
+            for session in (LOST, PRIMARY, BOUND_PORT):
                 enforcement.record(ip, (NAS, session), m2.STOP, slots[session])
             m2.owners(db, (NAS, slots[SIBLING]))
             m1.authenticate(root, db, ip, "TLS1.2", expected="reject_revoked")
             m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
-    print(f"UDP Disconnect over {'IPv6' if ip == lab.V6 else 'IPv4'}: exact ACK, NAK and lost reply passed")
+    stack = "IPv6" if ip == lab.V6 else "IPv4"
+    print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
 
 
 if __name__ == "__main__":

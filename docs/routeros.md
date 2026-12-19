@@ -7,7 +7,7 @@ Rehearse the observation sequence with the [isolated virtual VLANs](ipv6.md#isol
 ## Prepare an isolated lab
 
 - Record the model, RouterOS version, switch chip or Wi-Fi driver, topology, uplink, management network, VLANs and DHCP ranges. Back up the configuration and verify an independent management path and local administrator access.
-- Run the test server on a separate Linux host. Select two isolated wired access ports. Verify tagged uplinks, the management port and recovery before checking VLAN filtering on the test bridge. Limit the first trial to `service=dot1x` and `auth-types=dot1x`. Disable MAC fallback and keep router administrator login separate.
+- Run the test server on a separate Linux host. Select two isolated wired access ports. Verify tagged uplinks, the management port and recovery before checking VLAN filtering on the test bridge. Use RSTP or MSTP on the pilot bridge and mark end-device ports as edge ports. Limit the first trial to `service=dot1x` and `auth-types=dot1x`. Disable MAC fallback and keep router administrator login separate.
 - For the RadSec phase verify client certificates, server name and mutual trust independently. Map each NAS by certificate. RouterOS uses the fixed RadSec value `radsec`. Check the actual NAS port for UDP Disconnect. Record RadSec reuse and disconnect results by service and version.
 - Test wireless separately. Verify EAP accounting settings, wireless VLAN attributes and fast roaming caches. Count full reauthentication only when the server receives a fresh exchange.
 
@@ -29,6 +29,12 @@ Start with an IPv4-only baseline. Repeat on IPv6 only and dual stack following t
 | A11 Dual-stack revocation | Establish continuous traffic over both families. Revoke only A. Record any separately authorized enforcement action on the test NAS. Record NAS state, acknowledgment, existing flows and new requests separately. A loses both paths and fails full reauthentication. B keeps both paths. | Pending |
 
 Unauthorized access through either family fails the test. Mark unsupported capabilities and missing observations explicitly. Store sanitized evidence and leave unknown results open.
+
+## Verified wired Disconnect
+
+On an RB4011iGS+ with RouterOS 7.22.3, the [accounting selector profile](m3.md#require-the-accounting-selectors) removed one wired 802.1X session after an authenticated IPv4/UDP Disconnect-ACK. Before sending, the operator matched the live session ID to an authenticated accounting packet and its Radix grant. A request with NAS-Identifier and Acct-Session-Id alone returned NAK in the same setup. The request with the additional observed port, caller and username fields removed the targeted session. The other physical port retained its original session and IPv4 and IPv6 traffic. A separate run had already observed an ACK while both sessions stayed active with the shorter request.
+
+Use the exact fields from this NAS session. Keep the controller and NAS registration isolated from existing RADIUS services. Preserve independent management and verify the reply, the NAS session and endpoint traffic separately. [Field evidence](evidence.md) records the result and remaining scope.
 
 ## Offline record checks
 

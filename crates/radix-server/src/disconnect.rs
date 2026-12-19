@@ -3,7 +3,7 @@ use crate::{
     config::{Config, UdpDisconnectConfig, hex32},
     service::session,
 };
-use radix_radius::{DisconnectReply, DisconnectRequest};
+use radix_radius::{DisconnectReply, DisconnectRequest, DisconnectSelectors};
 use radix_store::{RevokeError, SessionClaim, Store};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Read, Write},
     net::UdpSocket,
+    num::NonZeroU32,
     path::Path,
     process::ExitCode,
     sync::mpsc::{Receiver, sync_channel},
@@ -24,6 +25,14 @@ const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 type Frames = Receiver<Zeroizing<Vec<u8>>>;
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AccountingSelectors {
+    nas_port: NonZeroU32,
+    calling_station_id: String,
+    user_name: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
@@ -33,6 +42,7 @@ struct Attempt {
     session: String,
     grant: String,
     port: String,
+    selectors: Option<AccountingSelectors>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +54,7 @@ struct Observation {
     session: String,
     grant: String,
     port: String,
+    selectors: Option<AccountingSelectors>,
 }
 
 fn frames() -> Frames {
@@ -116,6 +127,7 @@ fn dispatch(
     if attempt.nas != target.nas
         || attempt.port.is_empty()
         || attempt.port.chars().any(char::is_control)
+        || attempt.selectors.is_some() != target.require_accounting_selectors
     {
         return Err("ineligible");
     }
@@ -141,19 +153,31 @@ fn dispatch(
         || observed.nas_identifier != target.nas_identifier
         || observed.grant != attempt.grant
         || observed.port != attempt.port
+        || observed.selectors != attempt.selectors
         || session_bytes(&Zeroizing::new(observed.session)).as_ref() != Some(&session)
     {
         return Err("ineligible");
     }
 
-    let request = DisconnectRequest::new(
-        secret,
-        nonce[0],
-        target.nas_identifier.as_bytes(),
-        &session,
-        Some(nonce),
-    )
-    .map_err(|_| "unavailable")?;
+    let nas_identifier = target.nas_identifier.as_bytes();
+    let request = match attempt.selectors {
+        Some(selectors) => DisconnectRequest::with_selectors(
+            secret,
+            nonce[0],
+            nas_identifier,
+            &session,
+            Some(nonce),
+            DisconnectSelectors {
+                nas_port: selectors.nas_port,
+                nas_port_id: &attempt.port,
+                calling_station_id: &selectors.calling_station_id,
+                user_name: &selectors.user_name,
+            },
+        )
+        .map_err(|_| "ineligible")?,
+        None => DisconnectRequest::new(secret, nonce[0], nas_identifier, &session, Some(nonce))
+            .map_err(|_| "unavailable")?,
+    };
     let socket = UdpSocket::bind(target.bind).map_err(|_| "unavailable")?;
     socket.connect(target.endpoint).map_err(|_| "unavailable")?;
     socket

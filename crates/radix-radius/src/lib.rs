@@ -5,8 +5,8 @@ pub mod dictionary;
 mod integrity;
 mod mppe;
 pub use integrity::{
-    DisconnectEvidence, DisconnectReply, DisconnectRequest, DropReason, Response, VerifiedRequest,
-    process, verify_request,
+    DisconnectEvidence, DisconnectReply, DisconnectRequest, DisconnectSelectors, DropReason,
+    Response, VerifiedRequest, process, verify_request,
 };
 
 const HEADER: usize = 20;

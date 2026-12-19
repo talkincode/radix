@@ -171,6 +171,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如需在兼容的 NAS 上尝试立即移除会话，请显式配置 UDP 控制端点，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。[操作协议](../m3.md#send-one-udp-disconnect)说明如何提交管理员令牌、获取最新 NAS 会话观测并校验应答。请独立确认目标会话状态和两台终端的实际流量。
 
+使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
+
 仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
 
 [虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
