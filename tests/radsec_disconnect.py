@@ -1,4 +1,4 @@
-"""A08. Exercise live RadSec Disconnect against a disposable loopback NAS."""
+"""A03, A04, A06, A08 and A10. Exercise RadSec Disconnect on a loopback NAS."""
 import argparse
 from contextlib import closing, contextmanager
 import hashlib
@@ -30,6 +30,7 @@ RADSEC_PORT = 18644
 PRIMARY = m2.SESSION + b"-a"
 SIBLING = m2.SESSION + b"-b"
 LOST = m2.SESSION + b"-lost\x00\xff"
+HELD = m2.SESSION + b"-held\x00\xfe"
 UNBOUND = m2.SESSION + b"-unbound"
 
 
@@ -112,8 +113,8 @@ def check_no_request(*sockets):
     assert not select.select(sockets, [], [], 0.05)[0], "Unsolicited RadSec output"
 
 
-def account(nas, status, session, grant):
-    m2.acknowledge(nas.send, m2.request(status, grant, session=session))
+def account(nas, status, session, grant, addresses=()):
+    m2.acknowledge(nas.send, m2.request(status, grant, session=session, addresses=addresses))
 
 
 def peer(sock, root):
@@ -128,7 +129,63 @@ def peer(sock, root):
     return nas
 
 
+def after_restart(binary, root, ip, configured, inventory, before, prior):
+    """A durable accounting binding cannot restore a terminated TLS stream."""
+    config = root / "radix.toml"
+    old, b, lost = (inventory.grants[key] for key in (HELD, SIBLING, LOST))
+    with patch.object(radsec, "write_config", configured), \
+            patch.object(radsec, "PORT", RADSEC_PORT), \
+            radsec.service(binary, root, [ip], "preferred"), \
+            closing(sqlite3.connect(root / "test.db")) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as other_wire, \
+            patch.object(lab, "KEY", WIRE_KEY):
+        assert m3.snapshot(db) == before
+        nas, other = peer(wire, root), peer(other_wire, root)
+        # A genuine Interim on a new stream cannot substitute for the Start.
+        account(nas, m2.INTERIM, HELD, old)
+        with operator(binary, config, HELD, old, token=m3.VIEWER) as proc:
+            expect_result(proc, "denied")
+        with operator(binary, config, HELD, old) as proc:
+            inventory.observe(proc, HELD)
+            enforcement.send(proc, prior)
+            expect_result(proc, "unknown")
+        with operator(binary, config, HELD, old) as proc:
+            enforcement.send(proc, inventory.observe(proc, HELD))
+            expect_result(proc, "unavailable")
+        check_no_request(wire, other_wire)
+        assert m3.snapshot(db) == before
+
+        # B keeps its original session and receives A's old ID on the second
+        # stream. Both grants report the same addresses as the old session.
+        fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                send_fn=other.send)
+        inventory.grants[HELD] = fresh
+        account(other, m2.START, HELD, fresh, enforcement.SHARED)
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            addresses = (m2.ROTATED,) if status == m2.INTERIM else ()
+            account(nas, status, HELD, old, addresses)
+            m2.owners(db, (NAS, b), (NAS, fresh), (NAS, lost))
+        with operator(binary, config, HELD, old) as proc:
+            expect_result(proc, "ineligible")
+        check_no_request(wire, other_wire)
+        assert inventory.grants[SIBLING] == b and inventory.grants[HELD] == fresh
+        m2.addresses(db, old, *enforcement.SHARED, expired=True)
+        for grant in (b, fresh):
+            m2.addresses(db, grant, *enforcement.SHARED)
+        account(nas, m2.INTERIM, SIBLING, b)
+        account(other, m2.INTERIM, HELD, fresh)
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked",
+                            send_fn=nas.send)
+        m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20, send_fn=other.send)
+        assert m3.snapshot(db)[:4] == before[:4]
+        m2.owners(db, (NAS, b), (NAS, fresh), (NAS, lost))
+    print(f"{ip}: RadSec restart refused stream inheritance and preserved both B bindings")
+
+
 def exercise(binary, root, ip):
+    assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
     lab.fixtures(root)
     write_config = radsec.write_config
@@ -167,13 +224,15 @@ require_accounting_selectors = true
         nas, other = peer(wire, root), peer(other_wire, root)
         stray = peer(stray_wire, root)
         for session, cert, vlan, stream in ((PRIMARY, "a", 10, nas), (SIBLING, "b", 20, nas),
+                                            (HELD, "renewed", 10, nas),
                                             (LOST, "a", 10, other),
                                             (UNBOUND, "a", 10, other)):
             grant = m1.authenticate(root, db, ip, "TLS1.3", cert=cert,
                                     expected_vlan=vlan, send_fn=stream.send)
             inventory.grants[session] = grant
             if session != UNBOUND:
-                account(stream, m2.START, session, grant)
+                addresses = enforcement.SHARED if session in (HELD, SIBLING) else ()
+                account(stream, m2.START, session, grant, addresses)
         a, b, lost = (inventory.grants[session] for session in (PRIMARY, SIBLING, LOST))
 
         def begin(session=PRIMARY, **kwargs):
@@ -250,14 +309,24 @@ require_accounting_selectors = true
             m2.acknowledge(lambda _: nas.reply(), interim)
             expect_result(proc, "ack")
         assert inventory.grants[SIBLING] == b and PRIMARY not in inventory.grants
-        m2.owners(db, (NAS, a), (NAS, b), (NAS, lost))
+        held = inventory.grants[HELD]
+        m2.owners(db, (NAS, a), (NAS, b), (NAS, lost), (NAS, held))
         account(nas, m2.STOP, PRIMARY, a)
-        m2.owners(db, (NAS, b), (NAS, lost))
+        m2.owners(db, (NAS, b), (NAS, lost), (NAS, held))
         m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked", send_fn=nas.send)
         m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20, send_fn=nas.send)
         assert db.execute("SELECT DISTINCT family,transport FROM auth_traces").fetchall() == [
             (6 if ip == lab.V6 else 4, "radsec")]
+        # Prove this binding was dispatchable on the original stream.
+        with begin(HELD) as proc:
+            prior = inventory.observe(proc, HELD)
+            enforcement.send(proc, prior)
+            answer(nas, received_request(nas, inventory, HELD, prior), lab_disconnect.NAK)
+            expect_result(proc, "nak")
+        before = m3.snapshot(db)
     control = root / "control.sock"
+    assert not control.exists(), "Initial shutdown left the control socket behind"
+    after_restart(binary, root, ip, configured, inventory, before, prior)
     assert not control.exists(), "Graceful shutdown left the control socket behind"
     control.write_text("keep preexisting file\n")
     env = dict(os.environ, RADIX_TEST_SECRET=radsec.NAS_SECRET.decode("ascii"))

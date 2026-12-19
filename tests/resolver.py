@@ -1,4 +1,4 @@
-"""A08. Run via isolated-resolver.sh with two disposable Linux namespaces."""
+"""A03, A04, A06, A08 and A10. Run via isolated-resolver.sh in disposable namespaces."""
 import argparse
 from contextlib import closing
 import errno
@@ -7,12 +7,17 @@ from pathlib import Path
 import socket
 import sqlite3
 import sys
+import tempfile
 import time
+from urllib.parse import urlencode
 
+import console
+import diagnostics
 import enrollment
 from lab_dns import LabDNS, LOOPBACK
 import m1
 import m1_lab as lab
+import m2
 import m3
 import management
 
@@ -56,6 +61,8 @@ secret_env = "RADIX_TEST_SECRET"
 ca_file = "ca.pem"
 cert_file = "server.pem"
 key_file = "server.key"
+fragment_size = 300
+post_quantum = "required"
 [enrollment]
 bind = ["{host}:{enrollment.PORT}"]
 issuer_file = "ca.pem"
@@ -69,11 +76,29 @@ ca_file = "other.pem"
 cert_file = "server.pem"
 key_file = "server.key"
 post_quantum = "required"
+[console]
+origins = ["{console.ORIGIN}"]
 """)
 
 
+def respond(dns, udp, request, source):
+    mode = (ROOT / "record").read_text()
+    # Count and validate even the deliberately unanswered question. Keep
+    # the socket open so the caller sees silence, not an ICMP rejection.
+    dns.record = None if mode == "timeout" else int(mode) or None
+    reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
+    (ROOT / "queries").write_text(str(dns.queries))
+    if mode != "timeout":
+        udp.sendto(reply, source)
+
+
 def peer(binary, family):
-    management.fixtures(ROOT)
+    console.certificates(ROOT)
+    # The two Python processes generate independent defaults. Exchange only
+    # this run's NAS key inside the runner's private tmpfs before readiness.
+    key = ROOT / "nas.key"
+    key.touch(mode=0o600, exist_ok=False)
+    key.write_bytes(lab.KEY)
     af, address = SERVER[family]
     service = enrollment.Lab(binary, ROOT, [address])
     configure(service, family)
@@ -90,10 +115,7 @@ def peer(binary, family):
             except socket.timeout:
                 continue
             assert source[0] == CLIENT[family]
-            dns.record = int((ROOT / "record").read_text()) or None
-            reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-            (ROOT / "queries").write_text(str(dns.queries))
-            udp.sendto(reply, source)
+            respond(dns, udp, request, source)
         assert dns.queries == int((ROOT / "expected").read_text())
 
 
@@ -118,15 +140,138 @@ class SystemResolver:
 
     def interrupt(self, operation, snapshot):
         before = snapshot()
-        for self.record in (0, 6 if self.family == 4 else 4):
+        for self.record in (0, 6 if self.family == 4 else 4, "timeout"):
+            prior = self.queries
             try:
                 operation()
             except socket.gaierror as error:
-                assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+                if self.record == "timeout":
+                    assert error.errno == socket.EAI_AGAIN
+                else:
+                    assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
             else:
                 raise AssertionError("Operation succeeded without a matching DNS record")
+            assert self.queries == prior + 1
             assert snapshot() == before
         self.record = self.family
+
+
+def audit_window(admin, db, resolve):
+    # Use the persisted UTC instant even if the test crosses a minute boundary.
+    stamp, = db.execute("SELECT created_at FROM audit_logs WHERE action='device_disabled'").fetchone()
+
+    def page(instant):
+        minute = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(instant))
+        query = urlencode({"action": "device_disabled", "from": minute, "to": minute, "limit": 10})
+        return admin.request("/console/audit?" + query)[1]
+
+    assert m3.DEVICE not in page(stamp - 60)
+    resolve.interrupt(lambda: page(stamp), lambda: m3.snapshot(db))
+    assert m3.DEVICE in page(stamp)
+    assert m3.DEVICE not in page(stamp + 60)
+
+
+def console_revocation(root, db, address, resolve):
+    viewer = console.Client(root, address, resolve=resolve)
+    viewer.login(m3.VIEWER)
+    _, result = viewer.post("/console/diagnostics", address=address, limit=1)
+    assert "0 matching grants returned" in result and m3.DEVICE not in result
+    fields = dict(device=m3.DEVICE, reason="retired")
+    before = m3.snapshot(db)
+    viewer.post("/console/enforcement/review", expect=403, **fields)
+    viewer.apply("enforcement", "0" * 64, expect=403)
+    assert m3.snapshot(db) == before
+
+    admin = console.Client(root, address, resolve=resolve)
+    admin.login(m3.ADMIN)
+    confirmation, _ = admin.review("enforcement", **fields)
+    issued = db.execute("SELECT cert_id FROM certificate_issuances ORDER BY cert_id").fetchall()
+    assert len(issued) == 2 and m3.snapshot(db) == before
+
+    # A failed lookup cannot consume a pending confirmation. Only a request
+    # that reaches the server may commit it, and then only once.
+    def apply():
+        return admin.apply("enforcement", confirmation, expect=303)
+
+    resolve.interrupt(apply, lambda: m3.snapshot(db))
+    headers, _ = apply()
+    assert headers["Location"] == f"/console/enforcement?device={m3.DEVICE}"
+    _, page = admin.request(headers["Location"])
+    assert "Revocation committed" in page and "Unknown" in page
+    assert dict(db.execute("SELECT id,status FROM devices")) == {m3.DEVICE: "disabled", "b": "active"}
+    assert db.execute("SELECT cert_id FROM revocation_outbox ORDER BY cert_id").fetchall() == issued
+    expected = [(key, "owner", "retired") for (key,) in issued]
+    assert db.execute("""SELECT cert_id,actor,reason FROM certificate_revocations
+                         ORDER BY cert_id""").fetchall() == expected
+    assert db.execute("""SELECT target_id,actor,reason FROM audit_logs
+                         WHERE action='certificate_revoked' ORDER BY target_id""").fetchall() == expected
+    assert db.execute("""SELECT target_id FROM audit_logs
+                         WHERE action='device_disabled'""").fetchall() == [(m3.DEVICE,)]
+    committed = m3.snapshot(db)
+    admin.apply("enforcement", confirmation, expect=409)
+    audit_window(admin, db, resolve)
+    assert m3.snapshot(db) == committed
+    return [confirmation.encode(), *(v.encode() for client in (viewer, admin)
+                                     for v in (client.cookie.split("=", 1)[1], client.csrf))]
+
+
+def session_history(root, db, resolve, post, certs, private):
+    family = resolve.family
+    address = SERVER[family][1]
+    shared, rotated, prefix = ((m2.V4_HOST, "192.0.2.11", "192.0.2.10/31") if family == 4
+                               else (m2.FIRST, m2.ROTATED, m2.PREFIX))
+
+    def search(value, token=m3.VIEWER, **options):
+        return post(management.SEARCH, dict(address=value, limit=10), token=token, **options)
+
+    # /run is mounted noexec. Build the peer in a private temporary directory
+    # and link only the lab trust anchor and client credentials it needs.
+    with tempfile.TemporaryDirectory() as tmp, m2.accounting(address, source=CLIENT[family]) as send:
+        peer_dir = Path(tmp)
+        assert m1.build_peer(peer_dir)
+        (peer_dir / "ca.pem").symlink_to(root / "ca.pem")
+        for cert in (*certs, "b"):
+            for suffix in (".pem", ".key"):
+                (peer_dir / (cert + suffix)).symlink_to(root / (cert + suffix))
+
+        def authenticate(cert, **options):
+            with m1.transport(address, source=CLIENT[family]) as transmit:
+                return m1.authenticate(peer_dir, db, address, "TLS1.3", cert=cert,
+                                       mode="required", groups=m1.BOTH, send_fn=transmit, **options)
+
+        a = authenticate(certs[-1])
+        private.append(a)
+        old = diagnostics.event(db, a, "lab", family, 10, "TLS1.3")
+        old.update(policy_version=3, tls_group=m1.HYBRID)
+        m2.acknowledge(send, m2.request(m2.START, a, addresses=(shared,)))
+        m2.acknowledge(send, m2.request(m2.INTERIM, a, addresses=(rotated,)))
+        m2.owners(db, ("lab", a))
+        assert search(shared) == search(rotated) == [old]
+        private.extend(console_revocation(root, db, address, resolve))
+        old["revoked"] = True
+        assert search(shared) == [old]
+        m2.owners(db, ("lab", a))
+        for cert in certs:
+            authenticate(cert, expected="reject_revoked")
+
+        # Reuse the NAS session ID and address. A late report must neither
+        # give B the rotated address nor close B's accounting binding.
+        b = authenticate("b", expected_vlan=20)
+        private.append(b)
+        current = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
+        current["tls_group"] = m1.HYBRID
+        m2.acknowledge(send, m2.request(m2.START, b, addresses=(shared,)))
+        old["closed"] = True
+        for status in (m2.START, m2.INTERIM, m2.STOP):
+            m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
+            m2.owners(db, ("lab", b))
+            m2.addresses(db, a, shared, rotated, expired=True)
+            m2.addresses(db, b, shared)
+        search(shared, m3.DISABLED, expected=403)
+        resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
+        for token in (m3.VIEWER, m3.ADMIN):
+            assert search(shared, token) == search(prefix, token) == [current, old]
+            assert search(rotated, token) == [old]
 
 
 def exercise(binary, root, family, resolve):
@@ -138,6 +283,7 @@ def exercise(binary, root, family, resolve):
     with closing(sqlite3.connect(issuer.path)) as db:
         db.execute("PRAGMA foreign_keys=ON")
         enrollment.provision(root, db)
+        certs = []
         previous = None
         for name in ("first", "second"):
             request = enrollment.csr(root, name)
@@ -152,6 +298,7 @@ def exercise(binary, root, family, resolve):
             leaf = issue()
             assert issue() == leaf
             previous = enrollment.install(root, name, leaf, "ca")
+            certs.append(previous)
         assert db.execute("SELECT count(*) FROM certificate_issuances").fetchone() == (2,)
 
         def post(route, data, **options):
@@ -165,9 +312,12 @@ def exercise(binary, root, family, resolve):
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
         assert post(management.SET, change) == dict(vlan=30, policy_version=2)
         undo = dict(key, expected_version=2, restore_version=1)
+        resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
         assert post(management.ROLLBACK, undo) == dict(vlan=10, policy_version=3)
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
+        session_history(root, db, resolve, post, certs, admin.private)
+        assert post(management.GET, dict(device="b"), token=m3.VIEWER) == dict(vlan=20, policy_version=1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
     logs = issuer.log.read_bytes()
     assert all(value not in logs for value in issuer.private + admin.private)
@@ -179,12 +329,18 @@ def client(binary, family):
         if time.monotonic() > deadline:
             raise TimeoutError("Resolver peer failed to become ready")
         time.sleep(0.05)
+    key = ROOT / "nas.key"
+    lab.KEY = key.read_bytes()
+    key.unlink()
+    assert len(lab.KEY) == 48
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
     (ROOT / "expected").write_text(str(resolve.queries))
     (ROOT / "done").touch()
     print(f"IPv{family} system DNS across veth: {resolve.queries} single-family queries.")
-    print("Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.")
+    print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
+    print("Console revocation committed once. B stayed active. Live enforcement unknown.")
+    print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 
+import diagnostics
 import lab_disconnect
 import lab_radsec
 import m1
@@ -114,14 +115,120 @@ def check_log(root, grants):
         assert value not in logs and value.hex().encode() not in logs
 
 
+def duplicate_after_reuse(exchange, ip, slots, replacement, lost_ack):
+    """Deliver A's original request again after the synthetic NAS assigns B."""
+    assert LOST not in slots and replacement != exchange.grant
+    slots[LOST] = replacement
+    expected = slots.copy()
+    if exchange.channel:
+        exchange.channel.interim(LOST, replacement)
+    duplicate = exchange.exchange(ip, slots)
+    assert duplicate["request"] == lost_ack["request"]
+    assert bytes.fromhex(duplicate["response"])[0] == lab_disconnect.NAK
+    assert slots == expected
+
+
 def exercise(binary, root, ips):
     scenario(binary, root, ips, radsec=False)
+    crash_recovery(binary, root / "post-removal", ips[0], radsec=False)
     # Use independent state for each control transport. Never retry one
     # removal over a different connection or address family.
     for ip in ips:
         directory = root / ("radsec6" if ip == lab.V6 else "radsec4")
         directory.mkdir()
         scenario(binary, directory, [ip], radsec=True)
+        crash_recovery(binary, directory / "post-removal", ip, radsec=True)
+
+
+def interrupt_after_removal(proc, peer, ip, survivors):
+    observed = peer.observe(proc, PRIMARY)
+    send(proc, observed)
+    reply = peer.challenge(proc, observed).exchange(ip, peer.slots)
+    assert bytes.fromhex(reply["response"])[0] == lab_disconnect.ACK
+    assert peer.slots == survivors
+    proc.kill()
+    assert proc.wait(timeout=5) == -signal.SIGKILL
+
+
+def crash_recovery(binary, root, ip, *, radsec):
+    """Crash after the peer removes A, before the driver receives its ACK."""
+    root.mkdir()
+    m1.build_peer(root)
+    lab.fixtures(root)
+    driver = binary.parent / "examples/packet_driver" if m1.PIPE else binary
+    sibling = ("lab", m2.SESSION + b"-survivor")
+    family = 6 if ip == lab.V6 else 4
+
+    def history(db, *rows):
+        for token in (m3.VIEWER, m3.ADMIN):
+            for address in SHARED:
+                assert diagnostics.audit(binary, db, address, token=token) == list(rows)
+
+    with lab.server(driver, root, [ip], fragment_size=300, crash=True) as db:
+        m3.enroll(root, db)
+        a = m1.authenticate(root, db, ip, "TLS1.3")
+        b = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+        record(ip, PRIMARY, m2.START, a)
+        record(ip, sibling, m2.START, b)
+        original = {PRIMARY: a, sibling: b}
+        peer = Peer(original)
+        owners(db, original)
+        # B already has a fresh grant, but its Start will arrive after restart.
+        fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+        old = diagnostics.event(db, a, "lab", family, 10, "TLS1.3")
+        survivor = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
+        new = diagnostics.event(db, fresh, "lab", family, 20, "TLS1.3")
+        m3.revoke(binary, root / "test.db", expected=2)
+        old["revoked"] = True
+        history(db, survivor, old)
+        pending = m3.snapshot(db)
+        stream = lab_radsec.paired(root, ip) if radsec else nullcontext()
+        with stream as channel, attempt(binary, root, PRIMARY, a, radsec=radsec) as proc:
+            peer.channel = channel
+            if channel:
+                channel.interim(PRIMARY, a)
+            interrupt_after_removal(proc, peer, ip, {sibling: b})
+
+    check_log(root, [a, b, fresh])
+    peer.channel = None
+    peer.slots[PRIMARY] = fresh
+    with lab.server(driver, root, [ip], fragment_size=300) as db:
+        assert m3.snapshot(db) == pending
+        owners(db, original)
+        history(db, survivor, old)
+        diagnostics.audit(binary, db, SHARED[0], token=m3.DISABLED, expected=1)
+        with attempt(binary, root, PRIMARY, a, token=m3.VIEWER, radsec=radsec) as proc:
+            result(proc, "denied")
+        with attempt(binary, root, PRIMARY, a, radsec=radsec) as proc:
+            send(proc, peer.observe(proc, PRIMARY))
+            result(proc, "ineligible")
+        assert m3.snapshot(db) == pending
+
+        # No Stop for A has arrived. Only B's Start supersedes the old binding.
+        record(ip, PRIMARY, m2.START, fresh)
+        owners(db, peer.slots)
+        old["closed"] = True
+        history(db, new, survivor, old)
+        for status in (m2.STOP, m2.START):
+            record(ip, PRIMARY, status, a)
+            owners(db, peer.slots)
+        with m2.accounting(ip) as transmit:
+            late = m2.request(m2.INTERIM, a, session=PRIMARY[1], addresses=(m2.ROTATED,))
+            m2.acknowledge(transmit, late)
+        assert diagnostics.audit(binary, db, m2.ROTATED) == []
+        history(db, new, survivor, old)
+        with attempt(binary, root, PRIMARY, a, radsec=radsec) as proc:
+            result(proc, "ineligible")
+        assert peer.slots == {PRIMARY: fresh, sibling: b}
+        m2.addresses(db, a, *SHARED, expired=True)
+        for grant in (b, fresh):
+            m2.addresses(db, grant, *SHARED)
+        m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+        accepted = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+        owners(db, peer.slots)
+        assert m3.snapshot(db)[:4] == pending[:4]
+    check_log(root, [a, b, fresh, accepted])
+    print("Post-removal crash preserved B and separated revocation from closure")
 
 
 def scenario(binary, root, ips, *, radsec):
@@ -141,7 +248,7 @@ def scenario(binary, root, ips, *, radsec):
         record(ips[-1], sibling, m2.START, slots[sibling])
         # New grants for B are accepted but their Starts have not arrived yet.
         replacements = {key: m1.authenticate(root, db, ips[0], "TLS1.3", cert="b",
-                                              expected_vlan=20) for key in (BEFORE, AFTER)}
+                                              expected_vlan=20) for key in (BEFORE, AFTER, LOST)}
         owners(db, slots)
         for grant in slots.values():
             m2.addresses(db, grant, *SHARED)
@@ -224,13 +331,31 @@ def scenario(binary, root, ips, *, radsec):
         with start(LOST) as proc:
             observed = peer.observe(proc, LOST)
             send(proc, observed)
-            reply = peer.challenge(proc, observed).exchange(ips[0], peer.slots)
-            assert bytes.fromhex(reply["response"])[0] == lab_disconnect.ACK
+            lost = peer.challenge(proc, observed)
+            lost_ack = lost.exchange(ips[0], peer.slots)
+            assert bytes.fromhex(lost_ack["response"])[0] == lab_disconnect.ACK
             assert LOST not in peer.slots
             result(proc, "unknown")
         with start(LOST) as proc:
             send(proc, peer.observe(proc, LOST))
             result(proc, "ineligible")
+        # The NAS has already reused the slot but B's Start has not arrived.
+        # A fresh driver must stop at observation despite stale local ownership.
+        duplicate_after_reuse(lost, ips[0], peer.slots, replacements[LOST], lost_ack)
+        with start(LOST) as proc:
+            send(proc, peer.observe(proc, LOST))
+            result(proc, "ineligible")
+        # A delayed valid ACK cannot satisfy another pending comparison,
+        # even when delivered in that comparison's current driver envelope.
+        with start() as proc:
+            observed = peer.observe(proc, PRIMARY)
+            send(proc, observed)
+            nonce = peer.phase(proc, "compare_remove")
+            send(proc, dict(lost_ack, id=nonce))
+            result(proc, "unknown")
+        expected = {**slots, LOST: replacements[LOST]}
+        assert peer.slots == expected
+        assert m3.snapshot(db) == committed
         with start() as proc:
             observed = peer.observe(proc, PRIMARY)
             send(proc, observed)
@@ -238,13 +363,15 @@ def scenario(binary, root, ips, *, radsec):
             assert PRIMARY not in peer.slots
             send(proc, reply)
             result(proc, "ack")
-        assert peer.slots == {k: g for k, g in slots.items() if k not in (PRIMARY, LOST)}
+        del expected[PRIMARY]
+        assert peer.slots == expected
         assert m3.snapshot(db) == committed
         for key in (PRIMARY, LOST):
             record(ips[0], key, m2.STOP, slots[key])
             with start(key) as proc:
                 result(proc, "ineligible")
             m2.addresses(db, slots[key], *SHARED, expired=True)
+        record(ips[0], LOST, m2.START, replacements[LOST])
         owners(db, peer.slots)
         print("Synthetic removal, lost ACK, fresh inventory check and separate Stop passed")
 
@@ -275,6 +402,7 @@ def scenario(binary, root, ips, *, radsec):
             with start(key) as proc:
                 result(proc, "ineligible")
             m2.addresses(db, grant, *SHARED)
+        print("Duplicate Disconnect and delayed ACK preserved B after session reuse")
         # Multiple Class values leave the binding untouched but make the
         # sequence of Starts ambiguous. No removal is safe on this evidence.
         record(ips[0], AMBIGUOUS, m2.START, slots[AMBIGUOUS], slots[sibling])
