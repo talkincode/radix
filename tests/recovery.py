@@ -107,7 +107,7 @@ def restore(source, destination, expected):
     # Test harness only. A structurally valid backup may predate a revocation.
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone() != (9,) or checkpoint(db) != expected:
+        if db.execute("PRAGMA user_version").fetchone() != (10,) or checkpoint(db) != expected:
             return False
         backup(db, destination)
     with closing(sqlite3.connect(destination)) as db:

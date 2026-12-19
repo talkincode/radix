@@ -1,6 +1,6 @@
 //! Enrollment binds an approved CSR to a device. The HTTPS layer verifies the
 //! CSR signature and, for renewal, the TLS client identity before calling issue.
-use crate::{Identity, OperatorAuth, Store, administrator_as};
+use crate::{Identity, OperatorAuth, OperatorCapability, Store, operator_with_capability};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -179,7 +179,8 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actor = administrator_as(&tx, auth)?.ok_or(Forbidden)?;
+        let actor = operator_with_capability(&tx, auth, OperatorCapability::IssueInvitation)?
+            .ok_or(Forbidden)?;
         if !(1..=3600).contains(&ttl_secs) {
             return Err(Forbidden);
         }

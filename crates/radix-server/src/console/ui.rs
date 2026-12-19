@@ -1,6 +1,7 @@
 //! Shared HTML layout and form primitives for the local operator console.
 
 use super::{BackTarget, Page, pages};
+use radix_store::{OperatorAccess, OperatorLevel};
 use std::fmt::Write as _;
 
 mod i18n;
@@ -105,8 +106,16 @@ const OPERATIONS: &[(Page, &str)] = &[
 pub(super) struct Actor<'a> {
     pub id: &'a str,
     pub display_name: Option<&'a str>,
-    pub role: &'a str,
+    pub access: OperatorAccess,
     pub csrf: &'a str,
+}
+
+pub(super) fn level_label(level: OperatorLevel) -> &'static str {
+    match level {
+        OperatorLevel::Viewer => "Viewer",
+        OperatorLevel::Operator => "Operator",
+        OperatorLevel::Admin => "Admin",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,7 +186,7 @@ fn document(title: &str, body: &str, preferences: Preferences, passkeys: bool) -
     )
 }
 
-fn navigation(active: Page, locale: Locale, chrome: Chrome, admin: bool) -> String {
+fn navigation(active: Page, locale: Locale, chrome: Chrome, access: OperatorAccess) -> String {
     let mut markup = format!(
         r#"<nav class="rx-nav" aria-label="{}">"#,
         locale.text("Console pages")
@@ -188,7 +197,7 @@ fn navigation(active: Page, locale: Locale, chrome: Chrome, admin: bool) -> Stri
             ("Access control", ACCESS_CONTROL),
             ("Operations", OPERATIONS),
         ] {
-            nav_group(&mut markup, active, locale, group, pages);
+            nav_group(&mut markup, active, locale, group, pages, access);
         }
     }
     if chrome.managed_accounts {
@@ -197,8 +206,9 @@ fn navigation(active: Page, locale: Locale, chrome: Chrome, admin: bool) -> Stri
             &mut markup,
             active,
             locale,
-            "Account",
-            &pages[..if admin && !chrome.restricted { 2 } else { 1 }],
+            "Operators",
+            &pages[..if chrome.restricted { 1 } else { 2 }],
+            access,
         );
     }
     markup.push_str("</nav>");
@@ -211,13 +221,14 @@ fn nav_group(
     locale: Locale,
     name: &str,
     pages: &[(Page, &str)],
+    access: OperatorAccess,
 ) {
     let _ = write!(
         markup,
         r#"<div class="rx-navgroup"><span class="rx-nav-label">{}</span>"#,
         locale.text(name)
     );
-    for &(page, glyph) in pages {
+    for &(page, glyph) in pages.iter().filter(|(page, _)| page.allows(access)) {
         let current = if page == active {
             r#" aria-current="page""#
         } else {
@@ -276,7 +287,7 @@ pub(super) fn layout(
     chrome: Chrome,
 ) -> String {
     let locale = chrome.preferences.locale;
-    let nav = navigation(page, locale, chrome, actor.role == "admin");
+    let nav = navigation(page, locale, chrome, actor.access);
     let breadcrumb = locale.text(page.label());
     let escaped_title = escape(title);
     let description = if description.is_empty() {
@@ -285,11 +296,15 @@ pub(super) fn layout(
         format!("<p>{}</p>", escape(description))
     };
     let operator = escape(actor.display_name.unwrap_or(actor.id));
-    let role = match actor.role {
-        "admin" => locale.badge("Admin", Tone::Info),
-        "viewer" => locale.badge("Viewer", Tone::Neutral),
-        role => badge(role, Tone::Neutral),
-    };
+    let level = actor.access.level();
+    let role = locale.badge(
+        level_label(level),
+        if level == OperatorLevel::Viewer {
+            Tone::Neutral
+        } else {
+            Tone::Info
+        },
+    );
     let csrf = csrf_field(actor.csrf);
     let preferences = preferences_form(chrome.preferences, page.path());
     document(

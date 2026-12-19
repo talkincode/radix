@@ -16,6 +16,8 @@ pub(super) fn chinese(message: &str) -> &str {
         "Audit" => "审计",
         "System" => "系统",
         "Operators" => "操作员",
+        "Operator management" => "操作员管理",
+        "My operator account" => "我的操作员账户",
         "Account" => "个人账户",
         "Console pages" => "管理台页面",
         "Console navigation" => "管理台导航",
@@ -372,6 +374,11 @@ pub(super) fn chinese(message: &str) -> &str {
         "Back to system" => "返回系统",
         "Back to operators" => "返回操作员",
         "Back to account" => "返回个人账户",
+        "Back to operator management" => "返回操作员管理",
+        "Back to my operator account" => "返回我的操作员账户",
+        "Result pages" => "结果分页",
+        "Previous" => "上一页",
+        "Next" => "下一页",
         "Invitation issued" => "邀请已签发",
         "Copy the token now and deliver it privately to the intended device. It is displayed in this response only." => {
             "请立即复制此令牌，并私下交付给目标设备。令牌仅在本次响应中显示。"
@@ -392,6 +399,36 @@ pub(super) fn chinese(message: &str) -> &str {
         "Passkey verification failed. Try again." => "通行密钥验证失败，请重试。",
         "The passkey request was canceled or timed out." => "通行密钥请求已取消或超时。",
         "Role" => "角色",
+        "Access level" => "权限级别",
+        "Additional permissions" => "附加权限",
+        "Viewers may be granted diagnostics and audit. Operators may also be granted change permissions. Admins have full access and manage operator accounts." => {
+            "查看员可获授诊断和审计权限。操作员还可获授变更权限。管理员拥有全部权限，并可管理操作员账户。"
+        }
+        "Search access diagnostics" => "执行接入诊断",
+        "Read audit history" => "查看审计记录",
+        "Change policies" => "修改策略",
+        "Issue enrollment invitations" => "签发登记邀请",
+        "Revoke device access" => "撤销设备接入",
+        "Baseline read access" => "基础查看权限",
+        "Full access" => "全部权限",
+        "Use 3 to 64 letters, numbers, dots, underscores or hyphens. Start with a letter or number." => {
+            "使用 3 至 64 个英文字母、数字、英文句点、下划线或连字符，以字母或数字开头。"
+        }
+        "Review your access and manage your sign-in credentials." => {
+            "查看自己的权限，并管理登录凭据。"
+        }
+        "Access profile" => "权限配置",
+        "An administrator manages your access level and permissions." => {
+            "权限级别和具体权限由管理员管理。"
+        }
+        "Granted" => "已授予",
+        "Not granted" => "未授予",
+        "Issuing invitations requires the Issue enrollment invitations permission." => {
+            "签发邀请需要“签发登记邀请”权限。"
+        }
+        "Policy changes and rollbacks require the Change policies permission." => {
+            "修改和回滚策略均需要“修改策略”权限。"
+        }
         "No operator accounts are available." => "没有可用的操作员账户。",
         "Operator accounts" => "操作员账户",
         "Review accounts before changing access. Access changes end existing sessions." => {

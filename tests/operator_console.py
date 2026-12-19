@@ -1,22 +1,25 @@
-"""Managed browser identity lifecycle on the dedicated TLS console listener."""
+"""Managed identities, delegated permissions and record lists over browser HTTPS."""
 
 import argparse
 from contextlib import ExitStack, closing
+from html import unescape
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import urlopen
 
 import console
 import m1
+import m2
 import m3
 import management
 
@@ -24,12 +27,16 @@ import management
 PORT = 20443
 OWNER = "managed-admin"
 VIEWER = "managed-viewer-lab"
+OPERATOR = "managed-policy-operator"
 OWNER_PASSWORD = "fixture-admin ladder river sunrise 42"
 OWNER_RECOVERED = "fixture-recovery temple linen valley 26"
 VIEWER_INITIAL = "fixture-first cobalt lighthouse ribbon 13"
 VIEWER_CHANGED = "fixture-second spruce parrot island 57"
 VIEWER_RESET = "fixture-reset window comet zephyr 38"
-SECRET_WORDS = (OWNER_PASSWORD, OWNER_RECOVERED, VIEWER_INITIAL, VIEWER_CHANGED, VIEWER_RESET)
+OPERATOR_INITIAL = "fixture-delegation blue canyon meadow 62"
+OPERATOR_CHANGED = "fixture-policy lantern bridge forest 79"
+SECRET_WORDS = (OWNER_PASSWORD, OWNER_RECOVERED, VIEWER_INITIAL, VIEWER_CHANGED, VIEWER_RESET,
+                OPERATOR_INITIAL, OPERATOR_CHANGED)
 
 
 class Fixture(console.Fixture):
@@ -210,6 +217,13 @@ class Client:
     def post(self, path, *, expect=303, **fields):
         return self.request(path, form={"csrf": self.csrf, **fields}, expect=expect)
 
+    def review(self, page, **fields):
+        _, body = self.post(f"/console/{page}/review", expect=200, **fields)
+        return console.field(body, "confirmation")
+
+    def apply(self, page, confirmation, *, expect=200):
+        return self.post(f"/console/{page}/apply", confirmation=confirmation, expect=expect)
+
 
 def account(db, username):
     return db.execute(
@@ -295,11 +309,269 @@ def test_login_throttle(fixture, ip):
     visitor.request("/console/login", form=fields, expect=429)
 
 
+def test_delegated_access(fixture, db, ip):
+    admin = Client(fixture, ip)
+    admin.login(OWNER, OWNER_RECOVERED)
+
+    def assign(username, role, *, enabled="true", expect=303, **capabilities):
+        operator_id, revision, *_ = account(db, username)
+        return admin.post("/console/operators/access", expect=expect, operator=operator_id,
+                          revision=revision, role=role, enabled=enabled,
+                          access_profile="custom", **capabilities)
+
+    # A Viewer can receive optional read capabilities. A Viewer cannot receive
+    # an ability that changes a device's access.
+    before = account(db, VIEWER)
+    assign(VIEWER, "viewer", cap_change_policy="on", expect=400)
+    assert account(db, VIEWER) == before
+    assign(VIEWER, "viewer", cap_diagnostics="on")
+    admin.post("/console/operators/create", username=OPERATOR, role="operator",
+               password=OPERATOR_INITIAL, password_confirm=OPERATOR_INITIAL,
+               access_profile="custom", cap_audit="on", cap_change_policy="on")
+
+    viewer = Client(fixture, ip)
+    operator = Client(fixture, ip)
+
+    def switch_operator(**capabilities):
+        assign(OPERATOR, "operator", **capabilities)
+        reply, _ = operator.request("/console/", expect=303)
+        assert reply["Location"] == "/console/login"
+        operator.login(OPERATOR, OPERATOR_CHANGED)
+
+    for client, name, temporary, replacement in (
+        (viewer, VIEWER, VIEWER_RESET, VIEWER_CHANGED),
+        (operator, OPERATOR, OPERATOR_INITIAL, OPERATOR_CHANGED),
+    ):
+        reply, _ = client.login(name, temporary)
+        assert reply["Location"] == "/console/account"
+        reply, _ = client.request("/console/audit", expect=303)
+        assert reply["Location"] == "/console/account"
+        client.post("/console/account/password", current_password=temporary,
+                    password=replacement, password_confirm=replacement)
+        client.login(name, replacement)
+
+    audit_marker = "synthetic-delegated-audit-marker"
+    with db:
+        db.execute("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)
+                      VALUES ('fixture', 'operator_access_changed', ?, 'synthetic fixture', unixepoch())""",
+                   (audit_marker,))
+
+    _, viewer_home = viewer.request("/console/")
+    assert 'href="/console/diagnostics"' in viewer_home
+    assert 'href="/console/audit"' not in viewer_home and audit_marker not in viewer_home
+    assert "Recent operator activity" not in viewer_home
+    viewer.request("/console/audit", expect=403)
+    _, diagnostics = viewer.post("/console/diagnostics", address=m2.PREFIX, limit=20, expect=200)
+    assert "2 matching grants returned" in diagnostics
+
+    _, operator_home = operator.request("/console/")
+    assert 'href="/console/audit"' in operator_home and audit_marker in operator_home
+    assert 'href="/console/diagnostics"' not in operator_home
+    assert 'href="/console/operators"' not in operator_home
+    _, audit = operator.request("/console/audit")
+    assert audit_marker in audit
+    operator.request("/console/diagnostics", expect=403)
+    operator.post("/console/diagnostics", address=m2.PREFIX, limit=20, expect=403)
+    operator.request("/console/operators", expect=403)
+    operator.post("/console/operators/create", username="forbidden-delegation", role="viewer",
+                  password=OPERATOR_INITIAL, password_confirm=OPERATOR_INITIAL, expect=403)
+    assert account(db, "forbidden-delegation") is None
+
+    policy = f"/console/policies?device={m3.DEVICE}"
+    _, read_only_policy = viewer.request(policy)
+    assert 'action="/console/policies/review"' not in read_only_policy
+    _, writable_policy = operator.request(policy)
+    assert 'action="/console/policies/review"' in writable_policy
+    assert console.policy_rows(db) == (10, 1)
+    proposal = dict(device=m3.DEVICE, expected_version=1, vlan=30)
+    viewer.post("/console/policies/review", expect=403, **proposal)
+    invitation = dict(device=console.NEW_DEVICE, csr_sha256="ab" * 32, ttl_secs=600)
+    revocation = dict(device=m3.DEVICE, reason="retired")
+    for page, fields in (("credentials", invitation), ("enforcement", revocation)):
+        _, read_only = operator.request(f"/console/{page}?device={fields['device']}")
+        assert f'action="/console/{page}/review"' not in read_only
+        operator.post(f"/console/{page}/review", expect=403, **fields)
+        operator.apply(page, "0" * 64, expect=403)
+    confirmation = operator.review("policies", **proposal)
+    viewer.apply("policies", confirmation, expect=403)
+    assert console.policy_rows(db) == (10, 1)
+
+    # A rolled-back permission update leaves the existing session and pending
+    # review usable. A committed update invalidates both.
+    before = account(db, OPERATOR)
+    with console.injected_failure(db, "INSERT ON audit_logs"):
+        assign(OPERATOR, "operator", cap_diagnostics="on", expect=503)
+        assert account(db, OPERATOR) == before
+        operator.request("/console/audit")
+    operator.apply("policies", confirmation, expect=303)
+    assert console.policy_rows(db) == (30, 2)
+
+    proposal.update(expected_version=2, vlan=31)
+    stale = operator.review("policies", **proposal)
+    assign(OPERATOR, "operator", cap_diagnostics="on")
+    after = account(db, OPERATOR)
+    assert after[1] == before[1] + 1 and after[-1] == before[-1]
+    reply, _ = operator.apply("policies", stale, expect=303)
+    assert reply["Location"] == "/console/login"
+    operator.login(OPERATOR, OPERATOR_CHANGED)
+    operator.request("/console/audit", expect=403)
+    operator.request("/console/diagnostics")
+    operator.apply("policies", stale, expect=403)
+    operator.post("/console/policies/review", expect=403, **proposal)
+    assert console.policy_rows(db) == (30, 2)
+    viewer.request("/console/diagnostics")
+
+    switch_operator(cap_change_policy="on")
+    operator.apply("policies", stale, expect=409)
+    operator.apply("policies", operator.review("policies", **proposal), expect=303)
+    assert console.policy_rows(db) == (31, 3)
+
+    switch_operator(cap_issue_invitation="on")
+    operator.post("/console/enforcement/review", expect=403, **revocation)
+    invitation_review = operator.review("credentials", **invitation)
+    console.invitation_token(fixture, operator, invitation_review)
+    operator_id = account(db, OPERATOR)[0]
+    issued = db.execute("SELECT device_id, csr_hash, actor FROM enrollment_invitations").fetchall()
+    assert issued == [(console.NEW_DEVICE, bytes.fromhex(invitation["csr_sha256"]), operator_id)]
+    operator.apply("credentials", invitation_review, expect=409)
+
+    switch_operator(cap_revoke_device="on")
+    operator.post("/console/credentials/review", expect=403, **invitation)
+    revoke_review = operator.review("enforcement", **revocation)
+    operator.apply("enforcement", revoke_review, expect=303)
+    statuses = db.execute("SELECT id, status FROM devices WHERE id IN (?, 'b')", (m3.DEVICE,))
+    assert dict(statuses) == {m3.DEVICE: "disabled", "b": "active"}
+    assert db.execute("SELECT count(*) FROM revocation_outbox").fetchone() == (2,)
+    operator.apply("enforcement", revoke_review, expect=409)
+
+    assign(OPERATOR, "operator", enabled="false", cap_revoke_device="on")
+    reply, _ = operator.request(policy, expect=303)
+    assert reply["Location"] == "/console/login"
+    operator.login(OPERATOR, OPERATOR_CHANGED, expect=403)
+
+
+def pagination_link(page, relation):
+    for attributes in re.findall(r"<a\b([^>]+)>", page):
+        link = dict(re.findall(r'([\w-]+)="([^"]+)"', attributes))
+        if link.get("rel") == relation:
+            return unescape(link["href"])
+    return None
+
+
+def test_record_pagination(fixture, db, ip, trace_ids):
+    admin = Client(fixture, ip)
+    admin.login(OWNER, OWNER_RECOVERED)
+    target = "pagination-audit-target"
+    action = "operator_access_changed"
+
+    def log(event, audit_action=action, audit_target=target):
+        with db:
+            return db.execute("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)
+                                 VALUES ('fixture', ?, ?, ?, unixepoch())""",
+                              (audit_action, audit_target, event)).lastrowid
+
+    for event in ("pagination-oldest", "pagination-middle", "pagination-newest"):
+        log(event)
+    log("pagination-other-action", "operator_signed_in")
+    log("pagination-other-target", audit_target="unrelated-audit-target")
+    audit = "/console/audit?" + urlencode({"q": target, "action": action, "limit": 1})
+    admin.request(f"{audit}&page=0", expect=400)
+    admin.request(f"{audit}&snapshot=0", expect=400)
+    _, first = admin.request(audit)
+    assert "pagination-newest" in first
+    for excluded in ("pagination-middle", "pagination-oldest", "pagination-other-action",
+                     "pagination-other-target"):
+        assert excluded not in first
+    assert pagination_link(first, "prev") is None
+
+    next_page = pagination_link(first, "next")
+    assert next_page
+    destination = urlsplit(next_page)
+    assert destination.path == "/console/audit" and not destination.netloc
+    arguments = parse_qs(destination.query)
+    snapshot, = arguments.pop("snapshot")
+    assert int(snapshot) > 0
+    assert arguments == {"q": [target], "action": [action], "limit": ["1"], "page": ["2"]}
+
+    assert log("pagination-concurrent") > int(snapshot)
+    _, second = admin.request(next_page)
+    assert "pagination-middle" in second
+    assert "pagination-newest" not in second and "pagination-concurrent" not in second
+    previous = pagination_link(second, "prev")
+    assert previous and parse_qs(urlsplit(previous).query)["snapshot"] == [snapshot]
+    _, previous_page = admin.request(previous)
+    assert "pagination-newest" in previous_page and "pagination-concurrent" not in previous_page
+    last_page = pagination_link(second, "next")
+    assert last_page
+    _, last = admin.request(last_page)
+    assert "pagination-oldest" in last and "pagination-middle" not in last
+    assert pagination_link(last, "next") is None
+    _, fresh = admin.request(audit)
+    assert "pagination-concurrent" in fresh and "pagination-newest" not in fresh
+
+    device_names = [f"pagination-device-{suffix}" for suffix in ("a", "b", "c")]
+    with db:
+        db.executemany("INSERT INTO devices VALUES (?,'b','active')",
+                       [(name,) for name in device_names])
+    _, first_list = admin.request("/console/devices?q=pagination-device&limit=1")
+    devices_next = pagination_link(first_list, "next")
+    assert devices_next and "pagination-device-a" in first_list and "pagination-device-b" not in first_list
+    assert parse_qs(urlsplit(devices_next).query)["page"] == ["2"]
+    _, second_list = admin.request(devices_next)
+    detail = re.search(r'<a class="rx-code" href="([^"]+)">pagination-device-b</a>', second_list)
+    assert detail and "pagination-device-a" not in second_list
+    _, device = admin.request(unescape(detail[1]))
+    assert "Device details" in device
+    returned = console.back_link(device)
+    assert urlsplit(returned).path == "/console/devices"
+    assert parse_qs(urlsplit(returned).query) == parse_qs(urlsplit(devices_next).query)
+    _, returned_list = admin.request(returned)
+    assert "pagination-device-b" in returned_list and "pagination-device-a" not in returned_list
+
+    policy_device = device_names[0]
+    with db:
+        db.execute("INSERT INTO device_policies VALUES (?,20,102)", (policy_device,))
+        db.executemany("INSERT INTO policy_history VALUES (?,?,?)", [
+            (policy_device, version, 20 if version == 102 else 10)
+            for version in range(1, 103)
+        ])
+    history = "/console/policies?" + urlencode({"device": policy_device, "limit": 1, "page": 102})
+    _, oldest_policy = admin.request(history)
+    assert 'name="restore_version" value="1"' in oldest_policy
+    _, review = admin.post("/console/policies/review", expect=200, device=policy_device,
+                           expected_version=102, restore_version=1, back=history)
+    assert parse_qs(urlsplit(console.back_link(review)).query)["page"] == ["102"]
+    admin.post("/console/policies/apply", confirmation=console.field(review, "confirmation"),
+               back=history)
+    assert db.execute("SELECT vlan_id, policy_version FROM device_policies WHERE device_id=?",
+                      (policy_device,)).fetchone() == (10, 103)
+
+    traces = sorted(map(int, trace_ids), reverse=True)
+    fields = dict(address=m2.PREFIX, limit=1)
+    _, first_diagnostics = admin.post("/console/diagnostics", expect=200, **fields)
+    assert re.findall(r'<code class="rx-code">#(\d+)</code>', first_diagnostics) == [str(traces[0])]
+    pager = next(((attrs, body) for attrs, body in
+                  re.findall(r"<form\b([^>]*)>(.*?)</form>", first_diagnostics, flags=re.S)
+                  if 'data-page-direction="next"' in body), None)
+    assert pager and 'method="post"' in pager[0] and 'action="/console/diagnostics"' in pager[0]
+    assert re.search(r'<button\b(?=[^>]*\bname="page")(?=[^>]*\bvalue="2")'
+                     r'(?=[^>]*data-page-direction="next")[^>]*>', pager[1])
+    next_form = {name: unescape(value) for name, value in
+                 re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', pager[1])}
+    assert next_form["address"] == m2.PREFIX and next_form["limit"] == "1"
+    assert next_form["csrf"] == admin.csrf
+    for href in re.findall(r'\bhref="([^"]+)"', first_diagnostics):
+        location = unescape(href)
+        assert m2.PREFIX not in location and "address" not in parse_qs(urlsplit(location).query)
+    _, second_diagnostics = admin.request("/console/diagnostics", form=dict(next_form, page=2))
+    assert re.findall(r'<code class="rx-code">#(\d+)</code>', second_diagnostics) == [str(traces[1])]
+
+
 def exercise(fixture):
     fixture.initialize()
     fixture.operator_command("operator-bootstrap", OWNER, VIEWER_INITIAL, expected=1)
     with fixture.service() as db:
-        fixture.observe_sessions(db)
+        trace_ids, _ = fixture.observe_sessions(db)
         for ip in fixture.ips:
             operator = Client(fixture, ip)
             test_isolation(fixture, operator, ip)
@@ -408,7 +680,10 @@ def exercise(fixture):
         admin.cookie = prior_cookie
         admin.request("/console/", expect=303)
         test_login_throttle(fixture, ip)
-    print("Managed console access and operator recovery passed", fixture.ips)
+    with fixture.service() as db:
+        test_delegated_access(fixture, db, ip)
+        test_record_pagination(fixture, db, ip, trace_ids)
+    print("Managed console access, delegation, pagination and recovery passed", fixture.ips)
 
 
 def browser_fixture(fixture):

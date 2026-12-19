@@ -12,7 +12,8 @@ use crate::{
     https,
 };
 use radix_store::{
-    ConsoleRole, OperatorAccount, PasskeyUpdate, Store, normalize_operator_username,
+    OperatorAccess, OperatorAccount, OperatorCapability, OperatorLevel, PasskeyUpdate, Store,
+    normalize_operator_username,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -51,12 +52,12 @@ enum Write {
         username: String,
         hash: String,
         handle: [u8; 16],
-        role: ConsoleRole,
+        access: OperatorAccess,
     },
     Access {
         id: String,
         revision: i64,
-        role: ConsoleRole,
+        access: OperatorAccess,
         enabled: bool,
     },
     Reset {
@@ -120,14 +121,14 @@ impl Job {
                         username,
                         hash,
                         handle,
-                        role,
-                    } => db.create_operator(auth, username, hash, *handle, *role)?,
+                        access,
+                    } => db.create_operator_with_access(auth, username, hash, *handle, *access)?,
                     Write::Access {
                         id,
                         revision,
-                        role,
+                        access,
                         enabled,
-                    } => db.set_operator_access(auth, id, *revision, *role, *enabled)?,
+                    } => db.set_operator_access_profile(auth, id, *revision, *access, *enabled)?,
                     Write::Reset { id, revision, hash } => {
                         db.reset_operator_password(auth, id, *revision, hash)?
                     }
@@ -254,19 +255,16 @@ impl Console {
         if matches!(
             route,
             OperatorRoute::Create | OperatorRoute::Access | OperatorRoute::Reset
-        ) && account.role != ConsoleRole::Admin
+        ) && account.access.level() != OperatorLevel::Admin
         {
             return Err(Error::Forbidden);
         }
         let operation = match route {
             OperatorRoute::Create => {
-                fields(
-                    &form,
-                    &["csrf", "username", "role", "password", "password_confirm"],
-                )?;
+                let access =
+                    access_profile(&form, &["csrf", "username", "password", "password_confirm"])?;
                 let username = normalize_operator_username(required(&form, "username")?)
                     .ok_or(Error::Invalid)?;
-                let role = role(required(&form, "role")?)?;
                 let hash = managed
                     .passwords
                     .hash(new_password(&form, &username)?)
@@ -277,13 +275,12 @@ impl Console {
                     username,
                     hash,
                     handle,
-                    role,
+                    access,
                 }
             }
             OperatorRoute::Access => {
-                fields(&form, &["csrf", "operator", "revision", "role", "enabled"])?;
+                let access = access_profile(&form, &["csrf", "operator", "revision", "enabled"])?;
                 let (id, revision) = target(&form)?;
-                let role = role(required(&form, "role")?)?;
                 let enabled = match required(&form, "enabled")? {
                     "true" => true,
                     "false" => false,
@@ -292,7 +289,7 @@ impl Console {
                 Write::Access {
                     id,
                     revision,
-                    role,
+                    access,
                     enabled,
                 }
             }
@@ -590,10 +587,33 @@ fn required<'a>(form: &'a Fields, name: &str) -> Result<&'a str> {
     form.get(name).ok_or(Error::Invalid)
 }
 
-fn role(value: &str) -> Result<ConsoleRole> {
-    match value {
-        "admin" => Ok(ConsoleRole::Admin),
-        "viewer" => Ok(ConsoleRole::Viewer),
+fn access_profile(form: &Fields, required_fields: &[&str]) -> Result<OperatorAccess> {
+    const GRANTS: [(&str, OperatorCapability); 5] = [
+        ("cap_diagnostics", OperatorCapability::Diagnostics),
+        ("cap_audit", OperatorCapability::Audit),
+        ("cap_change_policy", OperatorCapability::ChangePolicy),
+        ("cap_issue_invitation", OperatorCapability::IssueInvitation),
+        ("cap_revoke_device", OperatorCapability::RevokeDevice),
+    ];
+    let allowed = required_fields
+        .iter()
+        .copied()
+        .chain(["role", "access_profile"])
+        .chain(GRANTS.map(|(name, _)| name))
+        .collect::<Vec<_>>();
+    fields(form, &allowed)?;
+    let level = OperatorLevel::parse(required(form, "role")?).ok_or(Error::Invalid)?;
+    let mut selected = Vec::new();
+    for (name, capability) in GRANTS {
+        match form.get(name) {
+            Some("on") => selected.push(capability),
+            Some(_) => return Err(Error::Invalid),
+            None => {}
+        }
+    }
+    match form.get("access_profile") {
+        Some("custom") => Ok(OperatorAccess::new(level, &selected)?),
+        None if selected.is_empty() => Ok(OperatorAccess::standard(level)),
         _ => Err(Error::Invalid),
     }
 }

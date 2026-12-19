@@ -15,10 +15,11 @@ use crate::{
     https, tls,
 };
 use http::{Endpoint, Fields};
-use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Review};
+use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
-    AuditError, ConsoleError, ConsoleRole, ConsoleSessionFilter, EnrollmentError, OperatorAuth,
-    PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError, Store,
+    AuditError, ConsoleError, ConsolePage, ConsoleSessionFilter, EnrollmentError, OperatorAccess,
+    OperatorAuth, OperatorCapability, OperatorLevel, Paged, PolicyAction, PolicyError, Revocation,
+    RevocationReason, RevokeError, Store,
 };
 use rustls::pki_types::UnixTime;
 use sessions::{Identity, Peer, Proof, Sessions, hex, secret};
@@ -106,8 +107,31 @@ impl Page {
             Self::Diagnostics => "Diagnostics",
             Self::Audit => "Audit",
             Self::System => "System",
-            Self::Operators => "Operators",
-            Self::Account => "Account",
+            Self::Operators => "Operator management",
+            Self::Account => "My operator account",
+        }
+    }
+
+    pub(super) fn allows(self, access: OperatorAccess) -> bool {
+        match self {
+            Self::Diagnostics => access.allows(OperatorCapability::Diagnostics),
+            Self::Audit => access.allows(OperatorCapability::Audit),
+            Self::Operators => access.level() == OperatorLevel::Admin,
+            _ => true,
+        }
+    }
+
+    fn require_change(self, access: OperatorAccess) -> Result<()> {
+        let capability = match self {
+            Self::Policies => OperatorCapability::ChangePolicy,
+            Self::Credentials => OperatorCapability::IssueInvitation,
+            Self::Enforcement => OperatorCapability::RevokeDevice,
+            _ => return Err(Error::Invalid),
+        };
+        if access.allows(capability) {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
         }
     }
 }
@@ -238,6 +262,30 @@ enum Applied {
     Revoke(String, Revocation),
 }
 
+struct PageView {
+    data: PageData,
+    has_next: bool,
+    snapshot: Option<i64>,
+}
+
+impl PageView {
+    fn plain(data: PageData) -> Self {
+        Self {
+            data,
+            has_next: false,
+            snapshot: None,
+        }
+    }
+
+    fn paged<T>(page: Paged<T>, render: impl FnOnce(T) -> PageData) -> Self {
+        Self {
+            data: render(page.data),
+            has_next: page.has_next,
+            snapshot: None,
+        }
+    }
+}
+
 pub(crate) struct Job {
     console: Arc<Console>,
     transport: Arc<https::Transport>,
@@ -257,9 +305,10 @@ impl Job {
     fn apply(&self, db: &mut Store) -> Result<Applied> {
         let identity = self.console.identity(&self.proof)?.0;
         let current = db.console_operator(identity.auth())?;
-        if current.role != ConsoleRole::Admin || current.id != identity.operator.id {
+        if current.role != identity.operator.role || current.id != identity.operator.id {
             return Err(Error::Forbidden);
         }
+        self.action.page().require_change(identity.access)?;
         self.transport.server.check().map_err(|_| Error::Storage)?;
         if self.proof.peer.not_after <= UnixTime::now().as_secs() {
             return Err(Error::Forbidden);
@@ -562,7 +611,7 @@ impl Console {
             })
             .await;
         let managed_account = match current {
-            Ok((Some(account), _)) if account.role == identity.operator.role => Some(account),
+            Ok((Some(account), _)) if account.access == identity.access => Some(account),
             Ok((None, Some(current)))
                 if current.id == identity.operator.id && current.role == identity.operator.role =>
             {
@@ -590,7 +639,7 @@ impl Console {
                 http::OperatorRoute::Password | http::OperatorRoute::RemovePasskey => {
                     Some(Page::Account)
                 }
-                _ if account.role == ConsoleRole::Admin => Some(Page::Operators),
+                _ if account.access.level() == OperatorLevel::Admin => Some(Page::Operators),
                 _ => None,
             };
             let back = return_page.map(|page| BackTarget {
@@ -613,10 +662,10 @@ impl Console {
             display_name: managed_account
                 .as_ref()
                 .map(|account| account.username.as_str()),
-            role: identity.operator.role.as_str(),
+            access: identity.access,
             csrf: &csrf,
         };
-        let context = |filters, notice, back| Context {
+        let context = |filters, notice, back, pagination| Context {
             actor: Actor { ..actor },
             filters,
             notice,
@@ -624,14 +673,20 @@ impl Console {
             preferences,
             managed_accounts: identity.managed(),
             back,
+            pagination,
         };
         match request.endpoint {
             Endpoint::Page(page) => {
-                let query = Query::parse(page, &request.query)?;
+                if !page.allows(identity.access) {
+                    return Err(Error::Forbidden);
+                }
+                let mut query = Query::parse(page, &request.query)?;
                 let back = BackTarget::field(&request.query)?;
-                let data = self
+                let view = self
                     .page(page, query.clone(), identity.clone(), &resources)
                     .await?;
+                query.snapshot = view.snapshot.or(query.snapshot);
+                let pagination = query.pagination(page, view.has_next, back.as_ref());
                 let notice = self
                     .sessions()
                     .notice(&proof, page, query.device.as_deref())
@@ -641,25 +696,37 @@ impl Console {
                     });
                 Ok(Response::html(
                     200,
-                    pages::render(page, data, &context(query.filters(), notice, back.as_ref())),
+                    pages::render(
+                        page,
+                        view.data,
+                        &context(query.filters(), notice, back.as_ref(), pagination.as_ref()),
+                    ),
                 ))
             }
             Endpoint::Diagnostics => {
-                if !form.only(&["csrf", "address", "limit"]) {
+                if !Page::Diagnostics.allows(identity.access) {
+                    return Err(Error::Forbidden);
+                }
+                if !form.only(&["csrf", "address", "limit", "page"]) {
                     return Err(Error::Invalid);
                 }
                 let address = form.get("address").ok_or(Error::Invalid)?.trim();
-                let limit = limit(form.get("limit"))?;
-                let filters = Filters {
-                    limit: Some(limit),
-                    ..Filters::default()
+                let query = Query {
+                    limit: Some(limit(form.get("limit"))?),
+                    page: form.get("page").map(page_number).transpose()?,
+                    ..Query::default()
                 };
-                let (data, warning) = match address.parse().ok().filter(|_| address.len() <= 100) {
+                let (data, warning, pagination) = match address
+                    .parse()
+                    .ok()
+                    .filter(|_| address.len() <= 100)
+                {
                     Some(filter) => {
                         let reader = identity.clone();
+                        let window = query.window();
                         let results = self
                             .read(&resources, move |db| {
-                                db.audit_search_as(reader.auth(), filter, limit)
+                                db.audit_search_page_as(reader.auth(), filter, window)
                                     .map_err(|error| match error {
                                         AuditError::Forbidden => Error::Forbidden,
                                         AuditError::Invalid => Error::Invalid,
@@ -670,9 +737,10 @@ impl Console {
                         (
                             PageData::Diagnostics {
                                 address: address.to_owned(),
-                                results: Some(results),
+                                results: Some(results.data),
                             },
                             None,
+                            query.pagination(Page::Diagnostics, results.has_next, None),
                         )
                     }
                     None => (
@@ -684,15 +752,20 @@ impl Console {
                             message: "Enter a valid IPv4 or IPv6 address or a network-aligned prefix.",
                             tone: Tone::Bad,
                         }),
+                        None,
                     ),
                 };
                 Ok(Response::html(
                     if warning.is_some() { 400 } else { 200 },
-                    pages::render(Page::Diagnostics, data, &context(filters, warning, None)),
+                    pages::render(
+                        Page::Diagnostics,
+                        data,
+                        &context(query.filters(), warning, None, pagination.as_ref()),
+                    ),
                 ))
             }
             Endpoint::Review(page) => {
-                admin(&identity)?;
+                page.require_change(identity.access)?;
                 let back = BackTarget::change_source(page, &form)?;
                 let (action, review) =
                     match self.review(page, form, identity.clone(), &resources).await {
@@ -711,12 +784,12 @@ impl Console {
                     pages::render(
                         page,
                         data,
-                        &context(Filters::default(), None, back.as_ref()),
+                        &context(Filters::default(), None, back.as_ref(), None),
                     ),
                 ))
             }
             Endpoint::Apply(page) => {
-                admin(&identity)?;
+                page.require_change(identity.access)?;
                 if !form.only(&["csrf", "confirmation", "back"]) {
                     return Err(Error::Invalid);
                 }
@@ -780,7 +853,7 @@ impl Console {
                             pages::render(
                                 page,
                                 data,
-                                &context(Filters::default(), None, back.as_ref()),
+                                &context(Filters::default(), None, back.as_ref(), None),
                             ),
                         ))
                     }
@@ -799,6 +872,9 @@ impl Console {
         source: Option<BackTarget>,
     ) -> Response {
         let mut query = source.map(|target| target.query).unwrap_or_default();
+        if query.device.as_deref() != Some(&device) {
+            query.page = None;
+        }
         query.device = Some(device.clone());
         let location = query.filters().href(page, &[]);
         self.sessions().set_notice(proof, page, device, message);
@@ -879,7 +955,7 @@ impl Console {
         query: Query,
         identity: Identity,
         resources: &Resources,
-    ) -> Result<PageData> {
+    ) -> Result<PageView> {
         let mut system = (page == Page::System).then(|| self.system.clone());
         let passkeys_enabled = self
             .managed
@@ -887,12 +963,14 @@ impl Console {
             .is_some_and(|managed| managed.passkeys.is_some());
         self.read(resources, move |db| {
             let device = query.device.as_deref();
-            let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+            let window = query.window();
             Ok(match page {
-                Page::Overview => PageData::Overview(db.console_overview(identity.auth(), limit)?),
+                Page::Overview => PageView::plain(PageData::Overview(
+                    db.console_overview(identity.auth(), window.limit)?,
+                )),
                 Page::Devices => {
                     let rows =
-                        db.console_devices(identity.auth(), query.q.as_deref(), None, limit)?;
+                        db.console_devices_page(identity.auth(), query.q.as_deref(), None, window)?;
                     let selected = if let Some(id) = device {
                         Some(
                             db.console_devices(identity.auth(), None, Some(id), 1)?
@@ -902,10 +980,10 @@ impl Console {
                     } else {
                         None
                     };
-                    PageData::Devices { rows, selected }
+                    PageView::paged(rows, |rows| PageData::Devices { rows, selected })
                 }
                 Page::Sessions => {
-                    let rows = db.console_sessions(
+                    let rows = db.console_sessions_page(
                         identity.auth(),
                         ConsoleSessionFilter {
                             query: query.q.as_deref(),
@@ -915,7 +993,7 @@ impl Console {
                             transport: query.transport.as_deref(),
                             trace_id: None,
                         },
-                        limit,
+                        window,
                     )?;
                     let selected = if let Some(id) = query.session {
                         Some(
@@ -935,20 +1013,24 @@ impl Console {
                     } else {
                         None
                     };
-                    PageData::Sessions { rows, selected }
+                    PageView::paged(rows, |rows| PageData::Sessions { rows, selected })
                 }
-                Page::Network => PageData::Network(db.console_nas(
-                    identity.auth(),
-                    query.nas.as_deref(),
-                    limit,
-                )?),
-                Page::Credentials => {
-                    PageData::Credentials(db.console_enrollment(identity.auth(), device, limit)?)
-                }
-                Page::Policies => PageData::Policies {
-                    policy: device
-                        .map(|id| db.console_policy(identity.auth(), id, limit))
-                        .transpose()?,
+                Page::Network => PageView::paged(
+                    db.console_nas_page(identity.auth(), query.nas.as_deref(), window)?,
+                    PageData::Network,
+                ),
+                Page::Credentials => PageView::paged(
+                    db.console_enrollment_page(identity.auth(), device, window)?,
+                    PageData::Credentials,
+                ),
+                Page::Policies => match device {
+                    Some(id) => PageView::paged(
+                        db.console_policy_page(identity.auth(), id, window)?,
+                        |policy| PageData::Policies {
+                            policy: Some(policy),
+                        },
+                    ),
+                    None => PageView::plain(PageData::Policies { policy: None }),
                 },
                 Page::Enforcement => {
                     let selected = if let Some(id) = device {
@@ -960,29 +1042,38 @@ impl Console {
                     } else {
                         None
                     };
-                    PageData::Enforcement {
-                        evidence: db.console_enforcement(identity.auth(), device, limit)?,
-                        device: selected,
-                    }
+                    PageView::paged(
+                        db.console_enforcement_page(identity.auth(), device, window)?,
+                        |evidence| PageData::Enforcement {
+                            evidence,
+                            device: selected,
+                        },
+                    )
                 }
-                Page::Diagnostics => PageData::Diagnostics {
+                Page::Diagnostics => PageView::plain(PageData::Diagnostics {
                     address: String::new(),
                     results: None,
-                },
-                Page::Audit => PageData::Audit(db.console_audit(
-                    identity.auth(),
-                    query.action.as_deref(),
-                    query.q.as_deref(),
-                    limit,
-                )?),
+                }),
+                Page::Audit => {
+                    let (rows, snapshot) = db.console_audit_page(
+                        identity.auth(),
+                        query.action.as_deref(),
+                        query.q.as_deref(),
+                        window,
+                        query.snapshot,
+                    )?;
+                    let mut view = PageView::paged(rows, PageData::Audit);
+                    view.snapshot = Some(snapshot).filter(|id| *id > 0);
+                    view
+                }
                 Page::Operators => {
-                    admin(&identity)?;
                     if !identity.managed() {
                         return Err(Error::Forbidden);
                     }
-                    PageData::Operators {
-                        accounts: db.list_operators(identity.auth(), limit)?,
-                    }
+                    PageView::paged(
+                        db.list_operators_page(identity.auth(), window)?,
+                        |accounts| PageData::Operators { accounts },
+                    )
                 }
                 Page::Account => {
                     let account = db.operator_account(identity.auth())?;
@@ -991,11 +1082,11 @@ impl Console {
                     } else {
                         db.operator_passkeys(&account.id)?
                     };
-                    PageData::Account {
+                    PageView::plain(PageData::Account {
                         account,
                         passkeys,
                         passkeys_enabled,
-                    }
+                    })
                 }
                 Page::System => {
                     db.console_operator(identity.auth())?;
@@ -1004,7 +1095,7 @@ impl Console {
                         .approved_tls()
                         .map_err(|_| Error::Storage)?
                         .map(|approval| approval.version);
-                    PageData::System(data)
+                    PageView::plain(PageData::System(data))
                 }
             })
         })
@@ -1088,14 +1179,6 @@ impl Console {
     }
 }
 
-fn admin(identity: &Identity) -> Result<()> {
-    if identity.operator.role == ConsoleRole::Admin {
-        Ok(())
-    } else {
-        Err(Error::Forbidden)
-    }
-}
-
 fn review_policy(
     db: &Store,
     auth: OperatorAuth<'_>,
@@ -1117,43 +1200,31 @@ fn review_policy(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|version| *version > 0)
         .ok_or(Error::Invalid)?;
-    let policy = db.console_policy(auth, &device, 100)?;
-    if policy.current.version != expected_version {
-        return Err(Error::Conflict);
-    }
-    let (action, proposed_vlan, restore_version) =
-        match (form.get("vlan"), form.get("restore_version")) {
-            (Some(value), None) => {
-                let vlan = value
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|vlan| (1..=4094).contains(vlan))
-                    .ok_or(Error::Invalid)?;
-                (PolicyAction::Set(vlan), vlan, None)
-            }
-            (None, Some(value)) => {
-                let version = value
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|version| (1..expected_version).contains(version))
-                    .ok_or(Error::Invalid)?;
-                let previous = policy
-                    .history
-                    .iter()
-                    .find(|revision| revision.version == version)
-                    .ok_or(Error::Conflict)?;
-                (
-                    PolicyAction::Rollback(version),
-                    previous.vlan,
-                    Some(version),
-                )
-            }
-            _ => return Err(Error::Invalid),
-        };
+    let (action, restore_version) = match (form.get("vlan"), form.get("restore_version")) {
+        (Some(value), None) => {
+            let vlan = value
+                .parse::<u16>()
+                .ok()
+                .filter(|vlan| (1..=4094).contains(vlan))
+                .ok_or(Error::Invalid)?;
+            (PolicyAction::Set(vlan), None)
+        }
+        (None, Some(value)) => {
+            let version = value
+                .parse::<i64>()
+                .ok()
+                .filter(|version| (1..expected_version).contains(version))
+                .ok_or(Error::Invalid)?;
+            (PolicyAction::Rollback(version), Some(version))
+        }
+        _ => return Err(Error::Invalid),
+    };
+    let (current, proposed_vlan) =
+        db.preview_policy_change_as(auth, &device, expected_version, action)?;
     let review = Review::Policy {
         device: device.clone(),
         expected_version,
-        current_vlan: policy.current.vlan,
+        current_vlan: current.vlan,
         proposed_vlan,
         restore_version,
     };
@@ -1216,13 +1287,15 @@ struct Query {
     transport: Option<String>,
     action: Option<String>,
     limit: Option<u16>,
+    page: Option<u32>,
+    snapshot: Option<i64>,
 }
 
 impl Query {
     fn parse(page: Page, fields: &Fields) -> Result<Self> {
         if !fields.only(match page {
             Page::Overview => &["limit", "back"],
-            Page::Devices => &["device", "q", "limit", "back"],
+            Page::Devices => &["device", "q", "limit", "page", "back"],
             Page::Sessions => &[
                 "device",
                 "session",
@@ -1231,12 +1304,15 @@ impl Query {
                 "open",
                 "transport",
                 "limit",
+                "page",
                 "back",
             ],
-            Page::Network => &["nas", "limit", "back"],
-            Page::Credentials | Page::Policies | Page::Enforcement => &["device", "limit", "back"],
-            Page::Audit => &["action", "q", "limit", "back"],
-            Page::Operators => &["limit", "back"],
+            Page::Network => &["nas", "limit", "page", "back"],
+            Page::Credentials | Page::Policies | Page::Enforcement => {
+                &["device", "limit", "page", "back"]
+            }
+            Page::Audit => &["action", "q", "limit", "page", "snapshot", "back"],
+            Page::Operators => &["limit", "page", "back"],
             _ => &["back"],
         }) {
             return Err(Error::Invalid);
@@ -1270,6 +1346,17 @@ impl Query {
                 .get("limit")
                 .map(|value| limit(Some(value)))
                 .transpose()?,
+            page: fields.get("page").map(page_number).transpose()?,
+            snapshot: fields
+                .get("snapshot")
+                .map(|value| {
+                    value
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or(Error::Invalid)
+                })
+                .transpose()?,
         })
     }
 
@@ -1283,8 +1370,53 @@ impl Query {
             transport: self.transport.as_deref(),
             action: self.action.as_deref(),
             limit: self.limit,
+            page: self.page,
+            snapshot: self.snapshot,
         }
     }
+
+    fn window(&self) -> ConsolePage {
+        let limit = self.limit.unwrap_or(DEFAULT_LIMIT);
+        ConsolePage {
+            limit,
+            offset: u64::from(self.page.unwrap_or(1) - 1) * u64::from(limit),
+        }
+    }
+
+    fn pagination(
+        &self,
+        page: Page,
+        has_next: bool,
+        back: Option<&BackTarget>,
+    ) -> Option<Pagination> {
+        let number = self.page.unwrap_or(1);
+        let back = back.map(BackTarget::href);
+        let link = |number| {
+            let filters = Filters {
+                page: Some(number),
+                ..self.filters()
+            };
+            match &back {
+                Some(href) => filters.href(page, &[("back", href)]),
+                None => filters.href(page, &[]),
+            }
+        };
+        let previous = (number > 1).then(|| link(number - 1));
+        let next = number.checked_add(1).filter(|_| has_next).map(link);
+        (previous.is_some() || next.is_some()).then_some(Pagination {
+            number,
+            previous,
+            next,
+        })
+    }
+}
+
+fn page_number(value: &str) -> Result<u32> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or(Error::Invalid)
 }
 
 fn field_id(field: Option<&str>) -> Result<Option<&str>> {

@@ -210,6 +210,47 @@ try {
   await pageAt(home, "main h1", "password sign-in");
   await layout(1440, "Desktop overview");
   await capture("desktop-overview");
+
+  const createOperator = 'form[action="/console/operators/create"]';
+  await navigate("/console/operators", createOperator);
+  const chooser = await inBrowser((selector) => {
+    const form = document.querySelector(selector);
+    const role = form.elements.namedItem("role");
+    const controls = form.querySelector("[data-operator-capabilities]");
+    const write = form.elements.namedItem("cap_change_policy");
+    const state = () => new FormData(form);
+    const viewer = role.value === "viewer" && write.disabled
+      && state().get("cap_diagnostics") === "on" && state().get("cap_audit") === "on";
+    const selectRole = (value) => {
+      role.value = value;
+      role.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    selectRole("operator");
+    write.click();
+    const operator = !write.disabled && state().get("cap_change_policy") === "on";
+    selectRole("admin");
+    const admin = controls.hidden && !state().has("cap_change_policy");
+    selectRole("viewer");
+    return { viewer, operator, admin };
+  }, createOperator);
+  assert.deepEqual(chooser, { viewer: true, operator: true, admin: true });
+  const temporary = "Fixture password for the console browser test";
+  for (const [username, level] of [["fixture-viewer", "viewer"], ["fixture-policy-operator", "operator"]]) {
+    await inBrowser((selector, value) => {
+      const form = document.querySelector(selector);
+      const role = form.elements.namedItem("role");
+      role.value = value;
+      role.dispatchEvent(new Event("change", { bubbles: true }));
+      if (value === "operator") form.elements.namedItem("cap_change_policy").checked = true;
+    }, createOperator, level);
+    await submit(createOperator, { username, password: temporary, password_confirm: temporary });
+    await waitFor(`operator ${username} in the listing`, () => inBrowser((expected) => (
+      [...document.querySelectorAll(".rx-operator-summary code")].some((node) => node.textContent === expected)
+    ), username));
+  }
+  await layout(1440, "Desktop operator administration");
+  await capture("desktop-operators");
+
   await navigate(account, register);
   await submit(register, { label, password: "Synthetic incorrect passkey confirmation" });
   await waitFor("the failed Passkey confirmation", () => inBrowser(() => {
@@ -243,6 +284,37 @@ try {
   await viewport(390, 844, true);
 
   const devices = "/console/devices";
+  const next = 'nav.rx-pagination a[rel="next"]';
+  await navigate(`${devices}?limit=1`, next);
+  await inBrowser((selector) => document.querySelector(selector).click(), next);
+  await waitFor("the mobile device list's second page", () => inBrowser(() => (
+    new URLSearchParams(location.search).get("page") === "2"
+    && Boolean(document.querySelector('nav.rx-pagination a[rel="prev"]'))
+  )));
+  await layout(390, "Mobile device pagination");
+  await capture("mobile-device-pager-zh-dark");
+
+  await navigate("/console/audit?limit=1", next);
+  const auditPage = await inBrowser((selector) => {
+    const url = new URL(document.querySelector(selector).href);
+    return { number: url.searchParams.get("page"), snapshot: url.searchParams.get("snapshot") };
+  }, next);
+  assert.equal(auditPage.number, "2");
+  assert.ok(Number(auditPage.snapshot) > 0);
+  await inBrowser((selector) => document.querySelector(selector).click(), next);
+  await waitFor("the mobile audit list's second page", () => inBrowser((snapshot) => {
+    const query = new URLSearchParams(location.search);
+    return location.pathname === "/console/audit" && query.get("page") === "2" && query.get("snapshot") === snapshot;
+  }, auditPage.snapshot));
+  await layout(390, "Mobile audit pagination");
+  await capture("mobile-audit-pager-zh-dark");
+
+  await viewport(1440, 1000, false);
+  await navigate("/console/operators", createOperator);
+  assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "操作员管理");
+  await capture("desktop-operators-zh-dark");
+  await viewport(390, 844, true);
+
   const filtered = `${devices}?q=private&limit=1`;
   const detailsLink = 'main a[href*="device="]';
   await navigate(filtered, detailsLink);

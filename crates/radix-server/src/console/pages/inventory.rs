@@ -11,6 +11,7 @@ pub(super) fn devices(
         Page::Devices,
         "Device ID",
         context.filters.q.unwrap_or(""),
+        &context.limit_field(),
     );
     let details = selected
         .map(|device| device_details(device, context))
@@ -45,7 +46,7 @@ pub(super) fn devices(
             Locale::En => format!("Showing up to {} matching devices.", context.result_limit()),
             Locale::Zh => format!("最多显示 {} 台匹配的设备。", context.result_limit()),
         },
-        &format!("{filter}{records}"),
+        &format!("{filter}{records}{}", context.pager()),
     );
     format!("{details}{list}")
 }
@@ -137,7 +138,7 @@ pub(super) fn sessions(
         ],
     );
     let mut scope = String::new();
-    let mut keys = String::new();
+    let mut keys = context.limit_field();
     for (name, label, value) in [
         ("device", "Device", context.filters.device),
         ("nas", "NAS", context.filters.nas),
@@ -223,7 +224,10 @@ pub(super) fn sessions(
                 context.result_limit()
             ),
         },
-        &format!("<div class=\"rx-stack\">{filter}{records}</div>"),
+        &format!(
+            "<div class=\"rx-stack\">{filter}{records}</div>{}",
+            context.pager()
+        ),
     );
     format!("{info}{list}")
 }
@@ -385,18 +389,22 @@ pub(super) fn network(rows: &[ConsoleNas], context: &Context<'_>) -> String {
         )
     };
     let filter = format!(
-        r#"<form class="rx-actions" method="get" action="/console/network">
+        r#"<form class="rx-actions" method="get" action="/console/network">{limit}
         <label class="rx-field"><span>{}</span><input name="nas" class="rx-input" value="{}" spellcheck="false"></label>
         <button type="submit" class="rx-button">{}</button>{clear}</form>"#,
         locale.text("Exact NAS ID"),
         escape(nas),
-        locale.text("Find NAS")
+        locale.text("Find NAS"),
+        limit = context.limit_field(),
     );
     let list = panel(
         locale,
         "Network access servers",
         "Registration and observations are scoped to each NAS.",
-        &format!("<div class=\"rx-stack\">{filter}{records}</div>"),
+        &format!(
+            "<div class=\"rx-stack\">{filter}{records}</div>{}",
+            context.pager()
+        ),
     );
     format!("{details}{list}")
 }
@@ -485,9 +493,9 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
     )
 }
 
-fn search_form(locale: Locale, page: Page, label: &str, value: &str) -> String {
+fn search_form(locale: Locale, page: Page, label: &str, value: &str, limit: &str) -> String {
     format!(
-        "<form class=\"rx-actions\" method=\"get\" action=\"{}\"><label class=\"rx-field\"><span>{}</span><input class=\"rx-input\" type=\"search\" name=\"q\" value=\"{}\"></label><button class=\"rx-button\" type=\"submit\">{}</button></form>",
+        "<form class=\"rx-actions\" method=\"get\" action=\"{}\">{limit}<label class=\"rx-field\"><span>{}</span><input class=\"rx-input\" type=\"search\" name=\"q\" value=\"{}\"></label><button class=\"rx-button\" type=\"submit\">{}</button></form>",
         page.path(),
         escape(locale.text(label)),
         escape(value),

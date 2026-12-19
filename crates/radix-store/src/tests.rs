@@ -588,7 +588,69 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
     let upgraded = Store::open_for_tls_service(&path, &digest)?;
     assert_eq!(upgraded.approved_tls()?, Some(approved));
     assert!(upgraded.console_operator(&token).is_ok());
+    assert_eq!(
+        upgraded
+            .0
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        10
+    );
     drop(upgraded);
+    std::fs::remove_dir_all(root).unwrap();
+    Ok(())
+}
+
+#[test]
+fn approved_v9_migration_preserves_account_rights_and_credentials() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let root =
+        std::env::temp_dir().join(format!("radix-operator-migration-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("lab.db");
+    let mut db = Connection::open(&path)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    db.execute_batch(MIGRATION_001)?;
+    migrate_v1(&mut db)?;
+    migrate_v2(&mut db)?;
+    migrate_v3(&mut db)?;
+    migrate_v4(&mut db)?;
+    migrate_v5(&mut db)?;
+    migrate_v6(&mut db)?;
+    migrate_v7(&mut db)?;
+    migrate_v8(&mut db)?;
+    let token = [1; 32];
+    db.execute(
+        "INSERT INTO local_operators VALUES ('local-admin',?1,'admin',1)",
+        [&Sha256::digest(token)[..]],
+    )?;
+    db.execute_batch(
+        "INSERT INTO local_operators VALUES ('browser/viewer',randomblob(32),'viewer',1),
+                                            ('browser/admin',randomblob(32),'admin',1);
+         INSERT INTO browser_operators VALUES
+           ('browser/viewer','viewer','$argon2id$fixture-password',zeroblob(16),9,0),
+           ('browser/admin','admin','$argon2id$fixture-password',randomblob(16),11,0);
+         INSERT INTO operator_passkeys VALUES (X'01','browser/admin','Lab key','{}',1);",
+    )?;
+    let mut store = Store(db);
+    let digest = [2; 32];
+    let approval = store.approve_tls(&token, 0, &digest).unwrap();
+    drop(store);
+
+    assert!(Store::open_existing(&path).is_err());
+    assert!(Store::open_for_tls_service(&path, &[3; 32]).is_err());
+    let store = Store::open_for_tls_service(&path, &digest)?;
+    for (username, level, revision) in [
+        ("viewer", OperatorLevel::Viewer, 9),
+        ("admin", OperatorLevel::Admin, 11),
+    ] {
+        let login = store.operator_login(username).unwrap().unwrap();
+        assert_eq!(login.account.access, OperatorAccess::standard(level));
+        assert_eq!(login.account.revision, revision);
+        assert_eq!(login.password_hash, "$argon2id$fixture-password");
+    }
+    assert_eq!(store.operator_passkeys("browser/admin").unwrap()[0].id, [1]);
+    assert_eq!(store.approved_tls()?, Some(approval));
+    drop(store);
     std::fs::remove_dir_all(root).unwrap();
     Ok(())
 }

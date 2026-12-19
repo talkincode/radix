@@ -1,5 +1,5 @@
 //! Read-only, redacted acceptance history for local operators.
-use crate::Store;
+use crate::{ConsolePage, OperatorAuth, Paged, Store};
 use rusqlite::Transaction;
 use std::{net::IpAddr, str::FromStr};
 
@@ -103,7 +103,13 @@ impl Store {
         filter: AuditFilter,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
-        self.search_as(crate::OperatorAuth::Token(token), filter, limit, false)
+        self.search_as(
+            OperatorAuth::Token(token),
+            filter,
+            ConsolePage::first(limit),
+            false,
+        )
+        .map(|page| page.data)
     }
 
     pub fn audit_search_as(
@@ -112,29 +118,40 @@ impl Store {
         filter: AuditFilter,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
-        self.search_as(auth, filter, limit, true)
+        self.audit_search_page_as(auth, filter, ConsolePage::first(limit))
+            .map(|page| page.data)
+    }
+
+    pub fn audit_search_page_as(
+        &self,
+        auth: OperatorAuth<'_>,
+        filter: AuditFilter,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
+        self.search_as(auth, filter, window, true)
     }
 
     fn search_as(
         &self,
-        auth: crate::OperatorAuth<'_>,
+        auth: OperatorAuth<'_>,
         filter: AuditFilter,
-        limit: u16,
+        window: ConsolePage,
         allow_admin: bool,
-    ) -> Result<Vec<AuditEvent>, AuditError> {
+    ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
         let tx = self.0.unchecked_transaction()?;
         let operator = crate::operators::resolve_operator(&tx, auth)?;
-        if operator
-            .is_none_or(|operator| !allow_admin && operator.role == crate::ConsoleRole::Admin)
-        {
+        if operator.is_none_or(|operator| {
+            !operator
+                .access
+                .allows(crate::OperatorCapability::Diagnostics)
+                || (!allow_admin && operator.role == crate::ConsoleRole::Admin)
+        }) {
             return Err(AuditError::Forbidden);
         }
-        if !(1..=100).contains(&limit) {
-            return Err(AuditError::Invalid);
-        }
-        let events = filter.search(&tx, usize::from(limit))?;
+        let (take, skip) = window.sql().map_err(|_| AuditError::Invalid)?;
+        let events = filter.search(&tx, usize::from(take), skip)?;
         tx.commit()?;
-        Ok(events)
+        Ok(window.finish(events))
     }
 }
 
@@ -150,7 +167,12 @@ impl AuditFilter {
         shared >= u32::from(self.prefix.min(prefix))
     }
 
-    fn search(self, tx: &Transaction<'_>, limit: usize) -> Result<Vec<AuditEvent>, AuditError> {
+    fn search(
+        self,
+        tx: &Transaction<'_>,
+        limit: usize,
+        mut offset: i64,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
         let family = if self.network.is_ipv4() { 4 } else { 6 };
         // Keep traces outermost in SQLite so we can stream in id order, probe the
         // grant and address indexes, and stop after the requested distinct traces.
@@ -167,12 +189,10 @@ impl AuditFilter {
         )?;
         let mut rows = stmt.query([family])?;
         let mut events = Vec::<AuditEvent>::with_capacity(limit);
+        let mut previous_match = None;
         while let Some(row) = rows.next()? {
             let trace_id = row.get(0)?;
-            if events
-                .last()
-                .is_some_and(|event| event.trace_id == trace_id)
-            {
+            if previous_match == Some(trace_id) {
                 continue;
             }
             let address = if family == 4 {
@@ -181,6 +201,11 @@ impl AuditFilter {
                 IpAddr::from(row.get::<_, [u8; 16]>(1)?)
             };
             if !self.overlaps(address, row.get(2)?) {
+                continue;
+            }
+            previous_match = Some(trace_id);
+            if offset > 0 {
+                offset -= 1;
                 continue;
             }
             events.push(AuditEvent {

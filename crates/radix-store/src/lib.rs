@@ -12,14 +12,16 @@ mod console;
 pub use console::{
     ConsoleAddress, ConsoleAudit, ConsoleCertificate, ConsoleDecision, ConsoleDevice,
     ConsoleEndpoint, ConsoleEnforcement, ConsoleEnrollment, ConsoleError, ConsoleInvitation,
-    ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview, ConsolePolicy,
-    ConsoleRevocation, ConsoleRole, ConsoleSession, ConsoleSessionFilter,
+    ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview, ConsolePage, ConsolePolicy,
+    ConsoleRevocation, ConsoleRole, ConsoleSession, ConsoleSessionFilter, Paged,
 };
 mod operators;
 pub use operators::{
     OperatorAccount, OperatorAuth, OperatorLogin, OperatorPasskey, PasskeyUpdate,
     normalize_operator_username,
 };
+mod operator_access;
+pub use operator_access::{OperatorAccess, OperatorCapability, OperatorLevel};
 mod accounting;
 pub use accounting::Accounting;
 mod enforcement;
@@ -40,7 +42,8 @@ const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
 const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql");
 const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
 const MIGRATION_009: &str = include_str!("../migrations/009_browser_operators.sql");
-const SCHEMA_VERSION: i64 = 9;
+const MIGRATION_010: &str = include_str!("../migrations/010_operator_access.sql");
+const SCHEMA_VERSION: i64 = 10;
 
 pub struct Store(Connection);
 
@@ -186,6 +189,10 @@ fn migrate_v8(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_009)
 }
 
+fn migrate_v9(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_010)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -193,7 +200,17 @@ fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String
 
 fn administrator_as(tx: &Transaction<'_>, auth: OperatorAuth<'_>) -> Result<Option<String>> {
     Ok(operators::resolve_operator(tx, auth)?
-        .filter(|operator| operator.role == ConsoleRole::Admin)
+        .filter(|operator| operator.access.level() == OperatorLevel::Admin)
+        .map(|operator| operator.id))
+}
+
+fn operator_with_capability(
+    tx: &Transaction<'_>,
+    auth: OperatorAuth<'_>,
+    capability: OperatorCapability,
+) -> Result<Option<String>> {
+    Ok(operators::resolve_operator(tx, auth)?
+        .filter(|operator| operator.access.allows(capability))
         .map(|operator| operator.id))
 }
 
@@ -220,8 +237,8 @@ impl Store {
         )
     }
 
-    /// Start the TLS-managed service on an existing database. A v8 database
-    /// can receive the additive operator migration only after validating the
+    /// Start the TLS-managed service on an existing database. A v8 or v9 database
+    /// can receive the additive operator migrations only after validating the
     /// approved digest under the same write lock as the schema change.
     /// The service must still recheck the current approval before publishing.
     pub fn open_for_tls_service(path: &Path, expected_digest: &[u8; 32]) -> Result<Self> {
@@ -231,7 +248,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
         )?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if schema == 8 {
+        if matches!(schema, 8 | 9) {
             let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             if journal != "wal" {
                 return Err(rusqlite::Error::InvalidQuery);
@@ -244,7 +261,11 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             match current_schema {
-                8 => tx.execute_batch(MIGRATION_009)?,
+                8 => {
+                    tx.execute_batch(MIGRATION_009)?;
+                    tx.execute_batch(MIGRATION_010)?;
+                }
+                9 => tx.execute_batch(MIGRATION_010)?,
                 SCHEMA_VERSION => {}
                 _ => return Err(rusqlite::Error::InvalidQuery),
             }
@@ -302,6 +323,9 @@ impl Store {
         }
         if version < 9 {
             migrate_v8(&mut db)?;
+        }
+        if version < 10 {
+            migrate_v9(&mut db)?;
         }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"

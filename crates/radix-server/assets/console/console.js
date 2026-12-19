@@ -24,3 +24,23 @@ menu?.addEventListener("keydown", (event) => {
     menu.querySelector("summary").focus();
   }
 });
+
+for (const form of document.querySelectorAll("form[data-operator-access]")) {
+  const level = form.elements.namedItem("role");
+  const capabilities = form.querySelector("[data-operator-capabilities]");
+  const writes = capabilities.querySelectorAll("[data-operator-write]");
+
+  const syncAccess = () => {
+    const admin = level.value === "admin";
+    const viewer = level.value === "viewer";
+    capabilities.hidden = admin;
+    capabilities.disabled = admin;
+    for (const input of writes) {
+      input.disabled = viewer;
+      if (viewer) input.checked = false;
+    }
+  };
+
+  level.addEventListener("change", syncAccess);
+  syncAccess();
+}
