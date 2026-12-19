@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 from html import unescape
 import http.client
 import json
@@ -37,6 +38,8 @@ OPERATOR_INITIAL = "fixture-delegation blue canyon meadow 62"
 OPERATOR_CHANGED = "fixture-policy lantern bridge forest 79"
 SECRET_WORDS = (OWNER_PASSWORD, OWNER_RECOVERED, VIEWER_INITIAL, VIEWER_CHANGED, VIEWER_RESET,
                 OPERATOR_INITIAL, OPERATOR_CHANGED)
+AUDIT_MINUTE = "2024-02-29T13:30"
+AUDIT_TIMESTAMP = int(datetime.fromisoformat(AUDIT_MINUTE).replace(tzinfo=timezone.utc).timestamp())
 
 
 class Fixture(console.Fixture):
@@ -353,14 +356,16 @@ def test_delegated_access(fixture, db, ip):
     audit_marker = "synthetic-delegated-audit-marker"
     with db:
         db.execute("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)
-                      VALUES ('fixture', 'operator_access_changed', ?, 'synthetic fixture', unixepoch())""",
-                   (audit_marker,))
+                      VALUES ('fixture', 'operator_access_changed', ?, 'synthetic fixture', ?)""",
+                   (audit_marker, AUDIT_TIMESTAMP))
 
     _, viewer_home = viewer.request("/console/")
     assert 'href="/console/diagnostics"' in viewer_home
     assert 'href="/console/audit"' not in viewer_home and audit_marker not in viewer_home
     assert "Recent operator activity" not in viewer_home
-    viewer.request("/console/audit", expect=403)
+    audit_query = {"from": AUDIT_MINUTE, "to": AUDIT_MINUTE, "limit": 5}
+    filtered_audit = f"/console/audit?{urlencode(audit_query)}"
+    viewer.request(filtered_audit, expect=403)
     _, diagnostics = viewer.post("/console/diagnostics", address=m2.PREFIX, limit=20, expect=200)
     assert "2 matching grants returned" in diagnostics
 
@@ -368,7 +373,7 @@ def test_delegated_access(fixture, db, ip):
     assert 'href="/console/audit"' in operator_home and audit_marker in operator_home
     assert 'href="/console/diagnostics"' not in operator_home
     assert 'href="/console/operators"' not in operator_home
-    _, audit = operator.request("/console/audit")
+    _, audit = operator.request(filtered_audit)
     assert audit_marker in audit
     operator.request("/console/diagnostics", expect=403)
     operator.post("/console/diagnostics", address=m2.PREFIX, limit=20, expect=403)
@@ -464,23 +469,39 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     target = "pagination-audit-target"
     action = "operator_access_changed"
 
-    def log(event, audit_action=action, audit_target=target):
+    def log(event, audit_action=action, audit_target=target, *, second=0):
         with db:
             return db.execute("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)
-                                 VALUES ('fixture', ?, ?, ?, unixepoch())""",
-                              (audit_action, audit_target, event)).lastrowid
+                                 VALUES ('fixture', ?, ?, ?, ?)""",
+                              (audit_action, audit_target, event, AUDIT_TIMESTAMP + second)).lastrowid
 
-    for event in ("pagination-oldest", "pagination-middle", "pagination-newest"):
-        log(event)
+    for event, second in (("pagination-oldest", 0), ("pagination-middle", 30),
+                          ("pagination-newest", 59)):
+        log(event, second=second)
     log("pagination-other-action", "operator_signed_in")
     log("pagination-other-target", audit_target="unrelated-audit-target")
-    audit = "/console/audit?" + urlencode({"q": target, "action": action, "limit": 1})
+    log("pagination-before-start", second=-1)
+    log("pagination-after-end", second=60)
+    criteria = {"q": target, "action": action, "from": AUDIT_MINUTE, "to": AUDIT_MINUTE, "limit": "1"}
+
+    def audit_url(filters):
+        return "/console/audit?" + urlencode(filters)
+
+    audit = audit_url(criteria)
     admin.request(f"{audit}&page=0", expect=400)
     admin.request(f"{audit}&snapshot=0", expect=400)
+    for invalid in ({"from": "2024-02-30T13:30"}, {"to": "2024-02-29T24:00"},
+                    {"from": AUDIT_MINUTE + "Z"}, {"from": "2024-02-29T13:31"}):
+        admin.request(audit_url(criteria | invalid), expect=400)
+    _, lower_bound = admin.request(audit_url(criteria | {"to": "", "limit": 10}))
+    assert "pagination-after-end" in lower_bound and "pagination-before-start" not in lower_bound
+    _, upper_bound = admin.request(audit_url(criteria | {"from": "", "limit": 10}))
+    assert "pagination-before-start" in upper_bound and "pagination-after-end" not in upper_bound
+
     _, first = admin.request(audit)
     assert "pagination-newest" in first
     for excluded in ("pagination-middle", "pagination-oldest", "pagination-other-action",
-                     "pagination-other-target"):
+                     "pagination-other-target", "pagination-before-start", "pagination-after-end"):
         assert excluded not in first
     assert pagination_link(first, "prev") is None
 
@@ -491,14 +512,17 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     arguments = parse_qs(destination.query)
     snapshot, = arguments.pop("snapshot")
     assert int(snapshot) > 0
-    assert arguments == {"q": [target], "action": [action], "limit": ["1"], "page": ["2"]}
+    expected = {key: [value] for key, value in criteria.items()}
+    assert arguments == (expected | {"page": ["2"]})
 
-    assert log("pagination-concurrent") > int(snapshot)
+    assert log("pagination-concurrent", second=15) > int(snapshot)
     _, second = admin.request(next_page)
     assert "pagination-middle" in second
     assert "pagination-newest" not in second and "pagination-concurrent" not in second
     previous = pagination_link(second, "prev")
-    assert previous and parse_qs(urlsplit(previous).query)["snapshot"] == [snapshot]
+    assert previous and parse_qs(urlsplit(previous).query) == (
+        expected | {"page": ["1"], "snapshot": [snapshot]}
+    )
     _, previous_page = admin.request(previous)
     assert "pagination-newest" in previous_page and "pagination-concurrent" not in previous_page
     last_page = pagination_link(second, "next")
@@ -704,12 +728,22 @@ def chromium_exercise(fixture, chromium, screenshots):
     fixture.initialize()
     with fixture.service() as db:
         m3.enroll(fixture.root, db)
+        audit_target = "browser-audit-page-fixture"
+        with db:
+            db.executemany("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)
+                             VALUES ('fixture', 'operator_access_changed', ?, ?, ?)""",
+                           [(audit_target, f"fixture event {second}", AUDIT_TIMESTAMP + second)
+                            for second in range(7)])
         target = Path(__file__).with_name("operator_passkeys.mjs")
         command = ["node", str(target), chromium, str(fixture.root), fixture.origin]
         if screenshots:
             command.append(str(screenshots))
-        subprocess.run(command, input=json.dumps({"username": OWNER, "password": OWNER_PASSWORD}),
-                       text=True, timeout=120, check=True)
+        options = {
+            "credentials": {"username": OWNER, "password": OWNER_PASSWORD},
+            "audit_filter": {"action": "operator_access_changed", "q": audit_target,
+                             "from": AUDIT_MINUTE, "to": AUDIT_MINUTE},
+        }
+        subprocess.run(command, input=json.dumps(options), text=True, timeout=120, check=True)
         assert db.execute("SELECT count(*) FROM operator_passkeys").fetchone() == (0,)
         events = db.execute("""SELECT action, reason FROM audit_logs
                                WHERE action LIKE 'operator_passkey_%'
@@ -718,7 +752,7 @@ def chromium_exercise(fixture, chromium, screenshots):
         assert [action for action, _ in events] == [
             "operator_passkey_added", "operator_signed_in", "operator_passkey_removed",
         ]
-    print("Chromium Passkey enrollment, sign-in and removal passed")
+    print("Chromium Passkey enrollment, sign-in, removal and audit filtering passed")
 
 
 if __name__ == "__main__":

@@ -245,7 +245,7 @@ target/debug/radix-server operator-bootstrap --database radix.db --username admi
 
 打开 `https://radix.test:19444/console/`，输入用户名与密码。在 **我的操作员账户（My operator account）** 中确认当前密码后登记 Passkey。以后可用用户名与 Passkey 登录。管理员可在 **操作员管理（Operator management）** 中创建独立的操作员，选择 `viewer`、`operator` 或 `admin` 级别，逐项授权、停用账户和重置密码。新建账号和管理员重置密码后的首次登录需修改密码。重置会撤销该账号已有的 Passkey 与会话。在 **我的操作员账户（My operator account）** 中可修改自己的密码和移除认证器。界面支持英文、简体中文及浅色、深色与跟随系统外观。
 
-记录列表支持分页。审计翻页保留筛选和查询范围，重新查询可看到新增日志。详情页的返回入口会恢复原页码。
+记录列表支持分页。在 **审计（Audit）** 页可以选择每页条数，并按 UTC 开始和结束时间筛选。筛选范围包含开始和结束的整分钟。翻页保留筛选条件和结果快照。重新应用筛选可回到第一页并查看新增日志。详情页的返回入口会恢复原页码。
 
 在可信主机上恢复管理员时，沿用上述密码输入方式。恢复命令替换已有操作员管理员的密码，撤销其原有 Passkey 与会话。
 

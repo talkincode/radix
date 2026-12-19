@@ -206,6 +206,18 @@ pub(super) fn chinese(message: &str) -> &str {
         "TLS policy approved" => "已批准 TLS 策略",
         "Action" => "操作",
         "Target" => "目标",
+        "Records per page" => "每页条数",
+        "Time range (UTC)" => "时间范围（UTC）",
+        "From" => "开始时间",
+        "Through" => "结束时间（含）",
+        "Either bound is optional. The end includes the full selected minute." => {
+            "开始和结束时间均可留空。结束时间包含所选分钟的全部记录。"
+        }
+        "Apply filters" => "应用筛选",
+        "Reset filters" => "重置筛选",
+        "Enter a valid UTC range. The start must be at or before the end." => {
+            "请输入有效的 UTC 时间范围。开始时间不能晚于结束时间。"
+        }
         "Recorded (UTC)" => "记录时间（UTC）",
         "Actor" => "执行者",
         "Detail" => "详情",

@@ -294,6 +294,7 @@ fn handshake(version: Option<&str>, group: Option<&str>) -> String {
 
 pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
+    let page_size = context.result_limit();
     let actions = select(
         locale,
         "action",
@@ -303,28 +304,72 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
     );
     let q = escape(context.filters.q.unwrap_or(""));
     let filter = format!(
-        r#"<form class="rx-actions" method="get" action="/console/audit">{limit}
-        {actions}<label class="rx-field"><span>{target}</span><input class="rx-input" name="q" type="search" value="{q}"></label>
-        <button class="rx-button" type="submit">{submit}</button></form>"#,
+        r#"<form class="rx-audit-filters" method="get" action="/console/audit">
+  <div class="rx-audit-criteria">
+    {actions}<label class="rx-field"><span>{target}</span><input class="rx-input" name="q" type="search" value="{q}"></label>{limit}
+  </div>
+  <fieldset class="rx-audit-time" aria-describedby="rx-audit-time-hint">
+    <legend>{time_range}</legend>
+    <div class="rx-audit-dates">{from}{to}</div>
+    <p class="rx-muted" id="rx-audit-time-hint">{time_hint}</p>
+  </fieldset>
+  <div class="rx-actions rx-audit-filter-actions">
+    <button class="rx-button rx-primary" type="submit">{submit}</button>{reset}
+  </div>
+</form>"#,
         target = locale.text("Target"),
-        submit = locale.text("Filter"),
-        limit = context.limit_field(),
+        limit = audit_page_size(locale, page_size),
+        time_range = locale.text("Time range (UTC)"),
+        from = audit_time(locale, "from", "From", context.filters.from),
+        to = audit_time(locale, "to", "Through", context.filters.to),
+        time_hint =
+            locale.text("Either bound is optional. The end includes the full selected minute."),
+        submit = locale.text("Apply filters"),
+        reset = link(
+            Page::Audit.path(),
+            locale.text("Reset filters"),
+            "rx-button rx-quiet"
+        ),
     );
     let records = audit_table(rows, true, locale);
     panel(
         locale,
         "Operator events",
         &match locale {
-            Locale::En => format!(
-                "Showing up to {} matching audit records.",
-                context.result_limit()
-            ),
-            Locale::Zh => format!("最多显示 {} 条匹配的审计记录。", context.result_limit()),
+            Locale::En => format!("Showing up to {page_size} matching audit records."),
+            Locale::Zh => format!("最多显示 {page_size} 条匹配的审计记录。"),
         },
         &format!(
             "<div class=\"rx-stack\">{filter}{records}</div>{}",
             context.pager()
         ),
+    )
+}
+
+fn audit_page_size(locale: Locale, current: u16) -> String {
+    let mut sizes = vec![5, 10, 25, 50, 100];
+    if let Err(position) = sizes.binary_search(&current) {
+        sizes.insert(position, current);
+    }
+    let sizes: Vec<_> = sizes.iter().map(u16::to_string).collect();
+    let options: Vec<_> = sizes
+        .iter()
+        .map(|size| (size.as_str(), size.as_str()))
+        .collect();
+    select(
+        locale,
+        "limit",
+        "Records per page",
+        &current.to_string(),
+        &options,
+    )
+}
+
+fn audit_time(locale: Locale, name: &str, label: &str, value: Option<&str>) -> String {
+    format!(
+        r#"<label class="rx-field"><span>{}</span><input class="rx-input" type="datetime-local" name="{name}" value="{}" min="1970-01-01T00:00" max="9999-12-31T23:59" step="60"></label>"#,
+        escape(locale.text(label)),
+        escape(value.unwrap_or_default()),
     )
 }
 

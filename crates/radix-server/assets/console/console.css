@@ -179,6 +179,15 @@ form.rx-actions { align-items: end; }
 .rx-button:disabled { opacity: .55; }
 form[aria-busy="true"] .rx-button { opacity: .62; cursor: wait; }
 
+.rx-audit-filters { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 12px; }
+.rx-audit-criteria { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(8rem, .5fr); gap: 10px; }
+.rx-audit-time { min-inline-size: 0; margin: 0; padding: 8px 10px 10px; border: 1px solid var(--rx-line); border-radius: 8px; }
+.rx-audit-time legend { padding-inline: 4px; font-size: 13px; font-weight: 650; }
+.rx-audit-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+.rx-audit-time p { margin-block-start: 7px; font-size: 12px; }
+.rx-audit-filters :is(.rx-input, .rx-select) { inline-size: 100%; }
+.rx-audit-filter-actions { justify-content: flex-end; }
+
 .rx-muted { color: var(--rx-muted); }
 :is(.rx-code, code, pre) { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
 :is(.rx-code, code) { font-size: .92em; }
@@ -253,11 +262,21 @@ details[open] > summary { margin-bottom: 8px; }
   .rx-pagehead { margin-bottom: 15px; }
 }
 
+@media (max-width: 960px) {
+  .rx-audit-filters { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 570px) {
   .rx-split { grid-template-columns: minmax(0, 1fr); }
   .rx-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rx-panel:not(.rx-entry) { padding: 12px; }
   .rx-table th, .rx-table td { min-width: 74px; }
+  .rx-audit-criteria { grid-template-columns: minmax(0, 1fr) minmax(7rem, .7fr); }
+  .rx-audit-criteria > :first-child { grid-column: 1 / -1; }
+  .rx-audit-dates { grid-template-columns: minmax(0, 1fr); }
+  .rx-audit-filter-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rx-audit-filters :is(.rx-button, .rx-input, .rx-select), .rx-pagination .rx-button { min-height: 44px; }
+  .rx-audit-filters :is(.rx-input, .rx-select) { font-size: 16px; }
 }
 
 @media (max-width: 485px) {
