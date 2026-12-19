@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -19,13 +19,23 @@ const browser = spawn(chromium, [
   "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
   "--remote-debugging-port=0", `--user-data-dir=${browserProfile}`,
   `--ignore-certificate-errors-spki-list=${pin}`, "about:blank",
-], { stdio: "ignore" });
-const browserClosed = new Promise((resolve) => browser.once("close", resolve));
+], { stdio: ["ignore", "ignore", "pipe"] });
 let browserError;
-browser.on("error", (error) => { browserError = error; });
+let browserStderr = "";
+const browserExited = new Promise((resolve) => {
+  browser.once("exit", () => resolve(true));
+  browser.on("error", (error) => {
+    browserError = error;
+    if (browser.pid === undefined) resolve(true);
+  });
+});
+browser.stderr.setEncoding("utf8");
+browser.stderr.on("data", (chunk) => {
+  browserStderr = (browserStderr + chunk).slice(-4_096);
+});
 
-const waitFor = async (description, check) => {
-  const deadline = performance.now() + 10_000;
+const waitFor = async (description, check, timeout = 10_000) => {
+  const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     const result = await check();
     if (result) return result;
@@ -52,16 +62,22 @@ function cdp(method, params = {}) {
 }
 
 async function attach() {
-  const port = await waitFor("Chromium's DevTools port", async () => {
-    if (browserError) throw browserError;
-    if (browser.exitCode !== null) throw new Error(`Chromium exited (${browser.exitCode})`);
-    try {
-      return (await readFile(join(browserProfile, "DevToolsActivePort"), "utf8")).split("\n")[0];
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    }
-  });
+  let port;
+  try {
+    port = await waitFor("Chromium's DevTools port", async () => {
+      if (browserError) throw browserError;
+      const exitStatus = browser.exitCode ?? browser.signalCode;
+      if (exitStatus !== null) throw new Error(`Chromium exited (${exitStatus})`);
+      try {
+        return (await readFile(join(browserProfile, "DevToolsActivePort"), "utf8")).split("\n")[0];
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      }
+    }, 30_000);
+  } catch (error) {
+    throw new Error(`${error.message}\nChromium stderr: ${browserStderr.trim() || "(empty)"}`, { cause: error });
+  }
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   const page = targets.find(({ type }) => type === "page");
   assert.ok(page, "Chromium created a DevTools page target");
@@ -94,6 +110,19 @@ async function attach() {
       isUserVerified: true, automaticPresenceSimulation: true,
     },
   });
+}
+
+async function closeBrowser() {
+  const waitForExit = () => Promise.race([browserExited, delay(3_000, false, { ref: false })]);
+  if (websocket?.readyState === WebSocket.OPEN) {
+    // Chromium can close the connection before acknowledging Browser.close.
+    websocket.send(JSON.stringify({ id: ++sequence, method: "Browser.close" }));
+    if (await waitForExit()) return;
+  }
+  browser.kill();
+  if (await waitForExit()) return;
+  browser.kill("SIGKILL");
+  if (!await waitForExit()) throw new Error("Chromium did not exit after shutdown signals");
 }
 
 async function inBrowser(fn, ...args) {
@@ -348,7 +377,12 @@ try {
   await navigate(account, register);
   assert.equal(await inBrowser((selector) => Boolean(document.querySelector(selector)), remove), false);
 } finally {
-  websocket?.close();
-  browser.kill();
-  await browserClosed;
+  try {
+    await closeBrowser();
+    // Chromium subprocesses can briefly write to the disposable profile as they exit.
+    await rm(browserProfile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } finally {
+    websocket?.close();
+    browser.stderr.destroy();
+  }
 }

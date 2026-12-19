@@ -709,7 +709,7 @@ def chromium_exercise(fixture, chromium, screenshots):
         if screenshots:
             command.append(str(screenshots))
         subprocess.run(command, input=json.dumps({"username": OWNER, "password": OWNER_PASSWORD}),
-                       text=True, timeout=90, check=True)
+                       text=True, timeout=120, check=True)
         assert db.execute("SELECT count(*) FROM operator_passkeys").fetchone() == (0,)
         events = db.execute("""SELECT action, reason FROM audit_logs
                                WHERE action LIKE 'operator_passkey_%'
