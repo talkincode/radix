@@ -26,7 +26,7 @@ Authorization requires a registered certificate fingerprint and device policy. S
 
 ## Approve TLS changes
 
-Approval is optional for a new database. First initialize or upgrade the database to v9 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
+Approval is optional for a new database. First initialize or upgrade the database to v10 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
 
 An enabled viewer or administrator can review the proposed modes and certificate fingerprints on a trusted host. Both commands validate the configuration and load the TLS keys without starting listeners. Protect the files and command environment. Never give untrusted callers direct access to the keys or database.
 
@@ -235,7 +235,7 @@ rp_id = "radix.test"
 
 For Passkeys, use one exact HTTPS origin and its DNS hostname as `rp_id`. Omit `rp_id` to use passwords alone. Use the lowercase host, bracket an IPv6 literal and omit `:443` for the default port in each origin. Origins have no path or trailing slash. The `/v1` API remains on `[management]` with its client-certificate and bearer-token authentication.
 
-If you already require TLS approval on a v8 database, upgrade with the currently approved settings first. Then stage and approve the new dedicated console configuration through the existing TLS approval workflow.
+If you already require TLS approval on a v8 or v9 database, upgrade with the currently approved settings first. Then stage and approve the new dedicated console configuration through the existing TLS approval workflow.
 
 Start the service once to open and upgrade the database. Check `ready.console` for the dedicated listener addresses, then provision the first administrator from a trusted host. Use a password of 15–128 characters. Supply it as a single line from a private file or another trusted standard-input source. Keep it out of command arguments and shell history.
 
@@ -243,7 +243,9 @@ Start the service once to open and upgrade the database. Check `ready.console` f
 target/debug/radix-server operator-bootstrap --database radix.db --username admin < data/operator-password
 ```
 
-Open `https://radix.test:19444/console/` and sign in with the username and password. In **Account**, confirm the current password to enroll a Passkey. Later sign-ins can use the username and Passkey. In **Operators**, an administrator can create accounts, select `viewer` or `admin`, disable an account and reset its password. A new account or administrator reset requires a password change at the next sign-in. A reset revokes that account’s existing Passkeys and sessions. Use **Account** to change your own password or remove an authenticator. The interface supports English, Simplified Chinese, and light, dark or system appearance.
+Open `https://radix.test:19444/console/` and sign in with the username and password. In **My operator account**, confirm the current password to enroll a Passkey. Later sign-ins can use the username and Passkey. In **Operator management**, an administrator can create separate operators, select `viewer`, `operator` or `admin`, assign individual capabilities, disable an account and reset its password. A new account or administrator reset requires a password change at the next sign-in. A reset revokes that account’s existing Passkeys and sessions. Use **My operator account** to change your own password or remove an authenticator. The interface supports English, Simplified Chinese, and light, dark or system appearance.
+
+Records are paginated. Audit paging preserves the filters and result window. Start a fresh search to see new entries. Returning from a detail restores the source page.
 
 For administrator recovery on the trusted host, use the same password input convention. Recovery replaces the password for an existing managed administrator and revokes its previous Passkeys and sessions.
 
@@ -268,7 +270,7 @@ Sign in again after 15 minutes of inactivity, four hours of absolute session age
 
 ## Upgrade and recover
 
-The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Migration 008 adds TLS approvals and audit references. Migration 009 adds operator account and Passkey records. Startup with required approval can upgrade an existing v8 database after validating the approved TLS digest. Initialize a new database without requiring approval. Upgrade all readers and writers together. Local operator commands require the current schema. Back up and restrict access to these records.
+The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Migration 008 adds TLS approvals and audit references. Migration 009 adds operator account and Passkey records. Migration 010 adds managed operator levels and grants while preserving existing access. Startup with required approval can upgrade an existing v8 or v9 database after validating the approved TLS digest. Initialize a new database without requiring approval. Upgrade all readers and writers together. Local operator commands require the current schema. Back up and restrict access to these records.
 
 Keep a separately protected local administrator credential. If both HTTPS listeners are down, use the local revocation command on the host. Follow the [outage rehearsal](m5.md#independent-local-operator) to recover management and verify revocations and policy versions before restoring enrollment. Check backup freshness against independent records.
 

@@ -1,12 +1,48 @@
 //! Bounded operator views over the existing enrollment and accounting evidence.
 use crate::{
-    OperatorAuth, PolicyError, PolicySnapshot, Store, operators::resolve_operator,
-    policy::checked_policy,
+    OperatorAccess, OperatorAuth, OperatorCapability, PolicyError, PolicySnapshot, Store,
+    operators::resolve_operator, policy::checked_policy,
 };
 use rusqlite::{Params, Row, Transaction, params};
 use std::net::IpAddr;
 
 const MAX_ROWS: u16 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsolePage {
+    pub limit: u16,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paged<T> {
+    pub data: T,
+    pub has_next: bool,
+}
+
+impl ConsolePage {
+    pub(crate) fn first(limit: u16) -> Self {
+        Self { limit, offset: 0 }
+    }
+
+    /// Validate the SQLite window and fetch one additional row to detect a
+    /// next page without counting the complete result set.
+    pub(crate) fn sql(self) -> Result<(u16, i64), ConsoleError> {
+        check_limit(self.limit)?;
+        let offset = i64::try_from(self.offset).map_err(|_| ConsoleError::Invalid)?;
+        Ok((self.limit + 1, offset))
+    }
+
+    pub(crate) fn finish<T>(self, mut rows: Vec<T>) -> Paged<Vec<T>> {
+        let limit = usize::from(self.limit);
+        let has_next = rows.len() > limit;
+        rows.truncate(limit);
+        Paged {
+            data: rows,
+            has_next,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleError {
@@ -260,9 +296,11 @@ fn audit(
     action: Option<&str>,
     target: Option<&str>,
     query: Option<&str>,
-    limit: u16,
-) -> rusqlite::Result<Vec<ConsoleAudit>> {
-    list(
+    window: ConsolePage,
+    snapshot: Option<i64>,
+) -> Result<Paged<Vec<ConsoleAudit>>, ConsoleError> {
+    let (limit, offset) = window.sql()?;
+    let rows = list(
         tx,
         "WITH projected AS (
              SELECT a.id,a.actor,a.action,
@@ -275,6 +313,7 @@ fn audit(
              LEFT JOIN certificates c ON c.id=a.target_id
                  AND a.action IN ('certificate_issued','certificate_renewed','certificate_revoked')
              WHERE (?1 IS NULL OR a.action=?1) AND (?2 IS NULL OR a.target_id=?2)
+               AND a.id<=?6
                AND a.action IN ('device_disabled','certificate_revoked','invitation_created',
                     'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved',
                     'operator_bootstrapped','operator_recovered','operator_created','operator_access_changed',
@@ -283,8 +322,8 @@ fn audit(
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
-         ORDER BY id DESC LIMIT ?4",
-        params![action, target, query, limit],
+         ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+        params![action, target, query, limit, offset, snapshot.unwrap_or(i64::MAX)],
         |row| {
             Ok(ConsoleAudit {
                 id: row.get(0)?,
@@ -295,20 +334,19 @@ fn audit(
                 created_at: row.get(5)?,
             })
         },
-    )
+    )?;
+    Ok(window.finish(rows))
 }
 
 impl Store {
     fn console_read<'a, T>(
         &self,
         auth: impl Into<OperatorAuth<'a>>,
-        query: impl FnOnce(&Transaction<'_>) -> Result<T, ConsoleError>,
+        query: impl FnOnce(&Transaction<'_>, OperatorAccess) -> Result<T, ConsoleError>,
     ) -> Result<T, ConsoleError> {
         let tx = self.0.unchecked_transaction()?;
-        if resolve_operator(&tx, auth.into())?.is_none() {
-            return Err(ConsoleError::Forbidden);
-        }
-        let rows = query(&tx)?;
+        let operator = resolve_operator(&tx, auth.into())?.ok_or(ConsoleError::Forbidden)?;
+        let rows = query(&tx, operator.access)?;
         tx.commit()?;
         Ok(rows)
     }
@@ -318,7 +356,12 @@ impl Store {
         &self,
         auth: impl Into<OperatorAuth<'a>>,
     ) -> Result<ConsoleOperator, ConsoleError> {
-        resolve_operator(&self.0, auth.into())?.ok_or(ConsoleError::Forbidden)
+        resolve_operator(&self.0, auth.into())?
+            .map(|operator| ConsoleOperator {
+                id: operator.id,
+                role: operator.role,
+            })
+            .ok_or(ConsoleError::Forbidden)
     }
 
     /// Report stored decisions and observations from one operator-authorized snapshot.
@@ -327,7 +370,7 @@ impl Store {
         auth: impl Into<OperatorAuth<'a>>,
         limit: u16,
     ) -> Result<ConsoleOverview, ConsoleError> {
-        self.console_read(auth, |tx| {
+        self.console_read(auth, |tx, access| {
             check_limit(limit)?;
             let (device_count, active_devices, open_bindings, nas_count, queued_revocations) = tx
                 .query_row(
@@ -377,7 +420,11 @@ impl Store {
                 nas_count,
                 queued_revocations,
                 decisions,
-                audit: audit(tx, None, None, None, limit)?,
+                audit: if access.allows(OperatorCapability::Audit) {
+                    audit(tx, None, None, None, ConsolePage::first(limit), None)?.data
+                } else {
+                    Vec::new()
+                },
             })
         })
     }
@@ -390,11 +437,23 @@ impl Store {
         exact: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleDevice>, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_devices_page(auth, query, exact, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_devices_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        query: Option<&str>,
+        exact: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
+        self.console_read(auth, |tx, _| {
+            let (limit, offset) = window.sql()?;
             check_text(query)?;
             check_text(exact)?;
-            Ok(list(
+            let rows = list(
                 tx,
                 "SELECT d.id,d.status='active',u.status='active',p.vlan_id,p.policy_version,
                       (SELECT count(*) FROM certificates c WHERE c.device_id=d.id),
@@ -406,8 +465,8 @@ impl Store {
                  FROM devices d JOIN users u ON u.id=d.user_id
                  LEFT JOIN device_policies p ON p.device_id=d.id
                  WHERE (?1 IS NULL OR instr(lower(d.id),lower(?1))>0) AND (?2 IS NULL OR d.id=?2)
-                 ORDER BY d.id LIMIT ?3",
-                params![query, exact, limit],
+                 ORDER BY d.id LIMIT ?3 OFFSET ?4",
+                params![query, exact, limit, offset],
                 |row| {
                     Ok(ConsoleDevice {
                         id: row.get(0)?,
@@ -420,7 +479,8 @@ impl Store {
                         open_bindings: row.get(7)?,
                     })
                 },
-            )?)
+            )?;
+            Ok(window.finish(rows))
         })
     }
 
@@ -431,8 +491,19 @@ impl Store {
         filter: ConsoleSessionFilter<'_>,
         limit: u16,
     ) -> Result<Vec<ConsoleSession>, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_sessions_page(auth, filter, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_sessions_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        filter: ConsoleSessionFilter<'_>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleSession>>, ConsoleError> {
+        self.console_read(auth, |tx, _| {
+            let (limit, offset) = window.sql()?;
             check_text(filter.device)?;
             check_text(filter.nas)?;
             check_text(filter.query)?;
@@ -441,7 +512,7 @@ impl Store {
             {
                 return Err(ConsoleError::Invalid);
             }
-            let mut sessions = list(
+            let sessions = list(
                 tx,
                 "SELECT t.id,c.device_id,b.nas_id,t.family,t.transport,g.vlan_id,
                         g.policy_version,g.issued_at,b.closed_at,r.cert_id IS NOT NULL,g.id
@@ -455,9 +526,9 @@ impl Store {
                        AND (?4 IS NULL OR t.transport=?4) AND (?5 IS NULL OR b.nas_id=?5)
                        AND (?6 IS NULL OR instr(lower(c.device_id),lower(?6))>0
                                       OR instr(lower(b.nas_id),lower(?6))>0)
-                 ORDER BY t.id DESC LIMIT ?7",
+                 ORDER BY t.id DESC LIMIT ?7 OFFSET ?8",
                 params![filter.device, filter.trace_id, filter.open, filter.transport,
-                        filter.nas, filter.query, limit],
+                        filter.nas, filter.query, limit, offset],
                 |row| {
                     let entry = ConsoleSession {
                         trace_id: row.get(0)?,
@@ -476,6 +547,7 @@ impl Store {
                     Ok((entry, row.get::<_, String>(10)?))
                 },
             )?;
+            let Paged { data: mut sessions, has_next } = window.finish(sessions);
             for (entry, grant) in &mut sessions {
                 entry.addresses = list(
                     tx,
@@ -498,7 +570,10 @@ impl Store {
                 entry.addresses_truncated = entry.addresses.len() > usize::from(MAX_ROWS);
                 entry.addresses.truncate(usize::from(MAX_ROWS));
             }
-            Ok(sessions.into_iter().map(|(entry, _)| entry).collect())
+            Ok(Paged {
+                data: sessions.into_iter().map(|(entry, _)| entry).collect(),
+                has_next,
+            })
         })
     }
 
@@ -509,13 +584,25 @@ impl Store {
         exact: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleNas>, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_nas_page(auth, exact, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_nas_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        exact: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleNas>>, ConsoleError> {
+        self.console_read(auth, |tx, _| {
+            let (limit, offset) = window.sql()?;
             check_text(exact)?;
-            let mut entries = list(
+            let entries = list(
                 tx,
-                "SELECT id,enabled FROM nas_devices WHERE ?1 IS NULL OR id=?1 ORDER BY id LIMIT ?2",
-                params![exact, limit],
+                "SELECT id,enabled FROM nas_devices WHERE ?1 IS NULL OR id=?1
+                 ORDER BY id LIMIT ?2 OFFSET ?3",
+                params![exact, limit, offset],
                 |row| {
                     Ok(ConsoleNas {
                         id: row.get(0)?,
@@ -526,6 +613,10 @@ impl Store {
                     })
                 },
             )?;
+            let Paged {
+                data: mut entries,
+                has_next,
+            } = window.finish(entries);
             for entry in &mut entries {
                 entry.endpoints = list(
                     tx,
@@ -560,7 +651,10 @@ impl Store {
                     },
                 )?;
             }
-            Ok(entries)
+            Ok(Paged {
+                data: entries,
+                has_next,
+            })
         })
     }
 
@@ -572,8 +666,19 @@ impl Store {
         device: Option<&str>,
         limit: u16,
     ) -> Result<ConsoleEnrollment, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_enrollment_page(auth, device, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_enrollment_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        device: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<ConsoleEnrollment>, ConsoleError> {
+        self.console_read(auth, |tx, _| {
+            let (limit, offset) = window.sql()?;
             check_text(device)?;
             let certificates = list(
                 tx,
@@ -583,8 +688,8 @@ impl Store {
                         c.not_before,c.not_after,r.revoked_at
                  FROM certificates c LEFT JOIN certificate_revocations r ON r.cert_id=c.id
                  WHERE ?1 IS NULL OR c.device_id=?1
-                 ORDER BY c.not_before DESC,c.rowid DESC LIMIT ?2",
-                params![device, limit],
+                 ORDER BY c.not_before DESC,c.rowid DESC LIMIT ?2 OFFSET ?3",
+                params![device, limit, offset],
                 |row| {
                     Ok(ConsoleCertificate {
                         id: row.get(0)?,
@@ -602,8 +707,8 @@ impl Store {
                  FROM enrollment_invitations i
                  LEFT JOIN certificate_issuances s ON s.token_hash=i.token_hash
                  WHERE ?1 IS NULL OR i.device_id=?1
-                 ORDER BY i.created_at DESC,i.rowid DESC LIMIT ?2",
-                params![device, limit],
+                 ORDER BY i.created_at DESC,i.rowid DESC LIMIT ?2 OFFSET ?3",
+                params![device, limit, offset],
                 |row| {
                     Ok(ConsoleInvitation {
                         device_id: row.get(0)?,
@@ -614,9 +719,14 @@ impl Store {
                     })
                 },
             )?;
-            Ok(ConsoleEnrollment {
-                certificates,
-                invitations,
+            let certificates = window.finish(certificates);
+            let invitations = window.finish(invitations);
+            Ok(Paged {
+                has_next: certificates.has_next || invitations.has_next,
+                data: ConsoleEnrollment {
+                    certificates: certificates.data,
+                    invitations: invitations.data,
+                },
             })
         })
     }
@@ -628,8 +738,19 @@ impl Store {
         device: &str,
         limit: u16,
     ) -> Result<ConsolePolicy, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_policy_page(auth, device, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_policy_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        device: &str,
+        window: ConsolePage,
+    ) -> Result<Paged<ConsolePolicy>, ConsoleError> {
+        self.console_read(auth, |tx, _| {
+            let (limit, offset) = window.sql()?;
             check_text(Some(device))?;
             let (current, _) = checked_policy(tx, device)?;
             let history = list(
@@ -638,8 +759,8 @@ impl Store {
                  AND NOT EXISTS (SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
                      WHERE c.device_id=h.device_id AND g.policy_version=h.policy_version
                        AND g.vlan_id<>h.vlan_id)
-                 ORDER BY h.policy_version DESC LIMIT ?2",
-                params![device, limit],
+                 ORDER BY h.policy_version DESC LIMIT ?2 OFFSET ?3",
+                params![device, limit, offset],
                 |row| {
                     Ok(PolicySnapshot {
                         vlan: row.get(0)?,
@@ -647,7 +768,14 @@ impl Store {
                     })
                 },
             )?;
-            Ok(ConsolePolicy { current, history })
+            let history = window.finish(history);
+            Ok(Paged {
+                has_next: history.has_next,
+                data: ConsolePolicy {
+                    current,
+                    history: history.data,
+                },
+            })
         })
     }
 
@@ -658,9 +786,21 @@ impl Store {
         device: Option<&str>,
         limit: u16,
     ) -> Result<ConsoleEnforcement, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_enforcement_page(auth, device, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn console_enforcement_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        device: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<ConsoleEnforcement>, ConsoleError> {
+        self.console_read(auth, |tx, access| {
+            let (limit, offset) = window.sql()?;
             check_text(device)?;
+            let show_audit = access.allows(OperatorCapability::Audit);
             let revocations = list(
                 tx,
                 "SELECT c.device_id,CAST(c.rowid AS TEXT),r.actor,r.reason,r.revoked_at,o.queued_at,
@@ -669,23 +809,34 @@ impl Store {
                  FROM certificate_revocations r JOIN certificates c ON c.id=r.cert_id
                  LEFT JOIN revocation_outbox o ON o.cert_id=r.cert_id
                  WHERE ?1 IS NULL OR c.device_id=?1
-                 ORDER BY r.revoked_at DESC,c.rowid DESC LIMIT ?2",
-                params![device, limit],
+                 ORDER BY r.revoked_at DESC,c.rowid DESC LIMIT ?2 OFFSET ?3",
+                params![device, limit, offset],
                 |row| {
                     Ok(ConsoleRevocation {
                         device_id: row.get(0)?,
                         certificate_id: row.get(1)?,
-                        actor: row.get(2)?,
-                        reason: row.get(3)?,
+                        actor: if show_audit { row.get(2)? } else { String::new() },
+                        reason: if show_audit { row.get(3)? } else { String::new() },
                         revoked_at: row.get(4)?,
                         queued_at: row.get(5)?,
                         open_bindings: row.get(6)?,
                     })
                 },
             )?;
-            Ok(ConsoleEnforcement {
-                devices: audit(tx, Some("device_disabled"), device, None, limit)?,
-                revocations,
+            let mut devices = audit(tx, Some("device_disabled"), device, None, window, None)?;
+            if !show_audit {
+                for entry in &mut devices.data {
+                    entry.actor.clear();
+                    entry.reason.clear();
+                }
+            }
+            let revocations = window.finish(revocations);
+            Ok(Paged {
+                has_next: devices.has_next || revocations.has_next,
+                data: ConsoleEnforcement {
+                    devices: devices.data,
+                    revocations: revocations.data,
+                },
             })
         })
     }
@@ -698,11 +849,40 @@ impl Store {
         query: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleAudit>, ConsoleError> {
-        self.console_read(auth, |tx| {
-            check_limit(limit)?;
+        Ok(self
+            .console_audit_page(auth, action, query, ConsolePage::first(limit), None)?
+            .0
+            .data)
+    }
+
+    /// Freeze the upper audit row boundary for subsequent filtered pages.
+    pub fn console_audit_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        action: Option<&str>,
+        query: Option<&str>,
+        window: ConsolePage,
+        snapshot: Option<i64>,
+    ) -> Result<(Paged<Vec<ConsoleAudit>>, i64), ConsoleError> {
+        self.console_read(auth, |tx, access| {
+            if !access.allows(OperatorCapability::Audit) {
+                return Err(ConsoleError::Forbidden);
+            }
             check_text(action)?;
             check_text(query)?;
-            Ok(audit(tx, action, None, query, limit)?)
+            let high_water: i64 = tx.query_row(
+                "SELECT max(0,coalesce(max(id),0)) FROM audit_logs",
+                [],
+                |row| row.get(0),
+            )?;
+            let snapshot = snapshot.unwrap_or(high_water);
+            if !(0..=high_water).contains(&snapshot) {
+                return Err(ConsoleError::Invalid);
+            }
+            Ok((
+                audit(tx, action, None, query, window, Some(snapshot))?,
+                snapshot,
+            ))
         })
     }
 }
@@ -764,6 +944,96 @@ mod tests {
                  (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
         )?;
         Ok(Store(db))
+    }
+
+    #[test]
+    fn console_pages_bound_rows_and_keep_filtered_audit_stable_after_insert() {
+        let store = fixture().unwrap();
+        let first = ConsolePage {
+            limit: 1,
+            offset: 0,
+        };
+        let second = ConsolePage {
+            limit: 1,
+            offset: 1,
+        };
+        let devices = store
+            .console_devices_page(&VIEWER, Some("LAB-"), None, first)
+            .unwrap();
+        assert!(devices.has_next);
+        assert_eq!(devices.data[0].id, "lab-a");
+        let devices = store
+            .console_devices_page(&VIEWER, Some("LAB-"), None, second)
+            .unwrap();
+        assert!(devices.has_next);
+        assert_eq!(devices.data[0].id, "lab-b");
+        assert_eq!(
+            store
+                .console_sessions_page(&VIEWER, ConsoleSessionFilter::default(), second)
+                .unwrap()
+                .data[0]
+                .trace_id,
+            11
+        );
+        assert_eq!(
+            store.console_nas_page(&VIEWER, None, second).unwrap().data[0].id,
+            "other"
+        );
+        let credentials = store
+            .console_enrollment_page(&VIEWER, None, second)
+            .unwrap();
+        assert!(!credentials.has_next);
+        assert_eq!(credentials.data.certificates[0].device_id, "lab-a");
+        assert!(credentials.data.invitations.is_empty());
+        assert!(matches!(
+            store.console_devices_page(
+                &VIEWER,
+                None,
+                None,
+                ConsolePage {
+                    limit: 1,
+                    offset: u64::MAX
+                }
+            ),
+            Err(ConsoleError::Invalid)
+        ));
+
+        let insert = |action, target| {
+            store
+                .0
+                .execute(
+                    "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+                 VALUES ('operator',?1,?2,'policy change',1)",
+                    params![action, target],
+                )
+                .unwrap();
+        };
+        insert("policy_set", "fixture-older");
+        insert("operator_created", "fixture-irrelevant");
+        insert("policy_set", "fixture-newer");
+        let (page, snapshot) = store
+            .console_audit_page(&VIEWER, Some("policy_set"), Some("fixture"), first, None)
+            .unwrap();
+        assert!(page.has_next);
+        assert_eq!(page.data[0].target_id, "fixture-newer");
+        insert("policy_set", "fixture-latest");
+        let (page, anchor) = store
+            .console_audit_page(
+                &VIEWER,
+                Some("policy_set"),
+                Some("fixture"),
+                second,
+                Some(snapshot),
+            )
+            .unwrap();
+        assert_eq!(anchor, snapshot);
+        assert!(!page.has_next);
+        assert_eq!(page.data[0].target_id, "fixture-older");
+        let (page, latest) = store
+            .console_audit_page(&VIEWER, Some("policy_set"), Some("fixture"), first, None)
+            .unwrap();
+        assert!(latest > snapshot);
+        assert_eq!(page.data[0].target_id, "fixture-latest");
     }
 
     #[test]

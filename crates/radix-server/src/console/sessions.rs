@@ -1,6 +1,8 @@
 //! Bounded, process-local sessions tied to the origin and any verified client certificate.
 use super::{Action, Page};
-use radix_store::{ConsoleOperator, OperatorAccount, OperatorAuth};
+use radix_store::{
+    ConsoleOperator, ConsoleRole, OperatorAccess, OperatorAccount, OperatorAuth, OperatorLevel,
+};
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -44,6 +46,7 @@ pub(super) struct Peer {
 pub(super) struct Identity {
     credential: Credential,
     pub(super) operator: ConsoleOperator,
+    pub(super) access: OperatorAccess,
 }
 
 #[derive(Clone)]
@@ -54,9 +57,14 @@ enum Credential {
 
 impl Identity {
     pub(super) fn legacy(token: Zeroizing<[u8; 32]>, operator: ConsoleOperator) -> Self {
+        let level = match operator.role {
+            ConsoleRole::Admin => OperatorLevel::Admin,
+            ConsoleRole::Viewer => OperatorLevel::Viewer,
+        };
         Self {
             credential: Credential::Token(token),
             operator,
+            access: OperatorAccess::standard(level),
         }
     }
 
@@ -67,6 +75,7 @@ impl Identity {
                 id: account.id,
                 role: account.role,
             },
+            access: account.access,
         }
     }
 

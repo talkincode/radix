@@ -1,5 +1,8 @@
 //! Trusted browser principals, local account management and credential persistence.
-use crate::{ConsoleError, ConsoleOperator, ConsoleRole, Store, administrator_as};
+use crate::{
+    ConsoleError, ConsolePage, ConsoleRole, OperatorAccess, OperatorLevel, Paged, Store,
+    administrator_as,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -7,7 +10,7 @@ type Result<T> = std::result::Result<T, ConsoleError>;
 
 const MAX_PASSKEYS: usize = 8;
 const ACCOUNT_FIELDS: &str = "l.id,b.username,l.role='admin',l.enabled,b.revision,
-                             b.user_handle,b.must_change_password";
+                             b.user_handle,b.must_change_password,b.access_level,b.capabilities";
 const ACCOUNT_JOIN: &str = "FROM browser_operators b JOIN local_operators l ON l.id=b.operator_id";
 
 /// Trusted caller proof. The Browser variant must only be constructed after
@@ -29,6 +32,7 @@ pub struct OperatorAccount {
     pub id: String,
     pub username: String,
     pub role: ConsoleRole,
+    pub access: OperatorAccess,
     pub enabled: bool,
     pub revision: i64,
     pub user_handle: [u8; 16],
@@ -74,42 +78,62 @@ fn role(admin: bool) -> ConsoleRole {
     }
 }
 
+pub(crate) struct ResolvedOperator {
+    pub(crate) id: String,
+    pub(crate) role: ConsoleRole,
+    pub(crate) access: OperatorAccess,
+}
+
 pub(crate) fn resolve_operator(
     db: &Connection,
     auth: OperatorAuth<'_>,
-) -> rusqlite::Result<Option<ConsoleOperator>> {
-    let convert = |row: &Row<'_>| {
-        Ok(ConsoleOperator {
-            id: row.get(0)?,
-            role: role(row.get(1)?),
-        })
-    };
+) -> rusqlite::Result<Option<ResolvedOperator>> {
     match auth {
         OperatorAuth::Token(token) => db
             .query_row(
                 "SELECT id,role='admin' FROM local_operators
                  WHERE token_hash=?1 AND enabled=1",
                 [&Sha256::digest(token)[..]],
-                convert,
+                |row| {
+                    let role = role(row.get(1)?);
+                    Ok(ResolvedOperator {
+                        id: row.get(0)?,
+                        role,
+                        access: OperatorAccess::standard(role.into()),
+                    })
+                },
             )
             .optional(),
         OperatorAuth::Browser { id, revision } => db
             .query_row(
-                "SELECT l.id,l.role='admin' FROM local_operators l
+                "SELECT l.id,l.role='admin',b.access_level,b.capabilities FROM local_operators l
                  JOIN browser_operators b ON b.operator_id=l.id
                  WHERE l.id=?1 AND l.enabled=1 AND b.revision=?2 AND b.must_change_password=0",
                 params![id, revision],
-                convert,
+                |row| {
+                    let role = role(row.get(1)?);
+                    Ok(ResolvedOperator {
+                        id: row.get(0)?,
+                        role,
+                        access: OperatorAccess::from_storage(
+                            &row.get::<_, String>(2)?,
+                            row.get(3)?,
+                            role,
+                        )?,
+                    })
+                },
             )
             .optional(),
     }
 }
 
 fn account_row(row: &Row<'_>) -> rusqlite::Result<OperatorAccount> {
+    let role = role(row.get(2)?);
     Ok(OperatorAccount {
         id: row.get(0)?,
         username: row.get(1)?,
-        role: role(row.get(2)?),
+        role,
+        access: OperatorAccess::from_storage(&row.get::<_, String>(7)?, row.get(8)?, role)?,
         enabled: row.get(3)?,
         revision: row.get(4)?,
         user_handle: row.get(5)?,
@@ -189,12 +213,30 @@ fn audit(
     )?)
 }
 
+fn access_reason(access: OperatorAccess, enabled: bool) -> String {
+    let capabilities = access
+        .capabilities()
+        .map(|capability| capability.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} {} ({})",
+        access.level().as_str(),
+        if enabled { "enabled" } else { "disabled" },
+        if capabilities.is_empty() {
+            "no assigned capabilities"
+        } else {
+            &capabilities
+        },
+    )
+}
+
 fn insert_account(
     tx: &Transaction<'_>,
     username: &str,
     password_hash: &str,
     user_handle: [u8; 16],
-    role: ConsoleRole,
+    access: OperatorAccess,
     must_change_password: bool,
 ) -> Result<OperatorAccount> {
     let username = normalize_operator_username(username).ok_or(ConsoleError::Invalid)?;
@@ -205,15 +247,24 @@ fn insert_account(
     let inserted = tx.execute(
         "INSERT INTO local_operators(id,token_hash,role,enabled)
          VALUES (?1,randomblob(32),?2,1) ON CONFLICT(id) DO NOTHING",
-        params![id, role.as_str()],
+        params![id, access.level().legacy_role().as_str()],
     )?;
     if inserted != 1 {
         return Err(ConsoleError::Conflict);
     }
     let inserted = tx.execute(
-        "INSERT INTO browser_operators(operator_id,username,password_hash,user_handle,must_change_password)
-         VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-        params![id, username, password_hash, &user_handle[..], must_change_password],
+        "INSERT INTO browser_operators(operator_id,username,password_hash,user_handle,
+                                       must_change_password,access_level,capabilities)
+         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
+        params![
+            id,
+            username,
+            password_hash,
+            &user_handle[..],
+            must_change_password,
+            access.level().as_str(),
+            access.mask()
+        ],
     )?;
     if inserted != 1 {
         return Err(ConsoleError::Conflict);
@@ -224,7 +275,7 @@ fn insert_account(
 fn has_enabled_admin(db: &Connection) -> rusqlite::Result<bool> {
     db.prepare(
         "SELECT 1 FROM local_operators l JOIN browser_operators b ON b.operator_id=l.id
-         WHERE l.enabled=1 AND l.role='admin' LIMIT 1",
+         WHERE l.enabled=1 AND l.role='admin' AND b.access_level='admin' LIMIT 1",
     )?
     .exists([])
 }
@@ -281,7 +332,7 @@ impl Store {
                 |row| {
                     Ok(OperatorLogin {
                         account: account_row(row)?,
-                        password_hash: row.get(7)?,
+                        password_hash: row.get(9)?,
                     })
                 },
             )
@@ -302,21 +353,29 @@ impl Store {
         auth: OperatorAuth<'_>,
         limit: u16,
     ) -> Result<Vec<OperatorAccount>> {
+        Ok(self
+            .list_operators_page(auth, ConsolePage::first(limit))?
+            .data)
+    }
+
+    pub fn list_operators_page(
+        &self,
+        auth: OperatorAuth<'_>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<OperatorAccount>>> {
         let tx = self.0.unchecked_transaction()?;
         administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
-        if !(1..=100).contains(&limit) {
-            return Err(ConsoleError::Invalid);
-        }
-        let rows = {
+        let (limit, offset) = window.sql()?;
+        let rows: Vec<_> = {
             let mut statement = tx.prepare(&format!(
-                "SELECT {ACCOUNT_FIELDS} {ACCOUNT_JOIN} ORDER BY b.username LIMIT ?1"
+                "SELECT {ACCOUNT_FIELDS} {ACCOUNT_JOIN} ORDER BY b.username LIMIT ?1 OFFSET ?2"
             ))?;
             statement
-                .query_map([limit], account_row)?
+                .query_map(params![limit, offset], account_row)?
                 .collect::<rusqlite::Result<_>>()?
         };
         tx.commit()?;
-        Ok(rows)
+        Ok(window.finish(rows))
     }
 
     /// Read the current target of an administrator's password reset.
@@ -353,7 +412,7 @@ impl Store {
             username,
             password_hash,
             user_handle,
-            ConsoleRole::Admin,
+            OperatorAccess::standard(OperatorLevel::Admin),
             false,
         )?;
         audit(
@@ -381,7 +440,7 @@ impl Store {
         let id: String = tx
             .query_row(
                 "SELECT l.id FROM local_operators l JOIN browser_operators b ON b.operator_id=l.id
-             WHERE b.username=?1 AND l.role='admin'",
+             WHERE b.username=?1 AND l.role='admin' AND b.access_level='admin'",
                 [username],
                 |row| row.get(0),
             )
@@ -409,15 +468,38 @@ impl Store {
         user_handle: [u8; 16],
         role: ConsoleRole,
     ) -> Result<OperatorAccount> {
+        self.create_operator_with_access(
+            auth,
+            username,
+            password_hash,
+            user_handle,
+            OperatorAccess::standard(role.into()),
+        )
+    }
+
+    pub fn create_operator_with_access(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        username: &str,
+        password_hash: &str,
+        user_handle: [u8; 16],
+        access: OperatorAccess,
+    ) -> Result<OperatorAccount> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actor = administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
-        if role == ConsoleRole::Viewer && !has_enabled_admin(&tx)? {
+        if access.level() != OperatorLevel::Admin && !has_enabled_admin(&tx)? {
             return Err(ConsoleError::Conflict);
         }
-        let current = insert_account(&tx, username, password_hash, user_handle, role, true)?;
-        audit(&tx, &actor, "operator_created", &current.id, role.as_str())?;
+        let current = insert_account(&tx, username, password_hash, user_handle, access, true)?;
+        audit(
+            &tx,
+            &actor,
+            "operator_created",
+            &current.id,
+            &access_reason(access, true),
+        )?;
         tx.commit()?;
         Ok(current)
     }
@@ -428,6 +510,23 @@ impl Store {
         id: &str,
         expected_revision: i64,
         role: ConsoleRole,
+        enabled: bool,
+    ) -> Result<OperatorAccount> {
+        self.set_operator_access_profile(
+            auth,
+            id,
+            expected_revision,
+            OperatorAccess::standard(role.into()),
+            enabled,
+        )
+    }
+
+    pub fn set_operator_access_profile(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        id: &str,
+        expected_revision: i64,
+        access: OperatorAccess,
         enabled: bool,
     ) -> Result<OperatorAccount> {
         let tx = self
@@ -441,26 +540,28 @@ impl Store {
         if previous.revision != expected_revision {
             return Err(ConsoleError::Conflict);
         }
-        if previous.role == role && previous.enabled == enabled {
+        if previous.access == access && previous.enabled == enabled {
             return Ok(previous);
         }
         exactly_one(tx.execute(
             "UPDATE local_operators SET role=?1,enabled=?2 WHERE id=?3",
-            params![role.as_str(), enabled, id],
+            params![access.level().legacy_role().as_str(), enabled, id],
+        )?)?;
+        exactly_one(tx.execute(
+            "UPDATE browser_operators SET access_level=?1,capabilities=?2,revision=revision+1
+             WHERE operator_id=?3",
+            params![access.level().as_str(), access.mask(), id],
         )?)?;
         if !has_enabled_admin(&tx)? {
             return Err(ConsoleError::Conflict);
         }
-        exactly_one(tx.execute(
-            "UPDATE browser_operators SET revision=revision+1 WHERE operator_id=?1",
-            [id],
-        )?)?;
-        let reason = format!(
-            "{} {}",
-            role.as_str(),
-            if enabled { "enabled" } else { "disabled" }
-        );
-        audit(&tx, &actor, "operator_access_changed", id, &reason)?;
+        audit(
+            &tx,
+            &actor,
+            "operator_access_changed",
+            id,
+            &access_reason(access, enabled),
+        )?;
         let current = account(&tx, id)?;
         tx.commit()?;
         Ok(current)
@@ -664,6 +765,7 @@ mod tests {
         crate::migrate_v6(&mut db).unwrap();
         crate::migrate_v7(&mut db).unwrap();
         crate::migrate_v8(&mut db).unwrap();
+        crate::migrate_v9(&mut db).unwrap();
         db.execute(
             "INSERT INTO local_operators VALUES ('legacy',?1,'admin',1)",
             [&Sha256::digest(LEGACY)[..]],
@@ -873,5 +975,164 @@ mod tests {
             Err(ConsoleError::Forbidden)
         );
         assert!(store.operator_passkeys(&admin.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn permissions_are_independent_and_failed_changes_keep_the_live_profile() {
+        use crate::OperatorCapability::{
+            Audit, ChangePolicy, Diagnostics, IssueInvitation, RevokeDevice,
+        };
+
+        let mut store = fixture();
+        let admin = store.bootstrap_operator("admin", HASH, [1; 16]).unwrap();
+        assert_eq!(
+            OperatorAccess::new(OperatorLevel::Viewer, &[RevokeDevice]),
+            Err(ConsoleError::Invalid)
+        );
+        let profile = OperatorAccess::new(OperatorLevel::Operator, &[ChangePolicy]).unwrap();
+        let operator = store
+            .create_operator_with_access(proof(&admin), "operator", HASH, [2; 16], profile)
+            .unwrap();
+        let operator = store
+            .change_operator_password(proof(&operator), OTHER_HASH)
+            .unwrap();
+        assert_eq!(operator.access, profile);
+        assert_eq!(operator.role, ConsoleRole::Viewer);
+        assert!(
+            store
+                .console_devices(proof(&operator), None, None, 10)
+                .is_ok()
+        );
+        assert!(
+            store
+                .console_overview(proof(&operator), 10)
+                .unwrap()
+                .audit
+                .is_empty()
+        );
+        assert!(matches!(
+            store.console_audit(proof(&operator), None, None, 10),
+            Err(ConsoleError::Forbidden)
+        ));
+        assert_eq!(
+            store.list_operators(proof(&operator), 10),
+            Err(ConsoleError::Forbidden)
+        );
+        let filter = "192.0.2.1".parse().unwrap();
+        assert!(matches!(
+            store.audit_search_as(proof(&operator), filter, 10),
+            Err(crate::AuditError::Forbidden)
+        ));
+        store
+            .change_policy_as(proof(&operator), "device", 1, PolicyAction::Set(20))
+            .unwrap();
+        assert_eq!(
+            store.invite_as(proof(&operator), "device", &[9; 32], &[8; 32], 60),
+            Err(crate::EnrollmentError::Forbidden)
+        );
+        assert_eq!(
+            store.revoke_device_as(proof(&operator), "device", crate::RevocationReason::Lost),
+            Err(crate::RevokeError::Forbidden)
+        );
+
+        let profile = OperatorAccess::new(
+            OperatorLevel::Operator,
+            &[Diagnostics, IssueInvitation, RevokeDevice],
+        )
+        .unwrap();
+        store
+            .0
+            .execute_batch(
+                "CREATE TRIGGER block_access BEFORE INSERT ON audit_logs
+             WHEN NEW.action='operator_access_changed' BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            store.set_operator_access_profile(
+                proof(&admin),
+                &operator.id,
+                operator.revision,
+                profile,
+                true
+            ),
+            Err(ConsoleError::Storage)
+        );
+        assert_eq!(store.operator_account(proof(&operator)).unwrap(), operator);
+        store.0.execute_batch("DROP TRIGGER block_access").unwrap();
+
+        let previous = operator;
+        let operator = store
+            .set_operator_access_profile(
+                proof(&admin),
+                &previous.id,
+                previous.revision,
+                profile,
+                true,
+            )
+            .unwrap();
+        assert_eq!(operator.revision, previous.revision + 1);
+        assert_eq!(
+            store.operator_account(proof(&previous)),
+            Err(ConsoleError::Forbidden)
+        );
+        assert_eq!(
+            store.set_operator_access_profile(
+                proof(&admin),
+                &previous.id,
+                previous.revision,
+                profile,
+                true
+            ),
+            Err(ConsoleError::Conflict)
+        );
+        assert_eq!(
+            store.change_policy_as(proof(&operator), "device", 2, PolicyAction::Set(30)),
+            Err(crate::PolicyError::Forbidden)
+        );
+        assert!(store.audit_search_as(proof(&operator), filter, 10).is_ok());
+        store
+            .invite_as(proof(&operator), "device", &[9; 32], &[8; 32], 60)
+            .unwrap();
+        store
+            .revoke_device_as(proof(&operator), "device", crate::RevocationReason::Lost)
+            .unwrap();
+        let evidence = store
+            .console_enforcement(proof(&operator), Some("device"), 10)
+            .unwrap();
+        assert_eq!(evidence.devices[0].target_id, "device");
+        assert!(evidence.devices[0].actor.is_empty() && evidence.devices[0].reason.is_empty());
+        let evidence = store
+            .console_enforcement(proof(&admin), Some("device"), 10)
+            .unwrap();
+        assert_eq!(evidence.devices[0].actor, operator.id);
+        assert_eq!(evidence.devices[0].reason, "lost");
+
+        let viewer_profile = OperatorAccess::new(OperatorLevel::Viewer, &[Audit]).unwrap();
+        let viewer = store
+            .set_operator_access_profile(
+                proof(&admin),
+                &operator.id,
+                operator.revision,
+                viewer_profile,
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.audit_search_as(proof(&viewer), filter, 10),
+            Err(crate::AuditError::Forbidden)
+        ));
+        assert!(
+            !store
+                .console_audit(proof(&viewer), None, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .console_overview(proof(&viewer), 10)
+                .unwrap()
+                .audit
+                .is_empty()
+        );
     }
 }

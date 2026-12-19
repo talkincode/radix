@@ -3,7 +3,7 @@ use super::ui::{Actor, Chrome, Locale, Preferences, Tone, csrf_field, escape, la
 use super::{BackTarget, Page};
 use radix_store::{
     AuditEvent, ConsoleAudit, ConsoleDevice, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas,
-    ConsoleOverview, ConsolePolicy, ConsoleSession, RevocationReason,
+    ConsoleOverview, ConsolePolicy, ConsoleSession, OperatorCapability, RevocationReason,
 };
 use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
@@ -23,12 +23,16 @@ pub(super) struct Filters<'a> {
     pub(super) transport: Option<&'a str>,
     pub(super) action: Option<&'a str>,
     pub(super) limit: Option<u16>,
+    pub(super) page: Option<u32>,
+    pub(super) snapshot: Option<i64>,
 }
 
 impl Filters<'_> {
     pub(super) fn href(&self, page: Page, extra: &[(&str, &str)]) -> String {
         let session = self.session.map(|id| id.to_string());
         let limit = self.limit.map(|limit| limit.to_string());
+        let number = self.page.map(|number| number.to_string());
+        let snapshot = self.snapshot.map(|snapshot| snapshot.to_string());
         let fields = [
             ("device", self.device),
             ("session", session.as_deref()),
@@ -38,6 +42,8 @@ impl Filters<'_> {
             ("transport", self.transport),
             ("action", self.action),
             ("limit", limit.as_deref()),
+            ("page", number.as_deref()),
+            ("snapshot", snapshot.as_deref()),
         ];
         let mut entries: Vec<_> = fields
             .into_iter()
@@ -46,6 +52,55 @@ impl Filters<'_> {
             .collect();
         entries.extend_from_slice(extra);
         url(page, &entries)
+    }
+}
+
+pub(super) struct Pagination {
+    pub(super) number: u32,
+    pub(super) previous: Option<String>,
+    pub(super) next: Option<String>,
+}
+
+impl Pagination {
+    fn render(&self, locale: Locale, post: bool) -> String {
+        if self.previous.is_none() && self.next.is_none() {
+            return String::new();
+        }
+        let control = |target: Option<&str>, direction: &str, number: u32, label: &str| {
+            let label = escape(locale.text(label));
+            match target {
+                None => format!(
+                    r#"<span class="rx-button rx-page-unavailable" aria-disabled="true">{label}</span>"#
+                ),
+                Some(_) if post => format!(
+                    r#"<button type="submit" class="rx-button" name="page" value="{number}" data-page-direction="{direction}">{label}</button>"#,
+                ),
+                Some(href) => format!(
+                    r#"<a class="rx-button" href="{}" rel="{direction}">{label}</a>"#,
+                    escape(href)
+                ),
+            }
+        };
+        let previous = control(
+            self.previous.as_deref(),
+            "prev",
+            self.number.saturating_sub(1),
+            "Previous",
+        );
+        let next = control(
+            self.next.as_deref(),
+            "next",
+            self.number.saturating_add(1),
+            "Next",
+        );
+        let page = match locale {
+            Locale::En => format!("Page {}", self.number),
+            Locale::Zh => format!("第 {} 页", self.number),
+        };
+        format!(
+            r#"<nav class="rx-pagination" aria-label="{}">{previous}<span class="rx-page-index" aria-current="page">{page}</span>{next}</nav>"#,
+            locale.text("Result pages"),
+        )
     }
 }
 
@@ -62,6 +117,7 @@ pub(super) struct Context<'a> {
     pub(super) preferences: Preferences,
     pub(super) managed_accounts: bool,
     pub(super) back: Option<&'a BackTarget>,
+    pub(super) pagination: Option<&'a Pagination>,
 }
 
 impl Context<'_> {
@@ -69,16 +125,36 @@ impl Context<'_> {
         self.filters.limit.unwrap_or(super::DEFAULT_LIMIT)
     }
 
-    fn admin(&self) -> bool {
-        self.actor.role == "admin"
+    fn allows(&self, capability: OperatorCapability) -> bool {
+        self.actor.access.allows(capability)
     }
 
     fn csrf(&self) -> String {
         csrf_field(self.actor.csrf)
     }
 
+    fn limit_field(&self) -> String {
+        self.filters
+            .limit
+            .map_or_else(String::new, |limit| hidden("limit", &limit.to_string()))
+    }
+
+    fn pager(&self) -> String {
+        self.pagination.map_or_else(String::new, |page| {
+            page.render(self.preferences.locale, false)
+        })
+    }
+
     fn drill_to(&self, source: Page, page: Page, selector: (&str, &str)) -> String {
         if source == page {
+            if matches!(page, Page::Network | Page::Enforcement) && self.filters.page.is_some() {
+                let source_href = self.filters.href(source, &[]);
+                let filters = Filters {
+                    page: None,
+                    ..self.filters
+                };
+                return filters.href(page, &[selector, ("back", &source_href)]);
+            }
             return self.filters.href(page, &[selector]);
         }
         let href = self.filters.href(source, &[]);
@@ -107,11 +183,8 @@ impl Context<'_> {
             return None;
         }
         if let Some(back) = self.back
-            && match back.page {
-                Page::Operators => self.managed_accounts && self.admin(),
-                Page::Account => self.managed_accounts,
-                _ => true,
-            }
+            && back.page.allows(self.actor.access)
+            && (self.managed_accounts || !matches!(back.page, Page::Operators | Page::Account))
         {
             let href = back.href();
             if href != self.filters.href(page, &[]) {
@@ -137,6 +210,7 @@ impl Context<'_> {
                 ) =>
             {
                 filters.limit = None;
+                filters.page = None;
                 page
             }
             Page::Operators | Page::Account => {
@@ -272,10 +346,13 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         Page::Audit => ("Audit", "Recorded operator actions and their outcomes."),
         Page::System => ("System", "Loaded listeners, TLS policy and host recovery."),
         Page::Operators => (
-            "Operators",
+            "Operator management",
             "Manage console operator accounts and their permissions.",
         ),
-        Page::Account => ("Account", "Manage your password and registered passkeys."),
+        Page::Account => (
+            "My operator account",
+            "Review your access and manage your sign-in credentials.",
+        ),
     };
 
     let restricted =
@@ -301,7 +378,7 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     }
     let passkey_script = matches!(&data, PageData::Account { passkeys_enabled: true, account, .. } if !account.must_change_password);
     body.push_str(&match data {
-        PageData::Overview(overview) => operations::overview(overview, locale),
+        PageData::Overview(overview) => operations::overview(overview, context),
         PageData::Devices { rows, selected } => {
             inventory::devices(&rows, selected.as_ref(), context)
         }
@@ -341,7 +418,7 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         Actor {
             id: context.actor.id,
             display_name: context.actor.display_name,
-            role: context.actor.role,
+            access: context.actor.access,
             csrf: context.actor.csrf,
         },
         locale.text(title),
@@ -459,8 +536,8 @@ pub(super) fn back_link(page: Page, href: &str, locale: Locale) -> String {
         Page::Diagnostics => "Back to diagnostics",
         Page::Audit => "Back to audit",
         Page::System => "Back to system",
-        Page::Operators => "Back to operators",
-        Page::Account => "Back to account",
+        Page::Operators => "Back to operator management",
+        Page::Account => "Back to my operator account",
     });
     format!(
         r#"<a class="rx-button rx-quiet rx-back" href="{}"><span aria-hidden="true">←</span>{}</a>"#,
@@ -546,7 +623,7 @@ fn timestamp(locale: Locale, seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use radix_store::{ConsoleRole, OperatorAccount};
+    use radix_store::{ConsoleRole, OperatorAccess, OperatorAccount, OperatorLevel};
 
     #[test]
     fn timestamps_and_links_keep_exact_values() {
@@ -561,12 +638,30 @@ mod tests {
         );
     }
 
-    fn chinese_context<'a>(role: &'a str) -> Context<'a> {
+    #[test]
+    fn pager_uses_safe_links_or_post_buttons_and_marks_last_page() {
+        let page = Pagination {
+            number: 2,
+            previous: Some("/console/audit?limit=1&page=1&snapshot=5".into()),
+            next: None,
+        };
+        let links = page.render(Locale::Zh, false);
+        assert!(links.contains("第 2 页"));
+        assert!(
+            links.contains(r#"href="/console/audit?limit=1&amp;page=1&amp;snapshot=5" rel="prev""#)
+        );
+        assert!(!links.contains(r#"rel="next""#));
+        let buttons = page.render(Locale::En, true);
+        assert!(buttons.contains(r#"name="page" value="1" data-page-direction="prev""#));
+        assert!(!buttons.contains("href="));
+    }
+
+    fn chinese_context(access: OperatorAccess) -> Context<'static> {
         Context {
             actor: Actor {
                 id: "browser/alice",
                 display_name: Some("alice"),
-                role,
+                access,
                 csrf: "csrf",
             },
             filters: Filters::default(),
@@ -578,6 +673,7 @@ mod tests {
             },
             managed_accounts: true,
             back: None,
+            pagination: None,
         }
     }
 
@@ -598,13 +694,16 @@ mod tests {
                 }],
                 selected: None,
             },
-            &chinese_context("viewer"),
+            &chinese_context(OperatorAccess::default()),
         );
         assert!(html.contains(r#"<html lang="zh-CN" data-theme="light">"#));
         assert!(html.contains("设备清单"));
         assert!(html.contains("Devices&lt;&amp;&gt;"));
         assert!(html.contains("/console/devices?device=Devices%3C%26%3E"));
         assert!(html.contains("<code>alice</code>"));
+        assert!(html.contains("我的操作员账户"));
+        assert!(!html.contains(r#"href="/console/diagnostics""#));
+        assert!(!html.contains(r#"href="/console/audit""#));
         assert!(!html.contains(r#"href="/console/operators""#));
     }
 
@@ -617,6 +716,7 @@ mod tests {
                     id: "browser/alice".to_owned(),
                     username: "alice".to_owned(),
                     role: ConsoleRole::Admin,
+                    access: OperatorAccess::standard(OperatorLevel::Admin),
                     enabled: true,
                     revision: 1,
                     user_handle: [0; 16],
@@ -625,7 +725,7 @@ mod tests {
                 passkeys: vec![],
                 passkeys_enabled: true,
             },
-            &chinese_context("admin"),
+            &chinese_context(OperatorAccess::standard(OperatorLevel::Admin)),
         );
         assert!(html.contains("请修改临时密码"));
         assert!(html.contains(r#"action="/console/account/password""#));

@@ -1,5 +1,5 @@
 //! Device VLAN changes and rollback share a transaction with their audit record.
-use crate::{PolicySnapshot, Store};
+use crate::{OperatorCapability, PolicySnapshot, Store, operator_with_capability};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +70,29 @@ pub(crate) fn checked_policy(
     .ok_or(PolicyError::Conflict)
 }
 
+fn target_vlan(
+    tx: &Transaction<'_>,
+    device: &str,
+    expected_version: i64,
+    action: PolicyAction,
+) -> Result<u16, PolicyError> {
+    match action {
+        PolicyAction::Set(vlan @ 1..=4094) => Ok(vlan),
+        PolicyAction::Rollback(source) if (1..expected_version).contains(&source) => tx
+            .query_row(
+                "SELECT h.vlan_id FROM policy_history h
+                 WHERE h.device_id=?1 AND h.policy_version=?2 AND NOT EXISTS (
+                    SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
+                    WHERE c.device_id=?1 AND g.policy_version=?2 AND g.vlan_id<>h.vlan_id)",
+                params![device, source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PolicyError::Conflict),
+        _ => Err(PolicyError::Invalid),
+    }
+}
+
 impl Store {
     /// Read the configured policy by exact device ID in the same snapshot as
     /// the operator check. Neither a grant nor an address observation is needed.
@@ -96,6 +119,27 @@ impl Store {
         let (policy, _) = checked_policy(&tx, device)?;
         tx.commit()?;
         Ok(policy)
+    }
+
+    /// Preview a change against one exact current version and, for a rollback,
+    /// one exact historical version, regardless of the displayed history page.
+    pub fn preview_policy_change_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        expected_version: i64,
+        action: PolicyAction,
+    ) -> Result<(PolicySnapshot, u16), PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        operator_with_capability(&tx, auth, OperatorCapability::ChangePolicy)?
+            .ok_or(PolicyError::Forbidden)?;
+        let (current, _) = checked_policy(&tx, device)?;
+        if current.version != expected_version {
+            return Err(PolicyError::Conflict);
+        }
+        let vlan = target_vlan(&tx, device, expected_version, action)?;
+        tx.commit()?;
+        Ok((current, vlan))
     }
 
     /// Change an active device's policy only if the administrator's version
@@ -126,7 +170,8 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actor = crate::administrator_as(&tx, auth)?.ok_or(PolicyError::Forbidden)?;
+        let actor = operator_with_capability(&tx, auth, OperatorCapability::ChangePolicy)?
+            .ok_or(PolicyError::Forbidden)?;
         if expected_version <= 0 {
             return Err(PolicyError::Invalid);
         }
@@ -139,29 +184,13 @@ impl Store {
             return Err(PolicyError::Conflict);
         }
 
-        let (vlan, event, reason) = match action {
-            PolicyAction::Set(vlan @ 1..=4094) => {
-                (vlan, "policy_set", format!("version={version}"))
-            }
-            PolicyAction::Rollback(source) if (1..expected_version).contains(&source) => {
-                let vlan = tx
-                    .query_row(
-                        "SELECT h.vlan_id FROM policy_history h
-                         WHERE h.device_id=?1 AND h.policy_version=?2 AND NOT EXISTS (
-                            SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
-                            WHERE c.device_id=?1 AND g.policy_version=?2 AND g.vlan_id<>h.vlan_id)",
-                        params![device, source],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(PolicyError::Conflict)?;
-                (
-                    vlan,
-                    "policy_rolled_back",
-                    format!("version={version},restored_from={source}"),
-                )
-            }
-            _ => return Err(PolicyError::Invalid),
+        let vlan = target_vlan(&tx, device, expected_version, action)?;
+        let (event, reason) = match action {
+            PolicyAction::Set(_) => ("policy_set", format!("version={version}")),
+            PolicyAction::Rollback(source) => (
+                "policy_rolled_back",
+                format!("version={version},restored_from={source}"),
+            ),
         };
         if !recorded {
             remember(&tx, device, current)?;

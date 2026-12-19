@@ -1,5 +1,5 @@
 //! Local revocation commits the denial and queues work for later enforcement.
-use crate::Store;
+use crate::{OperatorCapability, Store, operator_with_capability};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,8 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actor = crate::administrator_as(&tx, auth)?.ok_or(RevokeError::Forbidden)?;
+        let actor = operator_with_capability(&tx, auth, OperatorCapability::RevokeDevice)?
+            .ok_or(RevokeError::Forbidden)?;
         let (active, pending): (bool, usize) = tx
             .query_row(
                 "SELECT d.status='active', (

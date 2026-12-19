@@ -15,8 +15,8 @@ import sqlite3
 path = Path("radix.db").resolve(strict=True)
 with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
     db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("PRAGMA user_version").fetchone() != (9,):
-        raise SystemExit("Expected schema v9")
+    if db.execute("PRAGMA user_version").fetchone() != (10,):
+        raise SystemExit("Expected schema v10")
     db.execute("INSERT INTO users VALUES ('lab-owner','lab-owner','active')")
     db.execute("INSERT INTO devices VALUES ('lab-a','lab-owner','active')")
     db.execute("INSERT INTO device_policies VALUES ('lab-a',10,1)")

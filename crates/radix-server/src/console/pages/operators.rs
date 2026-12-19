@@ -1,8 +1,80 @@
 use super::*;
-use crate::console::ui::passkey_status_attributes;
-use radix_store::{OperatorAccount, OperatorPasskey};
+use crate::console::ui::{level_label, passkey_status_attributes};
+use radix_store::{OperatorAccess, OperatorAccount, OperatorLevel, OperatorPasskey};
 
-const ROLES: &[(&str, &str)] = &[("viewer", "Viewer"), ("admin", "Admin")];
+fn capability_label(capability: OperatorCapability) -> &'static str {
+    match capability {
+        OperatorCapability::Diagnostics => "Search access diagnostics",
+        OperatorCapability::Audit => "Read audit history",
+        OperatorCapability::ChangePolicy => "Change policies",
+        OperatorCapability::IssueInvitation => "Issue enrollment invitations",
+        OperatorCapability::RevokeDevice => "Revoke device access",
+    }
+}
+
+fn access_editor(locale: Locale, access: OperatorAccess, status: &str) -> String {
+    let levels = [
+        OperatorLevel::Viewer,
+        OperatorLevel::Operator,
+        OperatorLevel::Admin,
+    ];
+    let options = levels.map(|level| (level.as_str(), level_label(level)));
+    let level = select(
+        locale,
+        "role",
+        "Access level",
+        access.level().as_str(),
+        &options,
+    );
+    let profile = hidden("access_profile", "custom");
+    let mut choices = String::new();
+    for capability in OperatorCapability::ALL {
+        let checked = if access.allows(capability) {
+            " checked"
+        } else {
+            ""
+        };
+        let write = if matches!(
+            capability,
+            OperatorCapability::Diagnostics | OperatorCapability::Audit
+        ) {
+            ""
+        } else {
+            " data-operator-write"
+        };
+        let _ = write!(
+            choices,
+            r#"<label class="rx-check"><input type="checkbox" name="cap_{}" value="on"{checked}{write}><span>{}</span></label>"#,
+            capability.as_str(),
+            locale.text(capability_label(capability)),
+        );
+    }
+    format!(
+        r#"{profile}<div class="rx-grid">{level}{status}</div>
+  <p class="rx-muted rx-access-help">{rules}</p>
+  <fieldset class="rx-capabilities" data-operator-capabilities><legend>{permissions}</legend>{choices}</fieldset>"#,
+        rules = locale.text("Viewers may be granted diagnostics and audit. Operators may also be granted change permissions. Admins have full access and manage operator accounts."),
+        permissions = locale.text("Additional permissions"),
+    )
+}
+
+fn access_tags(locale: Locale, access: OperatorAccess) -> String {
+    if access.level() == OperatorLevel::Admin {
+        return locale.badge("Full access", Tone::Neutral);
+    }
+    let tags: String = access
+        .capabilities()
+        .map(|capability| locale.badge(capability_label(capability), Tone::Neutral))
+        .collect();
+    if tags.is_empty() {
+        format!(
+            r#"<span class="rx-muted">{}</span>"#,
+            locale.text("Baseline read access")
+        )
+    } else {
+        tags
+    }
+}
 
 pub(super) fn operators(accounts: &[OperatorAccount], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
@@ -18,24 +90,26 @@ pub(super) fn operators(accounts: &[OperatorAccount], context: &Context<'_>) -> 
     } else {
         format!(r#"<div class="rx-stack">{entries}</div>"#)
     };
+    let list = format!("{list}{}", context.pager());
     let create = format!(
-        r#"<form class="rx-stack" action="/console/operators/create" method="post" data-console-submit-once>
+        r#"<form class="rx-stack" action="/console/operators/create" method="post" data-console-submit-once data-operator-access>
   {csrf}
-  <label class="rx-field"><span>{username}</span><input class="rx-input" name="username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
-  {role}
+  <label class="rx-field"><span>{username}</span><input class="rx-input" name="username" autocomplete="off" autocapitalize="none" spellcheck="false" minlength="3" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" title="{username_format}" aria-describedby="rx-new-operator-name-help" required><small id="rx-new-operator-name-help">{username_format}</small></label>
+  {access}
   {new_password}
   {confirmation}
   <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div>
 </form>"#,
         csrf = context.csrf(),
         username = locale.text("Username"),
-        role = select(locale, "role", "Role", "viewer", ROLES),
+        username_format = locale.text("Use 3 to 64 letters, numbers, dots, underscores or hyphens. Start with a letter or number."),
+        access = access_editor(locale, OperatorAccess::standard(OperatorLevel::Viewer), ""),
         new_password = new_password_field(locale, "password", "Temporary password"),
         confirmation = new_password_field(locale, "password_confirm", "Confirm password"),
         submit = locale.text("Create operator"),
     );
     format!(
-        "<div class=\"rx-grid rx-grid-start\">{}{}</div>",
+        "<div class=\"rx-split rx-operator-layout\">{}{}</div>",
         panel(
             locale,
             "Operator accounts",
@@ -53,10 +127,7 @@ pub(super) fn operators(accounts: &[OperatorAccount], context: &Context<'_>) -> 
 
 fn operator(account: &OperatorAccount, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
-    let role_name = match account.role.as_str() {
-        "admin" => "Admin",
-        _ => "Viewer",
-    };
+    let role_name = level_label(account.access.level());
     let state = if account.enabled {
         locale.badge("Enabled", Tone::Good)
     } else {
@@ -69,16 +140,20 @@ fn operator(account: &OperatorAccount, context: &Context<'_>) -> String {
     };
     let username = code(&account.username);
     let role_badge = locale.badge(role_name, Tone::Info);
+    let permissions = access_tags(locale, account.access);
     if account.id == context.actor.id {
         return format!(
-            r#"<div class="rx-operator-summary">{username}<div class="rx-actions">{state}{role_badge}{password_state}<span class="rx-muted">{}</span></div></div>"#,
-            locale.text("Your account"),
+            r#"<div class="rx-operator rx-operator-self rx-stack"><div class="rx-operator-summary">{username}<div class="rx-actions">{state}{role_badge}{password_state}</div></div><div class="rx-actions">{permissions}</div>{}</div>"#,
+            link(
+                Page::Account.path(),
+                locale.text("My operator account"),
+                "rx-button rx-quiet rx-operator-account-link"
+            ),
         );
     }
     let csrf = context.csrf();
     let id = hidden("operator", &account.id);
     let revision = hidden("revision", &account.revision.to_string());
-    let role = select(locale, "role", "Role", account.role.as_str(), ROLES);
     let enabled = select(
         locale,
         "enabled",
@@ -86,12 +161,13 @@ fn operator(account: &OperatorAccount, context: &Context<'_>) -> String {
         if account.enabled { "true" } else { "false" },
         &[("true", "Enabled"), ("false", "Disabled")],
     );
+    let access = access_editor(locale, account.access, &enabled);
     format!(
         r#"<details class="rx-operator">
-  <summary><span class="rx-operator-summary">{username}<span class="rx-actions">{state}{role_badge}{password_state}</span></span></summary>
+  <summary><span class="rx-operator-summary">{username}<span class="rx-actions">{state}{role_badge}{password_state}</span></span><span class="rx-actions rx-operator-capabilities">{permissions}</span></summary>
   <div class="rx-stack rx-operator-body">
-    <form class="rx-stack" action="/console/operators/access" method="post" data-console-submit-once>
-      {csrf}{id}{revision}<div class="rx-actions">{role}{enabled}</div>
+    <form class="rx-stack" action="/console/operators/access" method="post" data-console-submit-once data-operator-access>
+      {csrf}{id}{revision}{access}
       <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{save_access}</button></div>
     </form>
     <details class="rx-password-reset">
@@ -150,6 +226,39 @@ pub(super) fn account(
         return password_panel;
     }
 
+    let settings = facts(
+        locale,
+        &[
+            ("Username", code(&account.username)),
+            (
+                "Access level",
+                locale.badge(level_label(account.access.level()), Tone::Info),
+            ),
+        ],
+    );
+    let permissions: String = OperatorCapability::ALL
+        .into_iter()
+        .map(|capability| {
+            let state = if account.access.allows(capability) {
+                locale.badge("Granted", Tone::Good)
+            } else {
+                locale.badge("Not granted", Tone::Neutral)
+            };
+            format!(
+                r#"<li><span>{}</span>{state}</li>"#,
+                locale.text(capability_label(capability))
+            )
+        })
+        .collect();
+    let access_panel = panel(
+        locale,
+        "Access profile",
+        "An administrator manages your access level and permissions.",
+        &format!(
+            r#"<div class="rx-stack">{settings}<ul class="rx-permissions">{permissions}</ul></div>"#
+        ),
+    );
+
     let registration = if passkeys_enabled {
         format!(
             r#"<form class="rx-stack" method="post" action="/console/passkeys/register/begin" data-passkey-register {attributes}>
@@ -183,7 +292,7 @@ pub(super) fn account(
         "Use your device screen lock or a security key to sign in. Confirm your password to add or remove a passkey.",
         &format!(r#"<div class="rx-stack">{registration}{credentials}</div>"#),
     );
-    format!(r#"<div class="rx-grid rx-grid-start">{password_panel}{passkey_panel}</div>"#)
+    format!(r#"{access_panel}<div class="rx-split">{password_panel}{passkey_panel}</div>"#)
 }
 
 fn passkey_row(passkey: &OperatorPasskey, context: &Context<'_>) -> Vec<String> {

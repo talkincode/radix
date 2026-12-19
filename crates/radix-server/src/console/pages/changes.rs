@@ -90,7 +90,7 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
         "No invitations match this view.",
     );
     let device = context.filters.device.unwrap_or("");
-    let filter = device_lookup(locale, Page::Credentials, device, "Show credentials", true);
+    let filter = device_lookup(context, Page::Credentials, device, "Show credentials", true);
     let cert_panel = panel(
         locale,
         "Device certificates",
@@ -107,7 +107,9 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
         &format!("<div class=\"rx-stack\">{filter}{certificates}</div>"),
     );
 
-    let form = if context.admin() && context.configured_enrollment {
+    let can_issue =
+        context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment;
+    let form = if can_issue {
         format!(
             r#"<form class="rx-stack" method="post" action="/console/credentials/review">{}
             <label class="rx-field"><span>{device_label}</span><input class="rx-input" name="device" value="{}" spellcheck="false" required></label>
@@ -124,7 +126,8 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
     } else if context.configured_enrollment {
         format!(
             "<p>{}</p>",
-            locale.text("Administrators can issue invitations.")
+            locale
+                .text("Issuing invitations requires the Issue enrollment invitations permission.")
         )
     } else {
         format!(
@@ -158,9 +161,9 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
             Locale::En => format!("Showing up to {} records.", context.result_limit()),
             Locale::Zh => format!("最多显示 {} 条记录。", context.result_limit()),
         },
-        &invitations,
+        &format!("{invitations}{}", context.pager()),
     );
-    if context.admin() && context.configured_enrollment {
+    if can_issue {
         format!("<div class=\"rx-grid\">{prepare}{rotation}</div>{cert_panel}{invite_panel}")
     } else {
         format!("{cert_panel}{invite_panel}<div class=\"rx-grid\">{prepare}{rotation}</div>")
@@ -170,7 +173,7 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
 pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let device = context.filters.device.unwrap_or("");
-    let read = device_lookup(locale, Page::Policies, device, "Read policy", false);
+    let read = device_lookup(context, Page::Policies, device, "Read policy", false);
     let Some(policy) = policy else {
         return panel(
             locale,
@@ -189,7 +192,8 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
             ("Revision", current.version.to_string()),
         ],
     );
-    let change_form = if context.admin() {
+    let can_change = context.allows(OperatorCapability::ChangePolicy);
+    let change_form = if can_change {
         let expected = hidden("expected_version", &current.version.to_string());
         let target = hidden("device", device);
         format!(
@@ -203,7 +207,7 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
     } else {
         format!(
             "<p class=\"rx-muted\">{}</p>",
-            locale.text("Administrator access is required to change or roll back the policy."),
+            locale.text("Policy changes and rollbacks require the Change policies permission."),
         )
     };
     let current_panel = panel(
@@ -217,7 +221,7 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
         policy.history.iter().map(|revision| {
             let action = if revision.version == current.version {
                 locale.badge("Current", Tone::Info)
-            } else if revision.version < current.version && context.admin() {
+            } else if revision.version < current.version && can_change {
                 let expected = hidden("expected_version", &current.version.to_string());
                 let restore = hidden("restore_version", &revision.version.to_string());
                 let target = hidden("device", device);
@@ -242,7 +246,7 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
         locale,
         "Revision history",
         "A rollback records the restored VLAN under a new revision.",
-        &history,
+        &format!("{history}{}", context.pager()),
     );
     format!("{current_panel}{history}")
 }
@@ -275,8 +279,8 @@ pub(super) fn enforcement(
             ],
         )
     });
-    let lookup = device_lookup(locale, Page::Enforcement, target, "Show evidence", true);
-    let review = if context.admin() {
+    let lookup = device_lookup(context, Page::Enforcement, target, "Show evidence", true);
+    let review = if context.allows(OperatorCapability::RevokeDevice) {
         let reason = select(
             locale,
             "reason",
@@ -334,11 +338,17 @@ pub(super) fn enforcement(
         "Use the trusted NAS management path and endpoint probes to verify the outcome.",
         &live_status,
     );
+    let can_audit = context.allows(OperatorCapability::Audit);
+    let commit_fields: &[&str] = if can_audit {
+        &["Device", "Status", "Reason", "Operator", "Committed (UTC)"]
+    } else {
+        &["Device", "Status", "Committed (UTC)"]
+    };
     let devices = table(
         locale,
-        &["Device", "Status", "Reason", "Operator", "Committed (UTC)"],
+        commit_fields,
         evidence.devices.iter().map(|entry| {
-            vec![
+            let mut row = vec![
                 link(
                     &context.drill_to(
                         Page::Enforcement,
@@ -349,15 +359,19 @@ pub(super) fn enforcement(
                     "rx-code",
                 ),
                 locale.badge("Committed", Tone::Good),
-                revocation_reason(locale, &entry.reason),
-                escape(&entry.actor),
-                timestamp(locale, entry.created_at),
-            ]
+            ];
+            if can_audit {
+                row.extend([
+                    revocation_reason(locale, &entry.reason),
+                    escape(&entry.actor),
+                ]);
+            }
+            row.push(timestamp(locale, entry.created_at));
+            row
         }),
         "No device disable transactions are recorded in this view.",
     );
-    let revocations = table(
-        locale,
+    let certificate_fields: &[&str] = if can_audit {
         &[
             "Device",
             "Certificate",
@@ -365,9 +379,21 @@ pub(super) fn enforcement(
             "Revoked (UTC)",
             "Queued (UTC)",
             "Open bindings",
-        ],
+        ]
+    } else {
+        &[
+            "Device",
+            "Certificate",
+            "Revoked (UTC)",
+            "Queued (UTC)",
+            "Open bindings",
+        ]
+    };
+    let revocations = table(
+        locale,
+        certificate_fields,
         evidence.revocations.iter().map(|entry| {
-            vec![
+            let mut row = vec![
                 link(
                     &context.drill_to(
                         Page::Enforcement,
@@ -378,14 +404,19 @@ pub(super) fn enforcement(
                     "rx-code",
                 ),
                 code(&entry.certificate_id),
-                revocation_reason(locale, &entry.reason),
+            ];
+            if can_audit {
+                row.push(revocation_reason(locale, &entry.reason));
+            }
+            row.extend([
                 timestamp(locale, entry.revoked_at),
                 entry.queued_at.map_or_else(
                     || locale.text("No retained record").to_owned(),
                     |seconds| timestamp(locale, seconds),
                 ),
                 entry.open_bindings.to_string(),
-            ]
+            ]);
+            row
         }),
         "No certificate revocations are recorded in this view.",
     );
@@ -399,12 +430,19 @@ pub(super) fn enforcement(
         locale,
         "Certificate revocations",
         "Stored revocations and local queue records.",
-        &revocations,
+        &format!("{revocations}{}", context.pager()),
     );
     format!("{case}{devices}{live}{revocations}")
 }
 
-fn device_lookup(locale: Locale, page: Page, device: &str, submit: &str, optional: bool) -> String {
+fn device_lookup(
+    context: &Context<'_>,
+    page: Page,
+    device: &str,
+    submit: &str,
+    optional: bool,
+) -> String {
+    let locale = context.preferences.locale;
     let required = if optional { "" } else { " required" };
     let clear = if optional && !device.is_empty() {
         link(page.path(), locale.text("Show all"), "rx-button rx-quiet")
@@ -412,13 +450,14 @@ fn device_lookup(locale: Locale, page: Page, device: &str, submit: &str, optiona
         String::new()
     };
     format!(
-        r#"<form class="rx-actions" method="get" action="{}">
+        r#"<form class="rx-actions" method="get" action="{}">{limit}
         <label class="rx-field"><span>{device_label}</span><input class="rx-input" name="device" value="{}" spellcheck="false"{required}></label>
         <button class="rx-button" type="submit">{}</button>{clear}</form>"#,
         page.path(),
         escape(device),
         escape(locale.text(submit)),
         device_label = locale.text("Device ID"),
+        limit = context.limit_field(),
     )
 }
 

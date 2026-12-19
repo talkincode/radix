@@ -79,7 +79,7 @@ impl Fields {
         for pair in encoded.split(|b| *b == b'&') {
             let at = pair.iter().position(|b| *b == b'=')?;
             let key = unescape(&pair[..at])?;
-            if fields.0.len() == 10
+            if fields.0.len() == 11
                 || key.is_empty()
                 || !key
                     .bytes()

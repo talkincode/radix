@@ -21,7 +21,8 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("operator_signed_in", "Operator signed in"),
 ];
 
-pub(super) fn overview(overview: ConsoleOverview, locale: Locale) -> String {
+pub(super) fn overview(overview: ConsoleOverview, context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
     let metrics = [
         (Page::Devices, "Registered devices", overview.device_count),
         (Page::Sessions, "Open bindings", overview.open_bindings),
@@ -68,19 +69,22 @@ pub(super) fn overview(overview: ConsoleOverview, locale: Locale) -> String {
         }),
         "No admission decisions have been recorded.",
     );
-    let search = link(
-        Page::Diagnostics.path(),
-        locale.text("Search access traces"),
-        "rx-button rx-primary",
-    );
+    let search = if context.allows(OperatorCapability::Diagnostics) {
+        let link = link(
+            Page::Diagnostics.path(),
+            locale.text("Search access traces"),
+            "rx-button rx-primary",
+        );
+        format!(r#"<div class="rx-actions">{link}</div>"#)
+    } else {
+        String::new()
+    };
     let summary = decision_summary(&overview.decisions, locale);
     let recent = panel(
         locale,
         "Admission decisions",
         "",
-        &format!(
-            "<div class=\"rx-stack\">{summary}{decisions}<div class=\"rx-actions\">{search}</div></div>"
-        ),
+        &format!("<div class=\"rx-stack\">{summary}{decisions}{search}</div>"),
     );
 
     let evidence = facts(
@@ -117,16 +121,20 @@ pub(super) fn overview(overview: ConsoleOverview, locale: Locale) -> String {
             "<div class=\"rx-stack\">{evidence}<div class=\"rx-actions\">{open_evidence}</div></div>"
         ),
     );
-    let activity = audit_table(overview.audit.iter().take(5), false, locale);
-    let open_audit = link(Page::Audit.path(), locale.text("Open audit"), "rx-button");
-    let activity = panel(
-        locale,
-        "Recent operator activity",
-        "Local audit trail.",
-        &format!(
-            "<div class=\"rx-stack\">{activity}<div class=\"rx-actions\">{open_audit}</div></div>"
-        ),
-    );
+    let activity = if context.allows(OperatorCapability::Audit) {
+        let activity = audit_table(overview.audit.iter().take(5), false, locale);
+        let open_audit = link(Page::Audit.path(), locale.text("Open audit"), "rx-button");
+        panel(
+            locale,
+            "Recent operator activity",
+            "Local audit trail.",
+            &format!(
+                "<div class=\"rx-stack\">{activity}<div class=\"rx-actions\">{open_audit}</div></div>"
+            ),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<div class=\"rx-metrics\">{metrics}</div><div class=\"rx-split\">{recent}{status}</div>{activity}"
     )
@@ -252,9 +260,26 @@ pub(super) fn diagnostics(
         }),
         "No stored observations match this address or prefix.",
     );
+    let pager = context.pagination.map_or_else(String::new, |page| {
+        let controls = page.render(locale, true);
+        if controls.is_empty() {
+            return String::new();
+        }
+        format!(
+            r#"<form method="post" action="/console/diagnostics" data-console-submit-once>{}{}{limit}{controls}</form>"#,
+            context.csrf(),
+            hidden("address", address),
+            limit = hidden("limit", &limit.to_string()),
+        )
+    });
     format!(
         "{search}{}",
-        panel(locale, "Matching grants", &found, &grants)
+        panel(
+            locale,
+            "Matching grants",
+            &found,
+            &format!("{grants}{pager}")
+        )
     )
 }
 
@@ -278,11 +303,12 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
     );
     let q = escape(context.filters.q.unwrap_or(""));
     let filter = format!(
-        r#"<form class="rx-actions" method="get" action="/console/audit">
+        r#"<form class="rx-actions" method="get" action="/console/audit">{limit}
         {actions}<label class="rx-field"><span>{target}</span><input class="rx-input" name="q" type="search" value="{q}"></label>
         <button class="rx-button" type="submit">{submit}</button></form>"#,
         target = locale.text("Target"),
         submit = locale.text("Filter"),
+        limit = context.limit_field(),
     );
     let records = audit_table(rows, true, locale);
     panel(
@@ -295,7 +321,10 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
             ),
             Locale::Zh => format!("最多显示 {} 条匹配的审计记录。", context.result_limit()),
         },
-        &format!("<div class=\"rx-stack\">{filter}{records}</div>"),
+        &format!(
+            "<div class=\"rx-stack\">{filter}{records}</div>{}",
+            context.pager()
+        ),
     )
 }
 
