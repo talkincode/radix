@@ -173,7 +173,7 @@ Run the [revocation tests](getting-started.md#test-local-revocation) only in a d
 
 The [virtual VLAN exercise](getting-started.md#test-virtual-vlans) deliberately delays removal of one bridge port after the synthetic ACK. Only the test harness changes the disposable bridge. Record real NAS membership and endpoint traffic separately during a pilot.
 
-For a wired RouterOS trial, [check the record offline](getting-started.md#check-a-wired-routeros-pilot-record). Keep the authorization decision, Disconnect reply, NAS observations and each family's traffic results separate. [Review the evidence](routeros.md#offline-record-checks) before accepting any hardware result. Synthetic records cannot establish hardware admission.
+For a wired RouterOS trial, [check the record offline](getting-started.md#check-a-wired-routeros-pilot-record). Keep the authorization decision, Disconnect reply, NAS observations and each family's traffic results separate. [Review the evidence](routeros.md#offline-record-checks) before accepting any hardware result. Verify A's target binding, B's unchanged session and delivery on each existing flow before revocation. Synthetic records cannot establish hardware admission.
 
 The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces.
 

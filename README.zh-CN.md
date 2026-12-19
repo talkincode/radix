@@ -17,7 +17,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
 - 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。将一个端口移出 VLAN，检查变更前后两台终端的 IPv4 和 IPv6 TCP 连接及 UDP 流量。
-- [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、会话和双栈流量的观测记录有无遗漏或矛盾。实机准入仍需人工复核。
+- [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
 - 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。
 - 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。通过管理 HTTPS 接口按设备 ID 核对当前 VLAN 和版本。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
 - 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，模拟 HTTPS 故障期间由本地操作员恢复服务，并在隔离的 Linux 测试机上验证非 root 容器。

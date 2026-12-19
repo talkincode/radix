@@ -177,6 +177,8 @@ mkdir -p data
 
 按[单次试验记录说明](../routeros.md#offline-record-checks)填写模板，用仅在本次试验中有效的匿名数字代号表示端口、授权和会话。未观测的字段保留 `null`。不要写入私有标识、凭据或抓包内容，也不要将真实记录提交到仓库。
 
+对两台设备分别验证 IPv4 和 IPv6，用 `held_before` 和 `held` 记录同一连接在撤权前后能否传输数据，用 `fresh` 记录新连接的结果。在执行控制前核对目标，在控制后、重新认证前核对保留的会话。将实测的 `port`、`grant`、`session` 分别填入 `revocation.target` 和 `revocation.survivor`，预期依次对应 A 和 B。旧记录缺少这些证据时，A06 和 A11 保持 `unknown`。切勿按预期结果补填。
+
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json
 ```

@@ -177,6 +177,8 @@ mkdir -p data
 
 Fill in [one run](routeros.md#offline-record-checks) using anonymous numeric aliases for ports, grants and sessions. Keep unknown values as `null`. Exclude private identifiers, credentials and packet captures. Never commit real records.
 
+For each device and family, verify delivery on the same open connection before (`held_before`) and after (`held`) revocation. Check new connections separately in `fresh`. Record the observed `port`, `grant` and `session` under `revocation.target` just before control and `revocation.survivor` afterward, before reauthentication. Expect A and B respectively. Older records without these observations leave A06 and A11 `unknown`. Never fill gaps from the expected result.
+
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json
 ```

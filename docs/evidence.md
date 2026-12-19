@@ -14,6 +14,8 @@ The [Linux run](https://github.com/talkincode/radix/actions/runs/50493838038) fo
 
 Run the commands in [getting started](getting-started.md) or the [workflow](../.github/workflows/ci.yml) on a disposable Linux runner. Use temporary synthetic identities only. Pipe mode exercises application handlers and does not establish socket behavior. All hardware checks remain open. Authorization, protocol replies, observed NAS state and endpoint traffic are independent results.
 
+[Linux CI](https://github.com/talkincode/radix/actions/runs/50499977068) passed all four jobs for [37fa8ef](https://github.com/talkincode/radix/commit/37fa8ef21bcf8532f0382282ffa56c2f534c27e4) with the original offline checks. Run `python3 tests/routeros_pilot.py` for the extended checks. The `revocation_evidence` cases require A's target and B's original session even with an ACK. The `observations` cases vary pre-action delivery on each device and family. Missing revocation evidence leaves A06 and A11 unknown without invalidating independent A05 and A09 results.
+
 For A05, A06, A09 and A11, [offline record checks](routeros.md#offline-record-checks) separate the server decision, installed VLANs, control reply, NAS ownership and dual-stack traffic. [CLI tests](../tests/routeros_pilot.py) use only invented inputs, including those marked as hardware to exercise the manual review path. A consistent report cannot establish admission.
 
 | ID | Reproducible software evidence | Remaining evidence |
