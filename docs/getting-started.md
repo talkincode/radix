@@ -153,7 +153,7 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. The DNS peer deliberately drops one reply for each of enrollment, renewal, VLAN change and rollback. Allow about eight extra seconds per stack. The script restores DNS after each failure sequence. Expect `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.` on each stack. External DNS, routing and endpoint access still need field tests.
 
 The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 

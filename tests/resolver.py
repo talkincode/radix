@@ -72,6 +72,17 @@ post_quantum = "required"
 """)
 
 
+def respond(dns, udp, request, source):
+    mode = (ROOT / "record").read_text()
+    # Count and validate even the deliberately unanswered question. Keep
+    # the socket open so the caller sees silence, not an ICMP rejection.
+    dns.record = None if mode == "timeout" else int(mode) or None
+    reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
+    (ROOT / "queries").write_text(str(dns.queries))
+    if mode != "timeout":
+        udp.sendto(reply, source)
+
+
 def peer(binary, family):
     management.fixtures(ROOT)
     af, address = SERVER[family]
@@ -90,10 +101,7 @@ def peer(binary, family):
             except socket.timeout:
                 continue
             assert source[0] == CLIENT[family]
-            dns.record = int((ROOT / "record").read_text()) or None
-            reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-            (ROOT / "queries").write_text(str(dns.queries))
-            udp.sendto(reply, source)
+            respond(dns, udp, request, source)
         assert dns.queries == int((ROOT / "expected").read_text())
 
 
@@ -118,13 +126,18 @@ class SystemResolver:
 
     def interrupt(self, operation, snapshot):
         before = snapshot()
-        for self.record in (0, 6 if self.family == 4 else 4):
+        for self.record in (0, 6 if self.family == 4 else 4, "timeout"):
+            prior = self.queries
             try:
                 operation()
             except socket.gaierror as error:
-                assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+                if self.record == "timeout":
+                    assert error.errno == socket.EAI_AGAIN
+                else:
+                    assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
             else:
                 raise AssertionError("Operation succeeded without a matching DNS record")
+            assert self.queries == prior + 1
             assert snapshot() == before
         self.record = self.family
 
@@ -165,6 +178,7 @@ def exercise(binary, root, family, resolve):
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
         assert post(management.SET, change) == dict(vlan=30, policy_version=2)
         undo = dict(key, expected_version=2, restore_version=1)
+        resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
         assert post(management.ROLLBACK, undo) == dict(vlan=10, policy_version=3)
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
@@ -184,7 +198,7 @@ def client(binary, family):
     (ROOT / "expected").write_text(str(resolve.queries))
     (ROOT / "done").touch()
     print(f"IPv{family} system DNS across veth: {resolve.queries} single-family queries.")
-    print("Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.")
+    print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
 
 
 if __name__ == "__main__":

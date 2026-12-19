@@ -175,7 +175,7 @@ The [virtual VLAN exercise](getting-started.md#test-virtual-vlans) deliberately 
 
 For a wired RouterOS trial, [check the record offline](getting-started.md#check-a-wired-routeros-pilot-record). Keep the authorization decision, Disconnect reply, NAS observations and each family's traffic results separate. [Review the evidence](routeros.md#offline-record-checks) before accepting any hardware result. Verify A's target binding, B's unchanged session and delivery on each existing flow before revocation. Synthetic records cannot establish hardware admission.
 
-The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces.
+The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces. Keep the single DNS server and `attempts:1 timeout:2` in this lab. A dropped reply must block the write without a second lookup. After recovery the client retries with the same invitation or policy version.
 
 ## Audit and policy management
 
