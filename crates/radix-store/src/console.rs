@@ -1,0 +1,942 @@
+//! Bounded operator views over the existing enrollment and accounting evidence.
+use crate::{PolicyError, PolicySnapshot, Store, diagnostics::can_read, policy::checked_policy};
+use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
+use sha2::{Digest, Sha256};
+use std::net::IpAddr;
+
+const MAX_ROWS: u16 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleError {
+    Forbidden,
+    Invalid,
+    Conflict,
+    Storage,
+}
+
+impl From<rusqlite::Error> for ConsoleError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+
+impl From<PolicyError> for ConsoleError {
+    fn from(value: PolicyError) -> Self {
+        match value {
+            PolicyError::Forbidden => Self::Forbidden,
+            PolicyError::Invalid => Self::Invalid,
+            PolicyError::Conflict => Self::Conflict,
+            PolicyError::Storage => Self::Storage,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleRole {
+    Viewer,
+    Admin,
+}
+
+impl ConsoleRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleOperator {
+    pub id: String,
+    pub role: ConsoleRole,
+}
+
+#[derive(Debug)]
+pub struct ConsoleOverview {
+    pub device_count: i64,
+    pub active_devices: i64,
+    pub open_bindings: i64,
+    pub nas_count: i64,
+    pub queued_revocations: i64,
+    pub decisions: Vec<ConsoleDecision>,
+    pub audit: Vec<ConsoleAudit>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleDecision {
+    pub trace_id: i64,
+    pub created_at: i64,
+    pub nas_id: String,
+    /// Family of the NAS connection.
+    pub family: u8,
+    pub transport: String,
+    pub decision: String,
+    /// Present only when an accepted trace resolves to its owning grant.
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleDevice {
+    pub id: String,
+    pub active: bool,
+    pub owner_active: bool,
+    /// Configured value, including on disabled devices.
+    pub vlan: Option<u16>,
+    pub policy_version: Option<i64>,
+    pub credential_count: i64,
+    pub revoked_credentials: i64,
+    pub open_bindings: i64,
+}
+
+/// Bounded operator inventory filters. Exact identities and search are independent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConsoleSessionFilter<'a> {
+    pub query: Option<&'a str>,
+    pub device: Option<&'a str>,
+    pub nas: Option<&'a str>,
+    pub trace_id: Option<i64>,
+    pub open: Option<bool>,
+    pub transport: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleSession {
+    /// Internal acceptance trace ID. Raw grant and session identifiers are omitted.
+    pub trace_id: i64,
+    pub device_id: String,
+    pub nas_id: String,
+    /// Family of the original acceptance's NAS connection.
+    pub family: u8,
+    pub transport: String,
+    pub vlan: u16,
+    pub policy_version: i64,
+    pub issued_at: i64,
+    pub closed_at: Option<i64>,
+    pub revoked: bool,
+    pub addresses: Vec<ConsoleAddress>,
+    pub addresses_truncated: bool,
+}
+
+#[derive(Debug)]
+pub struct ConsoleAddress {
+    pub address: IpAddr,
+    pub prefix: u8,
+    pub source: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleNas {
+    pub id: String,
+    pub enabled: bool,
+    pub endpoints: Vec<ConsoleEndpoint>,
+    pub endpoints_truncated: bool,
+    pub observations: Vec<ConsoleObservation>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleEndpoint {
+    pub purpose: String,
+    pub transport: String,
+    pub address: IpAddr,
+    pub scope: u32,
+    /// Zero means the registration does not constrain the port.
+    pub port: u16,
+    pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct ConsoleObservation {
+    pub family: u8,
+    pub transport: String,
+    pub last_at: i64,
+}
+
+#[derive(Debug)]
+pub struct ConsoleEnrollment {
+    pub certificates: Vec<ConsoleCertificate>,
+    pub invitations: Vec<ConsoleInvitation>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleCertificate {
+    /// Local row reference, independent of the certificate fingerprint.
+    pub id: String,
+    pub device_id: String,
+    pub issuer_id: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleInvitation {
+    pub device_id: String,
+    pub renewal: bool,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub issued_at: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct ConsolePolicy {
+    pub current: PolicySnapshot,
+    /// Recorded, usable revisions in descending order. This can include the current revision.
+    pub history: Vec<PolicySnapshot>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleEnforcement {
+    /// Device disable commits, including for devices without credentials.
+    pub devices: Vec<ConsoleAudit>,
+    pub revocations: Vec<ConsoleRevocation>,
+}
+
+#[derive(Debug)]
+pub struct ConsoleRevocation {
+    pub device_id: String,
+    /// Local row reference, independent of the certificate fingerprint.
+    pub certificate_id: String,
+    pub actor: String,
+    pub reason: String,
+    pub revoked_at: i64,
+    /// Presence of the row is evidence of a queued action only.
+    pub queued_at: Option<i64>,
+    /// Open accounting bindings under this certificate.
+    pub open_bindings: i64,
+}
+
+#[derive(Debug)]
+pub struct ConsoleAudit {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub target_id: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+fn list<T>(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl Params,
+    decode: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut stmt = tx.prepare(sql)?;
+    stmt.query_map(params, decode)?.collect()
+}
+
+fn check_limit(limit: u16) -> Result<(), ConsoleError> {
+    if (1..=MAX_ROWS).contains(&limit) {
+        Ok(())
+    } else {
+        Err(ConsoleError::Invalid)
+    }
+}
+
+fn check_text(value: Option<&str>) -> Result<(), ConsoleError> {
+    if value.is_some_and(|text| text.is_empty() || text.chars().any(char::is_control)) {
+        Err(ConsoleError::Invalid)
+    } else {
+        Ok(())
+    }
+}
+
+fn ip(row: &Row<'_>, family: usize, address: usize) -> rusqlite::Result<IpAddr> {
+    match row.get::<_, u8>(family)? {
+        4 => Ok(IpAddr::from(row.get::<_, [u8; 4]>(address)?)),
+        6 => Ok(IpAddr::from(row.get::<_, [u8; 16]>(address)?)),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn audit(
+    tx: &Transaction<'_>,
+    action: Option<&str>,
+    target: Option<&str>,
+    query: Option<&str>,
+    limit: u16,
+) -> rusqlite::Result<Vec<ConsoleAudit>> {
+    list(
+        tx,
+        "WITH projected AS (
+             SELECT a.id,a.actor,a.action,
+                    CASE WHEN a.action='tls_approved' THEN 'Management TLS policy'
+                         WHEN a.action IN ('certificate_issued','certificate_renewed','certificate_revoked')
+                             THEN coalesce(CAST(c.rowid AS TEXT),'')
+                         ELSE a.target_id END AS target,
+                    a.reason,a.created_at
+             FROM audit_logs a
+             LEFT JOIN certificates c ON c.id=a.target_id
+                 AND a.action IN ('certificate_issued','certificate_renewed','certificate_revoked')
+             WHERE (?1 IS NULL OR a.action=?1) AND (?2 IS NULL OR a.target_id=?2)
+               AND a.action IN ('device_disabled','certificate_revoked','invitation_created',
+                    'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved')
+         )
+         SELECT id,actor,action,target,reason,created_at FROM projected
+         WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
+         ORDER BY id DESC LIMIT ?4",
+        params![action, target, query, limit],
+        |row| {
+            Ok(ConsoleAudit {
+                id: row.get(0)?,
+                actor: row.get(1)?,
+                action: row.get(2)?,
+                target_id: row.get(3)?,
+                reason: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        },
+    )
+}
+
+impl Store {
+    fn console_read<T>(
+        &self,
+        token: &[u8; 32],
+        query: impl FnOnce(&Transaction<'_>) -> Result<T, ConsoleError>,
+    ) -> Result<T, ConsoleError> {
+        let tx = self.0.unchecked_transaction()?;
+        if !can_read(&tx, token, true)? {
+            return Err(ConsoleError::Forbidden);
+        }
+        let rows = query(&tx)?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Resolve the actor and current role of an enabled operator.
+    pub fn console_operator(&self, token: &[u8; 32]) -> Result<ConsoleOperator, ConsoleError> {
+        let operator = self
+            .0
+            .query_row(
+                "SELECT id,role='admin' FROM local_operators
+                 WHERE token_hash=?1 AND enabled=1 AND role IN ('viewer','admin')",
+                [&Sha256::digest(token)[..]],
+                |row| {
+                    Ok(ConsoleOperator {
+                        id: row.get(0)?,
+                        role: if row.get(1)? {
+                            ConsoleRole::Admin
+                        } else {
+                            ConsoleRole::Viewer
+                        },
+                    })
+                },
+            )
+            .optional()?;
+        operator.ok_or(ConsoleError::Forbidden)
+    }
+
+    /// Report stored decisions and observations from one operator-authorized snapshot.
+    pub fn console_overview(
+        &self,
+        token: &[u8; 32],
+        limit: u16,
+    ) -> Result<ConsoleOverview, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            let (device_count, active_devices, open_bindings, nas_count, queued_revocations) = tx
+                .query_row(
+                "SELECT (SELECT count(*) FROM devices),
+                        (SELECT count(*) FROM devices d JOIN users u ON u.id=d.user_id
+                           WHERE d.status='active' AND u.status='active'),
+                        (SELECT count(*) FROM accounting_bindings WHERE closed_at IS NULL),
+                        (SELECT count(*) FROM nas_devices),
+                        (SELECT count(*) FROM revocation_outbox)",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+            let decisions = list(
+                tx,
+                "SELECT t.id,t.created_at,t.nas_id,t.family,t.transport,t.decision,c.device_id
+                 FROM auth_traces t
+                 LEFT JOIN grants g ON g.trace_id=CAST(t.id AS TEXT) AND g.nas_id=t.nas_id
+                     AND t.decision='accept'
+                 LEFT JOIN certificates c ON c.id=g.cert_id
+                 WHERE t.decision='accept' OR t.decision GLOB 'reject_*'
+                 ORDER BY t.id DESC LIMIT ?1",
+                [limit],
+                |row| {
+                    Ok(ConsoleDecision {
+                        trace_id: row.get(0)?,
+                        created_at: row.get(1)?,
+                        nas_id: row.get(2)?,
+                        family: row.get(3)?,
+                        transport: row.get(4)?,
+                        decision: row.get(5)?,
+                        device_id: row.get(6)?,
+                    })
+                },
+            )?;
+            Ok(ConsoleOverview {
+                device_count,
+                active_devices,
+                open_bindings,
+                nas_count,
+                queued_revocations,
+                decisions,
+                audit: audit(tx, None, None, None, limit)?,
+            })
+        })
+    }
+
+    /// Search identifiers or fetch one case-sensitive device ID.
+    pub fn console_devices(
+        &self,
+        token: &[u8; 32],
+        query: Option<&str>,
+        exact: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<ConsoleDevice>, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(query)?;
+            check_text(exact)?;
+            Ok(list(
+                tx,
+                "SELECT d.id,d.status='active',u.status='active',p.vlan_id,p.policy_version,
+                      (SELECT count(*) FROM certificates c WHERE c.device_id=d.id),
+                      (SELECT count(*) FROM certificates c JOIN certificate_revocations r
+                         ON r.cert_id=c.id WHERE c.device_id=d.id),
+                      (SELECT count(*) FROM certificates c JOIN grants g ON g.cert_id=c.id
+                         JOIN accounting_bindings b ON b.grant_id=g.id
+                         WHERE c.device_id=d.id AND b.closed_at IS NULL)
+                 FROM devices d JOIN users u ON u.id=d.user_id
+                 LEFT JOIN device_policies p ON p.device_id=d.id
+                 WHERE (?1 IS NULL OR instr(lower(d.id),lower(?1))>0) AND (?2 IS NULL OR d.id=?2)
+                 ORDER BY d.id LIMIT ?3",
+                params![query, exact, limit],
+                |row| {
+                    Ok(ConsoleDevice {
+                        id: row.get(0)?,
+                        active: row.get(1)?,
+                        owner_active: row.get(2)?,
+                        vlan: row.get(3)?,
+                        policy_version: row.get(4)?,
+                        credential_count: row.get(5)?,
+                        revoked_credentials: row.get(6)?,
+                        open_bindings: row.get(7)?,
+                    })
+                },
+            )?)
+        })
+    }
+
+    /// List verified accounting bindings with their grant-owned address observations.
+    pub fn console_sessions(
+        &self,
+        token: &[u8; 32],
+        filter: ConsoleSessionFilter<'_>,
+        limit: u16,
+    ) -> Result<Vec<ConsoleSession>, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(filter.device)?;
+            check_text(filter.nas)?;
+            check_text(filter.query)?;
+            if filter.trace_id.is_some_and(|id| id <= 0)
+                || filter.transport.is_some_and(|name| !matches!(name, "udp" | "radsec"))
+            {
+                return Err(ConsoleError::Invalid);
+            }
+            let mut sessions = list(
+                tx,
+                "SELECT t.id,c.device_id,b.nas_id,t.family,t.transport,g.vlan_id,
+                        g.policy_version,g.issued_at,b.closed_at,r.cert_id IS NOT NULL,g.id
+                 FROM accounting_bindings b
+                 JOIN auth_traces t ON t.id=b.accept_trace_id AND t.nas_id=b.nas_id AND t.decision='accept'
+                 JOIN grants g ON g.id=b.grant_id AND g.nas_id=b.nas_id AND g.trace_id=CAST(t.id AS TEXT)
+                 JOIN certificates c ON c.id=g.cert_id
+                 LEFT JOIN certificate_revocations r ON r.cert_id=g.cert_id
+                 WHERE (?1 IS NULL OR c.device_id=?1) AND (?2 IS NULL OR t.id=?2)
+                       AND (?3 IS NULL OR (b.closed_at IS NULL)=?3)
+                       AND (?4 IS NULL OR t.transport=?4) AND (?5 IS NULL OR b.nas_id=?5)
+                       AND (?6 IS NULL OR instr(lower(c.device_id),lower(?6))>0
+                                      OR instr(lower(b.nas_id),lower(?6))>0)
+                 ORDER BY t.id DESC LIMIT ?7",
+                params![filter.device, filter.trace_id, filter.open, filter.transport,
+                        filter.nas, filter.query, limit],
+                |row| {
+                    let entry = ConsoleSession {
+                        trace_id: row.get(0)?,
+                        device_id: row.get(1)?,
+                        nas_id: row.get(2)?,
+                        family: row.get(3)?,
+                        transport: row.get(4)?,
+                        vlan: row.get(5)?,
+                        policy_version: row.get(6)?,
+                        issued_at: row.get(7)?,
+                        closed_at: row.get(8)?,
+                        revoked: row.get(9)?,
+                        addresses: Vec::new(),
+                        addresses_truncated: false,
+                    };
+                    Ok((entry, row.get::<_, String>(10)?))
+                },
+            )?;
+            for (entry, grant) in &mut sessions {
+                entry.addresses = list(
+                    tx,
+                    "SELECT family,address,prefix_len,source,first_seen,last_seen,expires_at
+                     FROM session_addresses WHERE grant_id=?1
+                     ORDER BY expires_at IS NOT NULL,last_seen DESC,family,address,prefix_len,source,first_seen DESC
+                     LIMIT ?2",
+                    params![grant.as_str(), MAX_ROWS + 1],
+                    |row| {
+                        Ok(ConsoleAddress {
+                            address: ip(row, 0, 1)?,
+                            prefix: row.get(2)?,
+                            source: row.get(3)?,
+                            first_seen: row.get(4)?,
+                            last_seen: row.get(5)?,
+                            expires_at: row.get(6)?,
+                        })
+                    },
+                )?;
+                entry.addresses_truncated = entry.addresses.len() > usize::from(MAX_ROWS);
+                entry.addresses.truncate(usize::from(MAX_ROWS));
+            }
+            Ok(sessions.into_iter().map(|(entry, _)| entry).collect())
+        })
+    }
+
+    /// List persisted endpoint registrations and most recent stored NAS observations.
+    pub fn console_nas(
+        &self,
+        token: &[u8; 32],
+        exact: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<ConsoleNas>, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(exact)?;
+            let mut entries = list(
+                tx,
+                "SELECT id,enabled FROM nas_devices WHERE ?1 IS NULL OR id=?1 ORDER BY id LIMIT ?2",
+                params![exact, limit],
+                |row| {
+                    Ok(ConsoleNas {
+                        id: row.get(0)?,
+                        enabled: row.get(1)?,
+                        endpoints: Vec::new(),
+                        endpoints_truncated: false,
+                        observations: Vec::new(),
+                    })
+                },
+            )?;
+            for entry in &mut entries {
+                entry.endpoints = list(
+                    tx,
+                    "SELECT purpose,transport,family,address,scope,port,enabled
+                     FROM nas_endpoints WHERE nas_id=?1
+                     ORDER BY purpose,transport,family,address,scope,port LIMIT ?2",
+                    params![entry.id, MAX_ROWS + 1],
+                    |row| {
+                        Ok(ConsoleEndpoint {
+                            purpose: row.get(0)?,
+                            transport: row.get(1)?,
+                            address: ip(row, 2, 3)?,
+                            scope: row.get(4)?,
+                            port: row.get(5)?,
+                            enabled: row.get(6)?,
+                        })
+                    },
+                )?;
+                entry.endpoints_truncated = entry.endpoints.len() > usize::from(MAX_ROWS);
+                entry.endpoints.truncate(usize::from(MAX_ROWS));
+                entry.observations = list(
+                    tx,
+                    "SELECT family,transport,max(created_at) FROM auth_traces
+                     WHERE nas_id=?1 GROUP BY family,transport ORDER BY family,transport",
+                    [&entry.id],
+                    |row| {
+                        Ok(ConsoleObservation {
+                            family: row.get(0)?,
+                            transport: row.get(1)?,
+                            last_at: row.get(2)?,
+                        })
+                    },
+                )?;
+            }
+            Ok(entries)
+        })
+    }
+
+    /// List credential metadata and invitation states for an exact device or all devices.
+    /// This projection omits token hashes, CSR digests, serials, pins and certificate receipts.
+    pub fn console_enrollment(
+        &self,
+        token: &[u8; 32],
+        device: Option<&str>,
+        limit: u16,
+    ) -> Result<ConsoleEnrollment, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(device)?;
+            let certificates = list(
+                tx,
+                "SELECT CAST(c.rowid AS TEXT),c.device_id,
+                        CASE WHEN length(c.issuer_id)>16 THEN substr(c.issuer_id,1,16)||'…'
+                             ELSE c.issuer_id END,
+                        c.not_before,c.not_after,r.revoked_at
+                 FROM certificates c LEFT JOIN certificate_revocations r ON r.cert_id=c.id
+                 WHERE ?1 IS NULL OR c.device_id=?1
+                 ORDER BY c.not_before DESC,c.rowid DESC LIMIT ?2",
+                params![device, limit],
+                |row| {
+                    Ok(ConsoleCertificate {
+                        id: row.get(0)?,
+                        device_id: row.get(1)?,
+                        issuer_id: row.get(2)?,
+                        not_before: row.get(3)?,
+                        not_after: row.get(4)?,
+                        revoked_at: row.get(5)?,
+                    })
+                },
+            )?;
+            let invitations = list(
+                tx,
+                "SELECT i.device_id,i.renewal,i.created_at,i.expires_at,s.issued_at
+                 FROM enrollment_invitations i
+                 LEFT JOIN certificate_issuances s ON s.token_hash=i.token_hash
+                 WHERE ?1 IS NULL OR i.device_id=?1
+                 ORDER BY i.created_at DESC,i.rowid DESC LIMIT ?2",
+                params![device, limit],
+                |row| {
+                    Ok(ConsoleInvitation {
+                        device_id: row.get(0)?,
+                        renewal: row.get(1)?,
+                        created_at: row.get(2)?,
+                        expires_at: row.get(3)?,
+                        issued_at: row.get(4)?,
+                    })
+                },
+            )?;
+            Ok(ConsoleEnrollment {
+                certificates,
+                invitations,
+            })
+        })
+    }
+
+    /// Read the current policy and usable recorded revisions in the same snapshot.
+    pub fn console_policy(
+        &self,
+        token: &[u8; 32],
+        device: &str,
+        limit: u16,
+    ) -> Result<ConsolePolicy, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(Some(device))?;
+            let (current, _) = checked_policy(tx, device)?;
+            let history = list(
+                tx,
+                "SELECT h.vlan_id,h.policy_version FROM policy_history h WHERE h.device_id=?1
+                 AND NOT EXISTS (SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
+                     WHERE c.device_id=h.device_id AND g.policy_version=h.policy_version
+                       AND g.vlan_id<>h.vlan_id)
+                 ORDER BY h.policy_version DESC LIMIT ?2",
+                params![device, limit],
+                |row| {
+                    Ok(PolicySnapshot {
+                        vlan: row.get(0)?,
+                        version: row.get(1)?,
+                    })
+                },
+            )?;
+            Ok(ConsolePolicy { current, history })
+        })
+    }
+
+    /// Read committed revocation and accounting evidence. Live enforcement is unobserved here.
+    pub fn console_enforcement(
+        &self,
+        token: &[u8; 32],
+        device: Option<&str>,
+        limit: u16,
+    ) -> Result<ConsoleEnforcement, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(device)?;
+            let revocations = list(
+                tx,
+                "SELECT c.device_id,CAST(c.rowid AS TEXT),r.actor,r.reason,r.revoked_at,o.queued_at,
+                        (SELECT count(*) FROM grants g JOIN accounting_bindings b ON b.grant_id=g.id
+                         WHERE g.cert_id=c.id AND b.closed_at IS NULL)
+                 FROM certificate_revocations r JOIN certificates c ON c.id=r.cert_id
+                 LEFT JOIN revocation_outbox o ON o.cert_id=r.cert_id
+                 WHERE ?1 IS NULL OR c.device_id=?1
+                 ORDER BY r.revoked_at DESC,c.rowid DESC LIMIT ?2",
+                params![device, limit],
+                |row| {
+                    Ok(ConsoleRevocation {
+                        device_id: row.get(0)?,
+                        certificate_id: row.get(1)?,
+                        actor: row.get(2)?,
+                        reason: row.get(3)?,
+                        revoked_at: row.get(4)?,
+                        queued_at: row.get(5)?,
+                        open_bindings: row.get(6)?,
+                    })
+                },
+            )?;
+            Ok(ConsoleEnforcement {
+                devices: audit(tx, Some("device_disabled"), device, None, limit)?,
+                revocations,
+            })
+        })
+    }
+
+    /// Read the operator audit trail with certificate references and TLS approval targets redacted.
+    pub fn console_audit(
+        &self,
+        token: &[u8; 32],
+        action: Option<&str>,
+        query: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<ConsoleAudit>, ConsoleError> {
+        self.console_read(token, |tx| {
+            check_limit(limit)?;
+            check_text(action)?;
+            check_text(query)?;
+            Ok(audit(tx, action, None, query, limit)?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RevocationReason;
+    use rusqlite::Connection;
+
+    const ADMIN: [u8; 32] = [1; 32];
+    const VIEWER: [u8; 32] = [2; 32];
+
+    fn fixture() -> rusqlite::Result<Store> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(crate::MIGRATION_001)?;
+        crate::migrate_v1(&mut db)?;
+        crate::migrate_v2(&mut db)?;
+        crate::migrate_v3(&mut db)?;
+        crate::migrate_v4(&mut db)?;
+        crate::migrate_v5(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO nas_devices VALUES ('edge',1),('other',1);
+             INSERT INTO nas_endpoints VALUES ('edge','source','udp',4,x'c0000201',0,0,1);
+             INSERT INTO nas_endpoints VALUES ('edge','source','udp',6,x'20010db8000000000000000000000001',0,0,1);
+             INSERT INTO users VALUES ('user','private-name','active');
+             INSERT INTO devices VALUES ('lab-a','user','active'),('lab-b','user','active'),
+                                        ('lab-empty','user','active');
+             INSERT INTO device_policies VALUES ('lab-a',10,1),('lab-b',20,1);
+             INSERT INTO certificates VALUES
+                 ('private-fingerprint-for-a','long-issuer-reference-for-lab',x'01','user','lab-a',1,100),
+                 ('private-fingerprint-for-b','long-issuer-reference-for-lab',x'02','user','lab-b',1,100);",
+        )?;
+        crate::migrate_v6(&mut db)?;
+        crate::migrate_v7(&mut db)?;
+        for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
+            db.execute(
+                "INSERT INTO local_operators VALUES (?1,?2,?3,1)",
+                params![id, &Sha256::digest(token)[..], role],
+            )?;
+        }
+        db.execute_batch(
+            "INSERT INTO auth_traces(id,created_at,nas_id,family,identifier,decision,eap,framed_count,tls_version,tls_group,mode)
+                 VALUES (11,50,'edge',4,3,'accept',1,0,'TLS1.3','X25519','preferred'),
+                        (12,50,'other',6,3,'accept',1,0,'TLS1.3','X25519','preferred');
+             INSERT INTO grants VALUES
+                 ('private-grant-a','edge','private-fingerprint-for-a','11',1,10,50),
+                 ('private-grant-b','other','private-fingerprint-for-b','12',1,20,50);
+             INSERT INTO accounting_bindings VALUES
+                 ('private-grant-a','edge','reused-session-id',11,NULL),
+                 ('private-grant-b','other','reused-session-id',12,NULL);
+             INSERT INTO session_addresses VALUES
+                 ('private-grant-a',4,x'c0000229',32,'accounting',51,51,NULL),
+                 ('private-grant-b',4,x'c0000229',32,'accounting',51,51,NULL),
+                 ('private-grant-b',6,x'20010db80000000000000000000000a1',128,'accounting',51,51,52),
+                 ('private-grant-b',6,x'20010db80000000000000000000000a2',128,'accounting',53,53,NULL);
+             INSERT INTO enrollment_invitations VALUES
+                 (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
+        )?;
+        Ok(Store(db))
+    }
+
+    #[test]
+    fn console_reads_authorized_consistent_and_redacted_views() {
+        let mut store = fixture().unwrap();
+        assert_eq!(
+            store.console_operator(&VIEWER).unwrap().role,
+            ConsoleRole::Viewer
+        );
+        assert_eq!(
+            store.console_operator(&ADMIN).unwrap().role,
+            ConsoleRole::Admin
+        );
+        let before = store.0.total_changes();
+        let overview = store.console_overview(&VIEWER, 1).unwrap();
+        assert_eq!(
+            (
+                overview.device_count,
+                overview.active_devices,
+                overview.open_bindings
+            ),
+            (3, 3, 2)
+        );
+        assert_eq!(overview.decisions[0].device_id.as_deref(), Some("lab-b"));
+        assert_eq!(
+            store.console_devices(&VIEWER, Some("-B"), None, 1).unwrap()[0].id,
+            "lab-b",
+        );
+        assert!(
+            store
+                .console_devices(&VIEWER, None, Some("LAB-B"), 1)
+                .unwrap()
+                .is_empty()
+        );
+        let a = &store
+            .console_sessions(
+                &VIEWER,
+                ConsoleSessionFilter {
+                    device: Some("lab-a"),
+                    nas: Some("edge"),
+                    query: Some("DGE"),
+                    open: Some(true),
+                    transport: Some("udp"),
+                    ..ConsoleSessionFilter::default()
+                },
+                1,
+            )
+            .unwrap()[0];
+        let b = &store
+            .console_sessions(
+                &VIEWER,
+                ConsoleSessionFilter {
+                    trace_id: Some(12),
+                    ..ConsoleSessionFilter::default()
+                },
+                1,
+            )
+            .unwrap()[0];
+        assert_eq!(
+            (a.trace_id, a.device_id.as_str(), a.nas_id.as_str()),
+            (11, "lab-a", "edge")
+        );
+        assert_eq!(
+            (b.device_id.as_str(), b.nas_id.as_str(), b.family),
+            ("lab-b", "other", 6)
+        );
+        assert!(
+            b.addresses
+                .iter()
+                .any(|address| address.address == a.addresses[0].address)
+        );
+        assert_eq!(
+            b.addresses
+                .iter()
+                .filter(|address| address.address.is_ipv6())
+                .count(),
+            2
+        );
+        assert_eq!(b.addresses[2].expires_at, Some(52));
+        let nas = &store.console_nas(&VIEWER, Some("edge"), 1).unwrap()[0];
+        assert_eq!(nas.endpoints.len(), 2);
+        assert_eq!(
+            (nas.observations[0].family, nas.observations[0].last_at),
+            (4, 50)
+        );
+        let credentials = store.console_enrollment(&VIEWER, Some("lab-b"), 1).unwrap();
+        assert_eq!(credentials.certificates.len(), 1);
+        assert_eq!(credentials.invitations.len(), 1);
+        assert!(credentials.invitations[0].issued_at.is_none());
+        assert!(!format!("{credentials:?}").contains("private-fingerprint-for-b"));
+        assert_eq!(
+            store.console_policy(&VIEWER, "lab-b", 1).unwrap().history[0].vlan,
+            20
+        );
+        assert_eq!(store.0.total_changes(), before);
+
+        for device in ["lab-a", "lab-empty"] {
+            store
+                .revoke_device(&ADMIN, device, RevocationReason::Retired)
+                .unwrap();
+        }
+        let enforcement = store
+            .console_enforcement(&VIEWER, Some("lab-a"), 1)
+            .unwrap();
+        assert_eq!(enforcement.devices[0].target_id, "lab-a");
+        assert_eq!(enforcement.revocations[0].open_bindings, 1);
+        assert!(enforcement.revocations[0].queued_at.is_some());
+        let empty = store
+            .console_enforcement(&VIEWER, Some("lab-empty"), 1)
+            .unwrap();
+        assert_eq!(empty.devices[0].target_id, "lab-empty");
+        assert!(empty.revocations.is_empty());
+        let audit = store
+            .console_audit(&VIEWER, Some("certificate_revoked"), None, 1)
+            .unwrap();
+        assert_eq!(
+            audit[0].target_id,
+            enforcement.revocations[0].certificate_id
+        );
+        let disable = store
+            .console_audit(&VIEWER, Some("device_disabled"), Some("LAB-A"), 1)
+            .unwrap();
+        assert_eq!(disable[0].target_id, "lab-a");
+        assert!(
+            store
+                .console_audit(
+                    &VIEWER,
+                    Some("certificate_revoked"),
+                    Some("private-fingerprint-for-a"),
+                    1
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.console_policy(&VIEWER, "lab-a", 1),
+            Err(ConsoleError::Conflict)
+        ));
+
+        store
+            .0
+            .execute(
+                "UPDATE local_operators SET enabled=0 WHERE id='observer'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.console_operator(&VIEWER),
+            Err(ConsoleError::Forbidden)
+        ));
+        assert!(matches!(
+            store.console_sessions(
+                &VIEWER,
+                ConsoleSessionFilter {
+                    device: Some("lab-a"),
+                    ..ConsoleSessionFilter::default()
+                },
+                1,
+            ),
+            Err(ConsoleError::Forbidden)
+        ));
+        assert!(matches!(
+            store.console_devices(&ADMIN, None, None, 101),
+            Err(ConsoleError::Invalid)
+        ));
+    }
+}

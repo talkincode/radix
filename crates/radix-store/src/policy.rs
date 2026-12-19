@@ -37,7 +37,7 @@ fn remember(tx: &Transaction<'_>, device: &str, policy: PolicySnapshot) -> Resul
 
 // Direct provisioning can precede the first managed change. Reads and writes
 // must agree on whether this version identifies a single, current VLAN.
-fn checked_policy(
+pub(crate) fn checked_policy(
     tx: &Transaction<'_>,
     device: &str,
 ) -> Result<(PolicySnapshot, bool), PolicyError> {

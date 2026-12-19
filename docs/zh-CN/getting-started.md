@@ -109,6 +109,17 @@ python3 tests/management.py target/debug/radix-server
 
 第一项测试检查地址复用，并区分 NAS 传输与终端地址。第二项先在没有授权记录时按设备查询当前策略，再检查 HTTPS 客户端认证、操作员权限、版本冲突和回滚后的 VLAN。预期看到 `Current policy lookup without grants and after rollback passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在管理测试命令末尾加上 `--require-hybrid`。详见[实验部署](deployment.md#审计查询与策略管理)与 [M4 验证说明](../m4.md)。
 
+## 验证浏览器管理台
+
+沿用 EAP-TLS 实验依赖，启用两种地址族的回环，确保 UDP 18120–18121、TCP 18443 和 19443 端口空闲。测试使用临时凭据和数据库，验证管理台及相关的登记与认证流程。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/console.py target/debug/radix-server
+```
+
+IPv4、IPv6 和双栈监听配置各应输出 `Console pages, roles, workflows and recovery passed`。如需用自己的实验凭据在浏览器中打开管理台，参见[启用浏览器管理台](deployment.md#启用浏览器管理台)。
+
 ## 验证 TLS 审批
 
 沿用证书登记实验依赖，启用两种地址族的回环，使用链接到 OpenSSL 3.5 或更高版本的 Python。确保 UDP 18120–18121、TCP 18208、18443 和 19443 端口空闲。测试使用临时数据库与凭据。

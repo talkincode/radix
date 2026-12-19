@@ -9,7 +9,7 @@ The first complete workflow starts with a new device requesting credentials and 
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
 | [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, read-only session rechecks, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI and management HTTPS, optional read-only MCP process | Management UI |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI, management HTTPS and browser console, optional read-only MCP process | — |
 
 ## Address families and identity
 
@@ -39,7 +39,9 @@ The [synthetic control exercise](m3.md#recheck-a-revoked-session) uses a separat
 
 Verify loss of live access separately. Failed enforcement can be retried. Never disconnect users in bulk by username. Use one consistent snapshot per decision. Directory, AI, operations platform and extension failures must never broaden access.
 
-The planned management UI uses Rust server-side rendering, separate enrollment and administration roles, protected sessions and request forgery protection for writes. AI defaults to off. The [MCP adapter](m6.md) runs as a separate process on Unix. It uses `Store::viewer_audit_search` for each call. Only viewer credentials work here. The MCP client cannot submit policy writes. A trusted administrator reviews changes independently and applies them through management HTTPS.
+The opt-in [browser console](m4.md#browser-console) serves Rust-rendered HTML and embeds CSS and JavaScript in the binary. It uses `/console/` on management HTTPS and shares the dedicated operator CA, bounded readers and serialized writer. The separate enrollment listener still handles certificate issuance and renewal. Browser sign-in uses a local operator token and the verified client certificate. The server binds a process-local session to that certificate and HTTPS origin, checks the current operator before serving protected data and validates Origin and CSRF on form submissions. Policy changes, invitations and revocations use operation-specific reviews and the existing audited store transactions. Local host controls remain available for independent recovery.
+
+AI defaults to off. The [MCP adapter](m6.md) runs as a separate process on Unix. It uses `Store::viewer_audit_search` for each call. Only viewer credentials work here. The MCP client cannot submit policy writes. A trusted administrator reviews changes independently and applies them through management HTTPS.
 
 ## Builds and compatibility
 
