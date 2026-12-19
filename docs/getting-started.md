@@ -76,9 +76,12 @@ Reuse the Linux dependencies and both loopback families above. The test uses UDP
 cargo build --locked --bin radix-server --example revocation_driver
 python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
+python3 tests/udp_disconnect.py target/debug/radix-server
 ```
 
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
+
+The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. It exercises a valid ACK, NAK, timeout and refusal before dispatch.
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 

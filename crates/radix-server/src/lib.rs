@@ -1,6 +1,7 @@
 //! Shared application entry point. Certificate authentication requires explicit configuration.
 mod admin;
 mod config;
+mod disconnect;
 mod eap;
 mod fragments;
 mod https;
@@ -63,6 +64,9 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     if flag.as_deref().is_some_and(|v| v == "audit-search") {
         return admin::audit(&args.collect::<Vec<_>>());
     }
+    if flag.as_deref().is_some_and(|v| v == "disconnect-session") {
+        return disconnect::run(&args.collect::<Vec<_>>());
+    }
     if let Some(command @ ("revoke-device" | "invite-device")) =
         flag.as_deref().and_then(|v| v.to_str())
     {
@@ -72,13 +76,14 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nMCP requires a private viewer token file on Unix. Other operator commands read the token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
+                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nMCP requires a private viewer token file on Unix. Other operator commands read credentials from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
                 admin::REVOKE,
                 admin::INVITE,
                 admin::AUDIT,
                 admin::MCP,
                 admin::tls::REVIEW,
-                admin::tls::APPROVE
+                admin::tls::APPROVE,
+                disconnect::USAGE
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
@@ -98,13 +103,14 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {} | {} | {} | {}",
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {} | {} | {} | {} | {}",
                 admin::REVOKE,
                 admin::INVITE,
                 admin::AUDIT,
                 admin::MCP,
                 admin::tls::REVIEW,
-                admin::tls::APPROVE
+                admin::tls::APPROVE,
+                disconnect::USAGE
             );
             return ExitCode::from(2);
         }

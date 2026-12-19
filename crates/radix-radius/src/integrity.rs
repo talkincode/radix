@@ -8,7 +8,7 @@ use md5::{Digest, Md5};
 use subtle::ConstantTimeEq;
 
 mod disconnect;
-pub use disconnect::{DisconnectEvidence, DisconnectReply};
+pub use disconnect::{DisconnectEvidence, DisconnectReply, DisconnectRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {

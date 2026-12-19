@@ -49,6 +49,8 @@ jobs:
         run: |
           cargo build --locked --example revocation_driver
           python3 tests/enforcement.py target/debug/radix-server
+      - name: M3 operator UDP Disconnect on IPv4 and IPv6
+        run: python3 tests/udp_disconnect.py target/debug/radix-server
       - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
         run: python3 tests/enrollment.py target/debug/radix-server
       - name: M4 read-only diagnostics over accounting history

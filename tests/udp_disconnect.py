@@ -1,0 +1,202 @@
+"""Exercise operator-approved UDP Disconnect on synthetic loopback peers."""
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+from unittest.mock import patch
+
+import enforcement
+import lab_disconnect
+import m1
+import m1_lab as lab
+import m2
+import m3
+from m0 import ZERO, attr
+
+
+NAS = "lab"
+NAS_IDENTIFIER = "lab"
+PRIMARY = b"synthetic-session-a"
+LOST = b"synthetic-session-a-lost"
+SIBLING = b"synthetic-session-b"
+PORT = "ether3"
+
+
+def endpoint(ip, port):
+    return f"[{ip}]:{port}" if ip == lab.V6 else f"{ip}:{port}"
+
+
+@contextmanager
+def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE):
+    env = dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode("ascii"))
+    args = [binary, "disconnect-session", "--config", config]
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            enforcement.send(proc, dict(token=token.hex(), device=device, nas=NAS,
+                                        session=session.hex(), grant=grant.decode(), port=PORT))
+            yield proc
+            assert proc.poll() is not None, "Missing Disconnect result"
+            assert not proc.stdout.read() and not proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+class Peer:
+    """Provide an independent session inventory and answer only exact requests."""
+
+    def __init__(self, sock, ip, slots):
+        self.sock = sock
+        self.ip = ip
+        self.slots = slots.copy()
+        self.ids = set()
+        self.nonces = set()
+
+    def observe(self, proc, session):
+        message = enforcement.receive(proc)
+        nonce = message.get("id")
+        assert message == dict(event="observe", id=nonce)
+        assert len(nonce) == 32 and len(bytes.fromhex(nonce)) == 16 and nonce not in self.ids
+        self.ids.add(nonce)
+        return dict(id=nonce, nas=NAS, nas_identifier=NAS_IDENTIFIER, session=session.hex(),
+                    grant=self.slots.get(session, b"").decode(), port=PORT)
+
+    def request(self, session):
+        wire, sender = self.sock.recvfrom(4096)
+        assert sender[0] == self.ip
+        first = attr(32, NAS_IDENTIFIER.encode()) + attr(44, session)
+        rest = wire[20:]
+        assert rest.startswith(first)
+        proxy = rest[len(first):]
+        assert proxy[:2] == b"\x21\x12"
+        nonce = proxy[2:18]
+        assert len(nonce) == 16 and nonce not in self.nonces
+        self.nonces.add(nonce)
+        attrs = first + attr(33, nonce)
+        assert wire == lab_disconnect._frame(40, wire[1], attrs, ZERO, lab.KEY)
+        assert session in self.slots
+        return wire, sender, attr(33, nonce)
+
+    def reply(self, session, *, code=lab_disconnect.ACK, drop=False):
+        wire, sender, proxy = self.request(session)
+        if code == lab_disconnect.ACK:
+            del self.slots[session]
+        if not drop:
+            self.sock.sendto(lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY),
+                             sender)
+
+    def expect_no_datagram(self):
+        assert not select.select([self.sock], [], [], 0)[0], "Unexpected Disconnect datagram"
+
+
+def scenario(binary, root, ip):
+    m1.build_peer(root)
+    lab.fixtures(root)
+    family = socket.AF_INET6 if ip == lab.V6 else socket.AF_INET
+    # Keep the ordinary auth and accounting listeners separate from the usual lab ports.
+    auth_port = 18146
+    with patch.object(lab, "PORT", auth_port), socket.socket(family, socket.SOCK_DGRAM) as control:
+        control.bind((ip, 0))
+        control.settimeout(4)
+        with lab.server(binary, root, [ip], port=auth_port, fragment_size=300) as db:
+            m3.enroll(root, db)
+            slots = {}
+            for session, cert, vlan in ((PRIMARY, "a", 10), (LOST, "a", 10), (SIBLING, "b", 20)):
+                grant = slots[session] = m1.authenticate(root, db, ip, "TLS1.2", cert=cert,
+                                                         expected_vlan=vlan)
+                enforcement.record(ip, (NAS, session), m2.START, grant)
+            peer = Peer(control, ip, slots)
+            config = root / "disconnect.toml"
+            config.write_text((root / "radix.toml").read_text() + f"""
+[udp_disconnect]
+nas = "{NAS}"
+nas_identifier = "{NAS_IDENTIFIER}"
+bind = "{endpoint(ip, 0)}"
+endpoint = "{endpoint(ip, control.getsockname()[1])}"
+""")
+
+            def start(session=PRIMARY, **options):
+                return attempt(binary, config, session, slots[session], **options)
+
+            with start() as proc:
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+            m3.revoke(binary, root / "test.db", expected=2)
+            committed = m3.snapshot(db)
+
+            for token in (m3.VIEWER, m3.DISABLED):
+                with start(token=token) as proc:
+                    enforcement.result(proc, "denied")
+                peer.expect_no_datagram()
+            with start(SIBLING) as proc:
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+
+            with start() as proc:
+                stale = peer.observe(proc, PRIMARY)
+                enforcement.send(proc, {**stale, "port": "ether2"})
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+            with start() as proc:
+                peer.observe(proc, PRIMARY)
+                enforcement.send(proc, stale)
+                enforcement.result(proc, "unknown")
+            peer.expect_no_datagram()
+
+            with start() as proc:
+                observed = peer.observe(proc, PRIMARY)
+                with db:
+                    db.execute("UPDATE local_operators SET role='viewer' WHERE id='owner'")
+                enforcement.send(proc, observed)
+                enforcement.result(proc, "denied")
+            peer.expect_no_datagram()
+            with db:
+                db.execute("UPDATE local_operators SET role='admin' WHERE id='owner'")
+
+            with start(LOST) as proc:
+                enforcement.send(proc, peer.observe(proc, LOST))
+                peer.reply(LOST, drop=True)
+                enforcement.result(proc, "unknown")
+            peer.expect_no_datagram()
+            assert LOST not in peer.slots and peer.slots[SIBLING] == slots[SIBLING]
+            with start(LOST) as proc:
+                enforcement.send(proc, peer.observe(proc, LOST))
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+
+            with start() as proc:
+                enforcement.send(proc, peer.observe(proc, PRIMARY))
+                peer.reply(PRIMARY, code=lab_disconnect.NAK)
+                enforcement.result(proc, "nak")
+            peer.expect_no_datagram()
+            assert peer.slots[PRIMARY] == slots[PRIMARY]
+            with start() as proc:
+                enforcement.send(proc, peer.observe(proc, PRIMARY))
+                peer.reply(PRIMARY)
+                enforcement.result(proc, "ack")
+            peer.expect_no_datagram()
+            assert peer.slots == {SIBLING: slots[SIBLING]}
+            assert m3.snapshot(db) == committed, "CLI altered accounting state without a NAS Stop"
+            for session in (LOST, PRIMARY):
+                enforcement.record(ip, (NAS, session), m2.STOP, slots[session])
+            m2.owners(db, (NAS, slots[SIBLING]))
+            m1.authenticate(root, db, ip, "TLS1.2", expected="reject_revoked")
+            m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
+    print(f"UDP Disconnect over {'IPv6' if ip == lab.V6 else 'IPv4'}: exact ACK, NAK and lost reply passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    if m1.PIPE or not __debug__:
+        raise SystemExit("This test requires assertions and UDP loopback")
+    for ip in (lab.V4, lab.V6):
+        with tempfile.TemporaryDirectory() as directory:
+            scenario(args.binary.resolve(), Path(directory), ip)

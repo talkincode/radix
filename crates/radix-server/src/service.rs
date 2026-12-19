@@ -4,7 +4,7 @@ use crate::{
     https, radsec,
 };
 #[path = "session.rs"]
-mod session;
+pub(crate) mod session;
 #[path = "tls_policy.rs"]
 pub(crate) mod tls_policy;
 use radix_radius::{Code, verify_request};
