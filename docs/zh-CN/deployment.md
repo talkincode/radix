@@ -173,6 +173,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 [虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
 
+RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。合成记录不能证明实机准入。
+
 [单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。
 
 ## 审计查询与策略管理

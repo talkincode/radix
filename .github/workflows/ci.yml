@@ -25,6 +25,8 @@ jobs:
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: python3 crates/radix-store/tests/schema.py -v
+      - name: A05, A06, A09 and A11 offline wired pilot records
+        run: python3 tests/routeros_pilot.py
       - run: cargo run --locked --bin radix-server -- --self-check
       - name: Install loopback test clients and OpenSSL development headers
         run: |

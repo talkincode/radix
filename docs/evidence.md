@@ -10,7 +10,11 @@ The [Linux run](https://github.com/talkincode/radix/actions/runs/50493838038) fo
 
 [All four jobs](https://github.com/talkincode/radix/actions/runs/50498581963) passed for [f07080e](https://github.com/talkincode/radix/commit/f07080ec656b94671ec5b3b1916a9741387608e8). The [Linux bridge run](https://github.com/talkincode/radix/actions/runs/50498581963/job/155816601751) recorded four TCP exchanges and two UDP deliveries per device after the synthetic ACK. Removing A from VLAN 10 reduced both counts for A to zero. B retained all six observations. The same job rejected the stale approval backup in the harness and restarted with revision 5 on each stack. The separate management link and live IPv6 address change are later tests.
 
+[Main CI](https://github.com/talkincode/radix/actions/runs/50499608810) passed all four jobs for [ca086a5](https://github.com/talkincode/radix/commit/ca086a5f42ad9bb4084a9ae27a314efa0ed41dc5). The [isolated Linux job](https://github.com/talkincode/radix/actions/runs/50499608810/job/155819799360) verified management rollback during an enrollment link outage on both single stacks. During IPv6 address rotation, the existing TCP stream kept the old address while new requests used the new address. Accounting recovered from a failed write and a late report without changing the grant. The lab then confirmed removal of A alone.
+
 Run the commands in [getting started](getting-started.md) or the [workflow](../.github/workflows/ci.yml) on a disposable Linux runner. Use temporary synthetic identities only. Pipe mode exercises application handlers and does not establish socket behavior. All hardware checks remain open. Authorization, protocol replies, observed NAS state and endpoint traffic are independent results.
+
+For A05, A06, A09 and A11, [offline record checks](routeros.md#offline-record-checks) separate the server decision, installed VLANs, control reply, NAS ownership and dual-stack traffic. [CLI tests](../tests/routeros_pilot.py) use only invented inputs, including those marked as hardware to exercise the manual review path. A consistent report cannot establish admission.
 
 | ID | Reproducible software evidence | Remaining evidence |
 | --- | --- | --- |

@@ -165,3 +165,20 @@ bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
 A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+
+## 核对 RouterOS 有线试点记录
+
+校验工具只依赖 Python 3.11 或更高版本的标准库，离线运行，不连接设备，也不修改设备配置。在仓库根目录用 POSIX shell 创建私有模板。若文件已存在，子 shell 会拒绝覆盖。
+
+```sh
+mkdir -p data
+(umask 077 && set -C && python3 tools/routeros_pilot.py --template > data/pilot.json)
+```
+
+按[单次试验记录说明](../routeros.md#offline-record-checks)填写模板，用仅在本次试验中有效的匿名数字代号表示端口、授权和会话。未观测的字段保留 `null`。不要写入私有标识、凭据或抓包内容，也不要将真实记录提交到仓库。
+
+```sh
+python3 tools/routeros_pilot.py < data/pilot.json
+```
+
+退出码 `0` 表示记录一致。发现矛盾时返回 `1`，即使其他字段缺失也一样。输入无效时返回 `2`。空白模板或没有矛盾但证据不全的记录返回 `3`，缺少证据的结果标为 `unknown`。合成证据不能证明实机准入。实机结果须经人工复核。

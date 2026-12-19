@@ -17,6 +17,7 @@
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 - [Check Disconnect replies](docs/m3.md#synthetic-disconnect-evidence) with synthetic UDP and RadSec peers on loopback. [Test system DNS without fallback](docs/ipv6.md#isolated-system-resolver) across two Linux network namespaces.
 - [Test virtual VLANs](docs/getting-started.md#test-virtual-vlans) on a disposable Linux bridge. Observe TCP connections and UDP traffic over both families before and after removing one port from its VLAN.
+- [Check wired RouterOS pilot records offline](docs/routeros.md#offline-record-checks) for missing or contradictory VLAN, session and dual-stack traffic observations. Hardware admission requires human review.
 - [Disconnect enrollment](docs/m5.md#separate-management-link) while keeping management on a separate virtual link. Verify a policy rollback after a restart and reject a replayed invitation when the link returns.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.

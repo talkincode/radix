@@ -165,3 +165,20 @@ bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
 A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
+
+## Check a wired RouterOS pilot record
+
+The checker uses only the Python 3.11+ standard library. It runs offline without contacting devices or changing their configuration. From the repository root, create a private template in a POSIX shell. The subshell refuses to overwrite an existing file.
+
+```sh
+mkdir -p data
+(umask 077 && set -C && python3 tools/routeros_pilot.py --template > data/pilot.json)
+```
+
+Fill in [one run](routeros.md#offline-record-checks) using anonymous numeric aliases for ports, grants and sessions. Keep unknown values as `null`. Exclude private identifiers, credentials and packet captures. Never commit real records.
+
+```sh
+python3 tools/routeros_pilot.py < data/pilot.json
+```
+
+Exit code `0` means the record is consistent. A contradiction returns `1` even with missing observations. Invalid input returns `2`. A blank template or an incomplete record without contradictions returns `3` with affected results marked `unknown`. Synthetic evidence cannot establish hardware admission. Hardware results require human review.

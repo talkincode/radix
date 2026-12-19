@@ -70,6 +70,8 @@ For A10 the runner keeps the original IPv6 address assigned with zero preferred 
 
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.
 
+In a [wired pilot record](routeros.md#offline-record-checks), `nas_family` describes the NAS link. Enter the two application families independently for each device. Keep unused or unobserved fields null in a single-stack rehearsal. Dual-stack results remain unknown without both sets of required observations. Investigate any reported failure even when the other family is unknown.
+
 - Run each single-stack configuration. On dual stack, explicitly force both families. Automatic route selection proves only the path it chose.
 - During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Compare the [session tests](../tests/m2.py) with the actual NAS session.
 - Before revocation verify A and B can reach their authorized resources over both families. After commit, require A to fail full reauthentication. Independently check NAS state, existing connections and fresh requests over both families. B must remain usable.
