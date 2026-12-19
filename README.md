@@ -31,6 +31,7 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Configure listeners, register a NAS or upgrade SQLite | [Lab deployment](docs/deployment.md) |
 | Understand packet handling and reproduce the tests | [M0 behavior and verification](docs/m0.md) |
 | Review trust boundaries and identity | [Architecture](docs/architecture.md) · [IPv6 and dual stack](docs/ipv6.md) |
+| Review planned hybrid TLS and issuer rotation | [Post-quantum migration](docs/post-quantum.md) · No TLS support in M0 |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 

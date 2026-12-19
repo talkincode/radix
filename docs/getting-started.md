@@ -4,6 +4,8 @@
 
 Use an isolated Linux lab with Git, rustup, a C toolchain for bundled SQLite and the OpenSSL CLI. Run the examples from the repository root. The first build downloads dependencies.
 
+This exercise tests RADIUS/UDP. The OpenSSL command generates a lab secret. M0 cannot negotiate [hybrid TLS](post-quantum.md).
+
 ## Check the build
 
 ```sh

@@ -4,6 +4,8 @@
 
 M0 rejects every supported authentication request that passes integrity checks. Keep the service in an isolated lab. Start from [radix.example.toml](../radix.example.toml). Place the configuration and database in a dedicated, writable directory with restricted access. Keep local configuration, databases, logs and secrets out of Git.
 
+M0 accepts RADIUS/UDP only. Leave TLS policy settings out of the configuration. [Hybrid key exchange and issuer rotation](post-quantum.md) are planned for later milestones.
+
 ## Listeners
 
 `auth_bind` and `acct_bind` each need at least one concrete unicast socket address. Use distinct address and port pairs. IPv6 listeners accept IPv6 only.

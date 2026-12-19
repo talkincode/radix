@@ -17,6 +17,10 @@ The public core must work on IPv4 only, IPv6 only and dual stack. NAS transport,
 
 Migration 002 converts legacy single-address registrations. See the [IPv6 design](ipv6.md) for `nas_endpoints` and `session_addresses`. M2 begins live verification.
 
+## TLS and credential lifecycle
+
+The public core will apply the [post-quantum migration plan](post-quantum.md) independently to EAP-TLS, RadSec, enrollment and administration. Keep key exchange policy separate from certificate signature algorithms and access decisions. Use verified issuer and serial bindings across algorithm changes. A provider upgrade must preserve the configured policy or fail validation. M0 has no TLS listeners or TLS configuration.
+
 ## Planned admission flow
 
 1. **Enroll off the protected network.** Redeem a single-use invitation. Prefer device-held keys and a certificate signing request. Verify the person and device binding on the server. Separate the offline root from the online issuing intermediate CA. Clients verify server name and certificate purpose.
@@ -41,5 +45,5 @@ The first deployment targets a separate Linux host. For amd64 and arm64, measure
 
 ## Interoperability references
 
-- [RFC 5080 `2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) and [RFC 9190 `5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
+- [RFC 5080 §2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) and [RFC 9190 §5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
 - [ToughRADIUS external client tests](https://github.com/talkincode/toughradius/blob/c883d64f537d9e60460ecedfb69cc942aac812e0/test/integration/eap_external_acceptance_test.go#L109-L141) inform scenario selection. Record independent results for Radix.

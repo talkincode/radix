@@ -28,6 +28,7 @@ cargo run --locked --bin radix-server -- --self-check
 
 - [M0 行为与验收](docs/m0.md) · [路线图与验收矩阵](docs/roadmap.md#acceptance-matrix)
 - [系统架构](docs/architecture.md) · [IPv6 与双栈](docs/ipv6.md) · [RouterOS 试点](docs/routeros.md)
+- [后量子迁移计划](docs/post-quantum.md)涵盖混合密钥交换和证书签发机构轮换。M0 尚不支持 TLS。
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 开源许可可选 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

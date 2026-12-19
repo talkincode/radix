@@ -9,6 +9,12 @@
 - For the RadSec phase verify client certificates, server name and mutual trust independently. Map each NAS by certificate. RouterOS uses the fixed RadSec value `radsec`. Check the actual NAS port for UDP Disconnect. Record RadSec reuse and disconnect results by service and version.
 - Test wireless separately. Verify EAP accounting settings, wireless VLAN attributes and fast roaming caches. Count full reauthentication only when the server receives a fresh exchange.
 
+## TLS interoperability
+
+RouterOS hybrid RadSec support is **unknown** until verified on the target version. For [A12](post-quantum.md#acceptance-evidence), record the supplicant's EAP-TLS result and the router's RadSec result independently. Include the negotiated TLS version, group, mode and fragment count where applicable. Associate each A08–A11 run with those observations. Mark UDP transport as inapplicable for TLS.
+
+Use a known hybrid-capable reference peer to test strict mode separately. If RouterOS offers only classical groups, verify that `preferred` records classical negotiation and `required` rejects the connection without retrying over UDP. This rejection verifies policy enforcement only. Keep hybrid interoperability open for that router.
+
 ## Address family checks
 
 Start with an IPv4-only baseline. Repeat on IPv6 only and dual stack following the [address family design](ipv6.md). Record the source family and transport from NAS to Radix, management and enrollment families, endpoint VLAN and application traffic family. Identify RA, SLAAC or DHCPv6 providers and check that traffic takes the intended route.
@@ -29,6 +35,8 @@ Record commit, timestamp, anonymized device aliases, NAS state and endpoint obse
 | Step | Passing result | Evidence |
 | --- | --- | --- |
 | Enrollment | Registration succeeds without protected access. Expired invitation fails. | Pending |
+| A12 TLS policy | Compare classical and hybrid runs, including fragment loss, retries and a policy change on a reused RadSec connection. Record per-peer results. | Pending |
+| A13 Issuer rotation | Renew A under the new issuer. Verify B remains connected and revoked credentials stay denied after trust rollback. | Pending |
 | Two devices | Same anonymous outer identity, different certificates. A enters VLAN 10 and B enters VLAN 20. Verify bridge ports, addresses, allowed resources and isolation. | Pending |
 | Revoke A | Record commit and published policy versions. Compare disconnect acknowledgment, NAS sessions and endpoint results. B stays connected. | Pending |
 | Restart | A fails reauthentication and B works. Exercise power loss separately. | Pending |

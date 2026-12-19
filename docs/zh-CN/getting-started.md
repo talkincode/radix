@@ -4,6 +4,8 @@
 
 在隔离的 Linux 测试机上准备 Git、rustup、编译内置 SQLite 所需的 C 工具链和 OpenSSL 命令行工具。以下命令均在仓库根目录运行。首次构建需要下载依赖。
 
+本实验验证 RADIUS/UDP。OpenSSL 命令用于生成实验密钥。M0 尚不支持 [TLS 混合密钥交换](../post-quantum.md)。
+
 ## 检查构建
 
 ```sh

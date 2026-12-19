@@ -1,0 +1,47 @@
+# Post-quantum migration
+
+**Design target for the first public release.** M0 serves RADIUS/UDP only. It has no TLS policy settings. The public core will support hybrid TLS 1.3 key exchange without requiring every device to upgrade at once. Track delivery in [A12 and A13](roadmap.md#acceptance-scenarios).
+
+## What each handshake protects
+
+| Stage | Connection | What to verify |
+| --- | --- | --- |
+| M1 | EAP-TLS between the supplicant and Radix | Verify the device certificate and enrollment. Test a complete exchange through a pass-through authenticator. |
+| M2 | RadSec between the NAS and Radix | Verify mutual trust and NAS identity. Check the group on the actual connection carrying each request. |
+| M3 | Enrollment and renewal over HTTPS | Verify the service identity before redeeming an invitation or submitting a renewal. |
+| M4 | Management HTTPS and APIs | Verify the service identity and enforce administrator permissions separately. Apply the same policy to future TLS-based MCP endpoints. |
+
+A switch can forward a hybrid EAP-TLS exchange over ordinary RADIUS/UDP. The UDP hop still has its existing protection. Conversely, a hybrid RadSec connection tells us nothing about the device's EAP-TLS handshake. Neither result establishes protection for application traffic after admission. Keep the RADIUS/UDP wire format unchanged.
+
+## Key exchange policy
+
+Use [rustls with the aws-lc-rs provider](https://docs.rs/rustls/latest/rustls/manual/_04_features/index.html) for the initial implementation. Select groups explicitly and check the provider at startup. The first hybrid group is [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html), combining X25519 with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final). Use the library's implementation.
+
+Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. These names describe intended behavior and are unavailable in M0.
+
+| Mode | Peer offers hybrid and classical shares | Classical-only peer |
+| --- | --- | --- |
+| `preferred` (default) | Prefer hybrid TLS 1.3 | Allow an approved classical group within the service's TLS version policy. Record the classical result. |
+| `required` | Accept only hybrid TLS 1.3 | Reject, including TLS 1.2. |
+| `disabled` | Select an approved classical group | Allow an approved classical group. |
+
+Reject any exchange without a permitted group. Preserve certificate validation in all modes. Never retry a failed handshake under a weaker policy or switch from RadSec to UDP on failure. If the configured provider cannot implement the selected policy, reject the configuration before readiness or retain the last valid policy on reload.
+
+When tightening policy, stop accepting new work on incompatible persistent connections. Require a fresh handshake. Keep EAP-TLS resumption off initially. Any future resumption must enforce current policy and revocations.
+
+## Certificate migration
+
+Hybrid key exchange protects session establishment. Certificate signatures are a separate migration. Keep existing certificate formats interoperable. Evaluate [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) later with real supplicants, key stores and issuing software. The first release makes no claim of post-quantum certificate authentication.
+
+At M3, allow an administrator to stage a replacement issuer, distribute trust, renew a test device and verify its new credential before retiring the old issuer. Use distinct issuer IDs even when display names match. Preserve the immutable issuer and serial binding for each credential. Reissuance creates a new record for the same owner and device. Rolling back issuance or trust must preserve revocations and disabled devices.
+
+## Acceptance evidence
+
+For each run record the build, TLS provider version, peer version, service, transport family, policy version and mode, TLS version, negotiated group, signature algorithms and outcome. Keep EAP and RadSec observations separate in the redacted trace. Record a missing observation as unknown. An offered group or a configured preference cannot establish hybrid negotiation. Exclude keys, tickets, raw certificates and packet captures.
+
+- **A12 negotiation.** Exercise each table cell with independent peers. Include a hybrid-only peer against `disabled`, an invalid certificate with a permitted group and a provider missing the required group. Verify that failed handshakes cannot create a grant, consume an invitation or authorize an API call. Verify that an administrator can change modes and a read-only operator cannot. Switch a classical RadSec connection to `required` and verify it cannot carry new requests. Restore the previous policy through independent management and retry with fresh connections.
+- **A02 fragmentation.** The hybrid client share alone is [1,216 bytes](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.1). Force [EAP-TLS fragmentation](https://www.rfc-editor.org/rfc/rfc9190.html#section-2.1.9), drop and repeat fragments, bound reassembly and retry after timeout. Expect exactly one grant for a successful exchange. Compare round trips, latency and peak memory against a classical baseline.
+- **A08–A11 hardware.** Run IPv4 only, IPv6 only and both forced paths on dual stack. Repeat isolation, address rotation and revocation checks under the selected policies. Record the [RouterOS pilot](routeros.md) separately from software interoperability.
+- **A13 issuer rotation.** Test overlapping trust with equal serials from distinct issuers. Reject an unauthorized rotation. Interrupt renewal, restart and retry without duplicate issuance. Retire the old issuer, verify rejection, then roll back trust and confirm revoked credentials remain denied while an unaffected device still works.
+
+All cases are pending. Add executable end-to-end tests with each implementation and link the results in the [acceptance matrix](roadmap.md#acceptance-matrix).

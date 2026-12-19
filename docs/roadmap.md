@@ -10,6 +10,8 @@ One Rust binary and local storage should handle enrollment, authentication, auth
 
 The first public release requires independent [IPv4-only, IPv6-only and dual-stack deployments](ipv6.md). M0 establishes the data model. Hardware testing starts in M2. A08–A11 remain open.
 
+The first public release also requires [hybrid TLS 1.3 key exchange and issuer rotation](post-quantum.md) in the public core. Prefer hybrid key exchange by default and let administrators require it per service. Post-quantum certificate signatures remain a later interoperability goal. A12–A13 remain open.
+
 ## Current capabilities
 
 [M0](m0.md) binds UDP listeners, registers NAS sources, signs rejections and records accounting observations. Check the [workspace](../Cargo.toml) version with `cargo run --locked --bin radix-server -- --version`. The [codec](../crates/radix-radius/src/lib.rs), [policy evaluator](../crates/radix-policy/src/lib.rs), [SQLite regression tests](../crates/radix-store/tests/schema.py) and offline self-check are available. Live admission and hardware acceptance are pending.
@@ -28,12 +30,12 @@ Scenarios span milestones. Repeat relevant checks as new capabilities land.
 | Milestone | Observable outcome | Checks |
 | --- | --- | --- |
 | M0 Protocol foundation | Reproducible builds, version checks, valid, malformed and repeated packet handling, multiple NAS endpoints and session addresses | Self-check and foundations for A02, A08, A10 |
-| M1 Certificate authentication | A real EAP-TLS client authenticates using its verified certificate identity | A01, A02 |
-| M2 Networks and sessions | Verify RADIUS, RadSec and accounting over both families. Apply VLAN policy and retain ownership through address rotation | A03, A05, A08–A10 |
-| M3 Enrollment and revocation | Enroll outside the protected network over IPv6 only. Revoke one device and verify live enforcement over both families | A01, A04, A06–A08, A11 |
-| M4 Management and diagnostics | Administer over IPv6 only, search redacted AuthTrace by address or prefix, inspect evidence and roll back policy | A03, A04, A06, A08, A10 |
-| M5 Deployment and recovery | Test external Linux, the target router container and wireless separately. Record hardware, version and family | A05–A11 |
-| M6 Optional operations | Control AI, MCP and extension access. Local decisions remain stable during outages | A04, A06, A07, redaction and approval |
+| M1 Certificate authentication | Authenticate a real EAP-TLS client by verified certificate identity. Exercise classical and hybrid handshakes with fragmentation | A01, A02, A12 |
+| M2 Networks and sessions | Verify RADIUS, RadSec and accounting over both families. Test RadSec negotiation independently of EAP. Apply VLAN policy and retain ownership through address rotation | A03, A05, A08–A10, A12 |
+| M3 Enrollment and revocation | Enroll off-network over IPv6-only HTTPS. Rotate issuers and renew credentials. Revoke one device and verify live enforcement over both families | A01, A04, A06–A08, A11–A13 |
+| M4 Management and diagnostics | Administer over IPv6-only HTTPS, search redacted AuthTrace by address or prefix, inspect negotiated groups and roll back policy | A03, A04, A06, A08, A10, A12 |
+| M5 Deployment and recovery | Test external Linux, the target router container and wireless separately. Record hardware, version, family and TLS interoperability | A05–A13 |
+| M6 Optional operations | Control AI, MCP and extension access. Local decisions remain stable during outages | A04, A06, A07, A12 for TLS endpoints, redaction and approval |
 
 ## Acceptance scenarios
 
@@ -52,6 +54,8 @@ The first pilot uses two devices. Revoke A while B remains connected throughout.
 | A09 Dual-stack isolation | Verify both VLAN assignments. Force IPv4 and IPv6 separately. Each device reaches authorized resources and neither can cross policy boundaries. |
 | A10 Address rotation | Multiple changing IPv6 addresses retain one device's grant. Reuse and late accounting events never merge sessions or disconnect another device. |
 | A11 Dual-stack revocation | A fails full reauthentication. After enforcement both existing and new IPv4 and IPv6 traffic lose protected access. B retains both. Missing evidence means unknown. |
+| A12 TLS negotiation | Verify the [three modes](post-quantum.md#key-exchange-policy) per service and stack. Record the actual group. Enforce hybrid-only policy on fresh and reused connections. Recover after invalid changes without weakening policy. |
+| A13 Issuer rotation | Renew under a replacement issuer without transferring ownership. Distinguish equal serials under different issuers. Retire and restore trust without restoring revoked access. |
 
 ## Acceptance matrix
 
@@ -73,6 +77,8 @@ Each row defines the required behavior. A gap leaves all applicable checks outst
 | Storage and AuthTrace | M0.5, M0.7 | High | Yes | Yes | Upgrade v1 and record redacted decisions | No acknowledgment on write failure | Only verified NAS requests persist | Roll back migration and retry writes | [Storage](../crates/radix-store/src/tests.rs), [process](../tests/m0.py), A10 model |
 | Transport and administration | Planned | High | Yes | Yes | Authenticate, account and administer on all three stacks | Block invalid endpoints or certificates | Known vs unknown NAS, admin vs employee | Restore endpoint and retry | Gap A08, A09 |
 | Certificate admission | Planned | High | Yes | Yes | Admit enrolled client | Reject untrusted certificate | Enrolled vs unknown | Retry after timeout | Gap A01, A02, A08 |
+| TLS key exchange policy | Planned M1–M5 | High | Yes | Yes | Negotiate hybrid on each service and verify the group | Reject classical-only peer in required mode | Admin vs read-only operator | Reject invalid change, restore valid policy and reconnect | Gap A02, A08, A12 |
+| Issuer rotation | Planned M3–M5 | High | Yes | Yes | Renew and authenticate after issuer change | Reject retired issuer | Admin vs employee | Resume interrupted renewal and retain revocations on rollback | Gap A01, A04, A07, A13 |
 | Policy and dynamic VLAN | Planned | High | Yes | Yes | Reach assigned network | Deny unmatched policy | Different groups | Roll back policy and retain revocations | Gap A03, A05, A09 |
 | Accounting and ownership | Planned | High | Yes | Yes | Match accounting to a grant | Avoid conflicting bindings | Registered vs unknown NAS | Retransmit without duplicate sessions | Gap A03, A08, A10 |
 | Enrollment and renewal | Planned | High | Yes | Yes | Enroll from bootstrap network and renew | Reject expired invitation | Owner vs other user | Retry without duplicate issuance | Gap A01, A07, A08 |
