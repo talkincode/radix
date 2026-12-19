@@ -171,6 +171,8 @@ After commit, Radix disables the device and denies new authentication. The JSON 
 
 Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
 
+The [virtual VLAN exercise](getting-started.md#test-virtual-vlans) deliberately delays removal of one bridge port after the synthetic ACK. Only the test harness changes the disposable bridge. Record real NAS membership and endpoint traffic separately during a pilot.
+
 The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces.
 
 ## Audit and policy management

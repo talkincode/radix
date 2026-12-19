@@ -74,6 +74,8 @@ jobs:
           cargo build --locked --bin radix-server --example revocation_driver
           pkg-config --atleast-version=3.5 openssl
           /usr/bin/python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+      - name: A09 and A11 isolated VLANs and dual-stack endpoint probes
+        run: bash tests/isolated-vlans.sh target/debug/radix-server
       - name: Require hybrid EAP-TLS over UDP
         run: /usr/bin/python3 tests/m1.py target/debug/radix-server --require-hybrid
       - name: Require hybrid RadSec over TCP

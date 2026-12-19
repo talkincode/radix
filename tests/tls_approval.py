@@ -1,4 +1,4 @@
-"""A04, A08, A12 and A13. Approve local TLS changes and apply them on restart."""
+"""A04, A07, A08, A12 and A13. Approve TLS changes, restart and restore a managed database."""
 import argparse
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 import hashlib
@@ -19,6 +19,7 @@ import m2
 import m3
 import management
 import radsec
+import recovery
 
 
 def handshake(root, stream, groups=m1.CLASSICAL):
@@ -264,29 +265,46 @@ key_file = "server.key"
         retired = review(3, rotated)
         assert retired == reduced
         approve(3, retired)
-        for restored in (False, True):
-            if restored:
-                stage(signer="other")
-                trust.write_bytes(overlap)
-                assert review(4, retired, signer="other") == rotated
-                approve(4, rotated)
-            with server("disabled", 5 if restored else 4) as connect, patch.object(lab, "KEY", b"radsec"):
+
+        def verify_clients(active, version, expected_new):
+            with server("disabled", version) as connect, patch.object(lab, "KEY", b"radsec"):
                 for ip in ips:
                     with connect(ip) as stream:
                         peer = handshake(root, stream)
-                        m1.authenticate(root, db, ip, "TLS1.3", cert=old, send_fn=peer.send,
+                        m1.authenticate(root, active, ip, "TLS1.3", cert=old, send_fn=peer.send,
                                         expected="reject_revoked")
-                        m1.authenticate(root, db, ip, "TLS1.3", cert=new, send_fn=peer.send,
-                                        expected="reject_revoked" if restored else "reject_untrusted")
-                        m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                        m1.authenticate(root, active, ip, "TLS1.3", cert=new, send_fn=peer.send,
+                                        expected=expected_new)
+                        m1.authenticate(root, active, ip, "TLS1.3", cert="b", expected_vlan=20,
                                         send_fn=peer.send)
                         peer.close()
+
+        verify_clients(db, 4, "reject_untrusted")
+        # Both backups already contain the revocations. Only the final TLS
+        # approval and its audit entry distinguish the current backup.
+        stale, current = root / "before.db", root / "after.db"
+        recovery.backup(db, stale)
+        stage(signer="other")
+        trust.write_bytes(overlap)
+        assert review(4, retired, signer="other") == rotated
+        approve(4, rotated)
+        expected = recovery.checkpoint(db)
+        recovery.backup(db, current)
+
+    # The harness, not the service, knows which approval was last committed.
+    target = root / "restored.db"
+    assert not recovery.restore(stale, target, expected) and not target.exists()
+    assert recovery.restore(current, target, expected)
+    config.write_text(config.read_text().replace('database = "test.db"', 'database = "restored.db"'))
+    with closing(sqlite3.connect(target)) as db:
         assert review(5, rotated, signer="other") == rotated
+        verify_clients(db, 5, "reject_revoked")
         assert m1.count(db, "tls_approvals") == 5
         assert db.execute("""SELECT actor,target_id FROM audit_logs
                              WHERE action='tls_approved' ORDER BY id""").fetchall() == [
             ("owner", value) for value in (initial, strict, rotated, retired, rotated)]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        print("Stale TLS approval backup rejected by harness and managed restart passed", ips)
         print("Approved issuer replacement, retirement, rollback and persistent revocation passed", ips)
 
 

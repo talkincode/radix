@@ -115,7 +115,7 @@ cargo build --locked --bin radix-server
 python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
 ```
 
-三种网络配置均应输出 `TLS roles, audit rollback, retry and RadSec restart policy passed` 和 `Approved issuer replacement, retirement, rollback and persistent revocation passed`。详见[审批 TLS 变更](deployment.md#审批-tls-变更)。批准后需要重启才能生效。
+三种网络配置均应输出 `TLS roles, audit rollback, retry and RadSec restart policy passed`、`Stale TLS approval backup rejected by harness and managed restart passed` 和 `Approved issuer replacement, retirement, rollback and persistent revocation passed`。详见[审批 TLS 变更](deployment.md#审批-tls-变更)。批准后需要重启才能生效。
 
 ## 演练升级和恢复
 
@@ -151,3 +151,14 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 ```
 
 第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。无记录或应答地址族错误时必须阻止写入。恢复记录后，两种单栈环境均应输出 `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.`。外部 DNS、实际路由与终端连通性仍需现场验证。
+
+## 验证虚拟 VLAN
+
+沿用上文的一次性 Linux 环境，内核需支持网桥 VLAN 过滤，并提供 iproute2 的 `bridge` 命令。脚本创建隔离网桥和四个终端网络命名空间，降低权限后再启动 Radix、模拟 NAS 和所有探针。
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-vlans.sh target/debug/radix-server
+```
+
+模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。

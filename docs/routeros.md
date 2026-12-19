@@ -2,6 +2,8 @@
 
 **Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. [M1](m1.md#evidence-and-gaps) and [M2](m2.md#evidence-and-gaps) cover certificate decisions, VLAN responses and session tracking in a lab. Verify these separately on the RB4011. Keep production management and access ports unchanged.
 
+Rehearse the observation sequence with the [isolated virtual VLANs](ipv6.md#isolated-virtual-vlans). The harness controls port membership. Keep these software results separate from the hardware records below.
+
 ## Prepare an isolated lab
 
 - Record the model, RouterOS version, switch chip or Wi-Fi driver, topology, uplink, management network, VLANs and DHCP ranges. Back up the configuration and verify an independent management path and local administrator access.

@@ -115,7 +115,7 @@ cargo build --locked --bin radix-server
 python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
 ```
 
-Expect `TLS roles, audit rollback, retry and RadSec restart policy passed` and `Approved issuer replacement, retirement, rollback and persistent revocation passed` on all three stacks. See [how to approve TLS changes](deployment.md#approve-tls-changes). A restart is required for activation.
+Expect `TLS roles, audit rollback, retry and RadSec restart policy passed`, `Stale TLS approval backup rejected by harness and managed restart passed` and `Approved issuer replacement, retirement, rollback and persistent revocation passed` on all three stacks. See [how to approve TLS changes](deployment.md#approve-tls-changes). A restart is required for activation.
 
 ## Rehearse an upgrade and restore
 
@@ -151,3 +151,14 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 ```
 
 The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+
+## Test virtual VLANs
+
+Use the same disposable Linux environment as above with kernel bridge VLAN filtering and the iproute2 `bridge` command. The script creates an isolated bridge and four endpoint namespaces. It drops privileges before starting Radix, the simulated NAS and all probes.
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-vlans.sh target/debug/radix-server
+```
+
+Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.

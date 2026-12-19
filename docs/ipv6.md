@@ -46,6 +46,20 @@ The [resolver runner](../tests/isolated-resolver.sh) creates separate client and
 
 Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require endpoint tests on both families.
 
+## Isolated virtual VLANs
+
+Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable Linux runner. The [shell](../tests/isolated-vlans.sh) creates a VLAN-filtering bridge without a default VLAN or external uplink. A, B and two resources have separate network namespaces. They share one documentation subnet per family and use permanent neighbor entries, so a failed neighbor lookup cannot stand in for isolation. The [simulated NAS](../tests/vlan_lab.py) authenticates A over IPv6 UDP and B over IPv4 UDP. It checks the signed VLAN attributes and the installed bridge membership. Each endpoint tests IPv4 and IPv6 independently of its NAS transport.
+
+| Phase | A to resource 10 | B to resource 20 | Cross-VLAN access |
+| --- | --- | --- | --- |
+| No access VLANs | Blocked | Blocked | Blocked |
+| A on VLAN 10, B on VLAN 20 | Existing and new TCP succeed, UDP arrives | Existing and new TCP succeed, UDP arrives | Blocked |
+| A revoked, synthetic peer removed A and sent ACK | All three still succeed | All three still succeed | Blocked |
+| Test harness removes A from VLAN 10 | No data on existing TCP, no new connections or UDP delivery | All three still succeed | Blocked |
+
+The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
+
+
 ## Evidence
 
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.

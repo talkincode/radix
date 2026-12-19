@@ -16,13 +16,14 @@
 - [Review and approve TLS changes](docs/deployment.md#approve-tls-changes) locally. On managed databases, a restart requires an exact match with the latest approved modes, trust anchors, server chains, signer and NAS pins.
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 - [Check Disconnect replies](docs/m3.md#synthetic-disconnect-evidence) with synthetic UDP and RadSec peers on loopback. [Test system DNS without fallback](docs/ipv6.md#isolated-system-resolver) across two Linux network namespaces.
+- [Test virtual VLANs](docs/getting-started.md#test-virtual-vlans) on a disposable Linux bridge. Observe TCP connections and UDP traffic over both families before and after removing one port from its VLAN.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.
 - [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running.
 
 ## Try it locally
 
-With Git and rustup installed, run these commands from a shell with a Rust build environment. The repository pins the [toolchain](rust-toolchain.toml).
+With Git and rustup installed, run these commands from a shell with a Rust build environment. The repository pins the [toolchain](rust-toolchain.toml). If you are reading a test branch, switch to that branch after `cd radix` and before building.
 
 ```sh
 git clone https://github.com/talkincode/radix.git
