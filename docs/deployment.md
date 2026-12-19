@@ -301,7 +301,7 @@ The first test requires GCC, OpenSSL development headers and pkg-config. It meas
 
 The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
 
-Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. The test harness detects its deliberately stale copy. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
+Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. A backup can contain every revocation and still accept a retired viewer token. Before starting MCP, verify the reader’s credential digest against a separately protected current record. The test harness rejects its stale copy before creating a destination database. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
 
 ## Optional read-only MCP access
 

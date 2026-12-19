@@ -167,7 +167,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. Also expect `Recovered MCP viewer rotation, rollback and restart passed` on each stack. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. Also expect `Recovered MCP viewer rotation, rollback and restart passed` and `Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.` on each stack. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
 
 ## Verify each stack without fallback
 

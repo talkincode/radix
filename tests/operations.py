@@ -178,6 +178,26 @@ def check_access(test, db, reader, event, change):
     assert management.snapshot(db) == before
 
 
+def restore_reader(isolated, db, stale, credential, event, denial):
+    """Both backups contain the revocation. Only the reader digest changed."""
+    expected = recovery.checkpoint(db)
+    latest = isolated.root / "after-rotation.db"
+    recovery.backup(db, latest)
+    restored = copy(isolated)
+    restored.path = isolated.root / "restored-reader.db"
+    assert not recovery.restore(stale, restored.path, expected)
+    assert not restored.path.exists()
+    assert recovery.restore(latest, restored.path, expected)
+    with session(restored) as old, session(restored, m3.ADMIN) as admin:
+        assert old.search(denied=True) == admin.search(denied=True) == denial
+    with file_session(restored, credential) as current:
+        for address in (m2.FIRST, m2.V4_HOST):
+            assert current.search(address) == [event]
+    with closing(sqlite3.connect(restored.path.as_uri() + "?mode=ro", uri=True)) as check:
+        assert recovery.checkpoint(check) == expected
+    print("Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.")
+
+
 def rotate_viewer(isolated, credential, running, event, denial):
     """Rotate only the recovered reader copy. Its original process stays up."""
     replacement = secrets.token_bytes(32)
@@ -196,6 +216,8 @@ def rotate_viewer(isolated, credential, running, event, denial):
         with file_session(isolated, credential) as early:
             assert early.search(denied=True) == denial
         assert running.search() == [event]
+        stale = isolated.root / "before-rotation.db"
+        recovery.backup(db, stale)
         with db:
             changed = db.execute(update, digests)
             assert changed.rowcount == 1
@@ -208,6 +230,7 @@ def rotate_viewer(isolated, credential, running, event, denial):
         with file_session(isolated, credential) as restarted:
             for address in (m2.FIRST, m2.V4_HOST):
                 assert restarted.search(address) == [event]
+        restore_reader(isolated, db, stale, credential, event, denial)
         assert management.snapshot(db) == before
     print("Recovered MCP viewer rotation, rollback and restart passed")
 

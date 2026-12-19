@@ -22,7 +22,7 @@
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
 - [Enable the browser console](docs/deployment.md#enable-the-browser-console) to sign in with a password or Passkey, assign individual operator capabilities and page through inventory, session and audit records. Authorized operators can review VLAN changes, create invitations and commit local device revocations.
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.
-- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running. After viewer token rotation, restart the reader and verify that the old token is denied.
+- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running. After viewer token rotation, check the backup against the current viewer credential before restoring. Verify that the old token is denied after restart.
 
 ## Try it locally
 
