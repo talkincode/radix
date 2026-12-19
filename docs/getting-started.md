@@ -79,9 +79,13 @@ python3 tests/enforcement.py target/debug/radix-server
 python3 tests/udp_disconnect.py target/debug/radix-server
 ```
 
+Look for `Duplicate Disconnect and delayed ACK preserved B after session reuse`. The synthetic NAS gives B the old session ID before B’s accounting Start arrives. The test delivers A’s original request twice and checks that the delayed ACK cannot complete a different attempt.
+
+The same test also kills the driver and server after the peer removes A. Expect `Post-removal crash preserved B and separated revocation from closure`. After restart, a fresh observation must stop a retry before B’s Start reaches accounting.
+
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
-The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. It exercises a valid ACK, NAK, timeout and refusal before dispatch.
+The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. Keep UDP ports 18146–18147 free. It tests ACK, NAK, timeout and refusal before dispatch. Expect `IPv4 restart and reassignment preserved B without a second Disconnect` and the same message for IPv6. The [single-stack runner](#verify-each-stack-without-fallback) repeats this test without a fallback route.
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
@@ -152,7 +156,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. Also expect `Recovered MCP viewer rotation, rollback and restart passed` on each stack. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
 
 ## Verify each stack without fallback
 
@@ -165,7 +169,7 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. The DNS peer deliberately drops one reply for each of enrollment, renewal, VLAN change and rollback. Allow about eight extra seconds per stack. The script restores DNS after each failure sequence. Expect `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.` on each stack. External DNS, routing and endpoint access still need field tests.
 
 The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 
@@ -190,6 +194,8 @@ mkdir -p data
 ```
 
 Fill in [one run](routeros.md#offline-record-checks) using anonymous numeric aliases for ports, grants and sessions. Keep unknown values as `null`. Exclude private identifiers, credentials and packet captures. Never commit real records.
+
+For each device and family, verify delivery on the same open connection before (`held_before`) and after (`held`) revocation. Check new connections separately in `fresh`. Record the observed `port`, `grant` and `session` under `revocation.target` just before control and `revocation.survivor` afterward, before reauthentication. Expect A and B respectively. Older records without these observations leave A06 and A11 `unknown`. Never fill gaps from the expected result.
 
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json

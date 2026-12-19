@@ -173,13 +173,13 @@ To attempt immediate removal on a compatible NAS, explicitly configure the UDP c
 
 For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), set `require_accounting_selectors = true` and supply the matching port, caller and username evidence in both controller frames.
 
-Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
+Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. If the NAS reports a different grant, stop even when local accounting still points to A. Never use a late ACK to close a new attempt. After a restart, discard previous observations. A new accounting Start can invalidate an observation even when all port selectors still match. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
 
 The [virtual VLAN exercise](getting-started.md#test-virtual-vlans) deliberately delays removal of one bridge port after the synthetic ACK. Only the test harness changes the disposable bridge. Record real NAS membership and endpoint traffic separately during a pilot.
 
-For a wired RouterOS trial, [check the record offline](getting-started.md#check-a-wired-routeros-pilot-record). Keep the authorization decision, Disconnect reply, NAS observations and each family's traffic results separate. [Review the evidence](routeros.md#offline-record-checks) before accepting any hardware result. Synthetic records cannot establish hardware admission.
+For a wired RouterOS trial, [check the record offline](getting-started.md#check-a-wired-routeros-pilot-record). Keep the authorization decision, Disconnect reply, NAS observations and each family's traffic results separate. [Review the evidence](routeros.md#offline-record-checks) before accepting any hardware result. Verify A's target binding, B's unchanged session and delivery on each existing flow before revocation. Synthetic records cannot establish hardware admission.
 
-The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces.
+The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces. Keep the single DNS server and `attempts:1 timeout:2` in this lab. A dropped reply must block the write without a second lookup. After recovery the client retries with the same invitation or policy version.
 
 ## Audit and policy management
 
@@ -189,7 +189,7 @@ An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or 
 target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
 ```
 
-The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity.
+The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity. After a crash, `revoked=true` and `closed=false` can coexist even after peer removal. Recheck the current NAS binding before any retry. A newer Start can close the old accounting binding without a Stop.
 
 For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each `/v1` request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
 
@@ -276,4 +276,4 @@ This feature is off by default. On a trusted Unix host, [provision a dedicated v
 target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
 ```
 
-Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Restart the MCP child after token rotation. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read current policy.
+Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Replacing the token file alone leaves an existing process authorized while its original digest remains valid. After restoring a database, verify the viewer’s current authorization before reconnecting clients. After committing a new digest, confirm that the old process loses access and restart the MCP child with the matching file. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read current policy.
