@@ -197,7 +197,9 @@ cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。脚本暂不投递待处理的控制请求，超时后只终止自己启动的 Radix 子进程。预期输出 `Both devices passed traffic while Radix was offline. Stale observation rejected.`。服务重启后拒绝 A 的两张证书。即便模拟 NAS 返回 Disconnect ACK，两台设备的 IPv4 和 IPv6 流量仍应畅通。
+
+由脚本将 A 移出 VLAN 10。核对两种地址族的 `removed` 和 `late` 结果。A 的新 IPv6 探针先使用轮换后的地址，再使用已弃用的原地址。只有 B 的 UDP 报文仍能送达授权资源，已有和新建 TCP 连接也仅 B 能正常传输数据。预期输出 `Late accounting preserved both B bindings and dual-stack isolation.`。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
 
 ## 核对 RouterOS 有线试点记录
 
