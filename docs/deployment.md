@@ -149,6 +149,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
 
+Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. A synthetic reply neither drains the queue nor proves loss of connectivity. [Single-stack tests](getting-started.md#verify-each-stack-without-fallback) use a temporary loopback DNS peer and leave the host resolver unchanged.
+
 ## Audit and policy management
 
 An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or `admin` can search the current database locally, even with management HTTPS disabled. Supply an IPv4 or IPv6 address or an aligned CIDR prefix and a limit of 1–100.

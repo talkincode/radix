@@ -43,6 +43,10 @@ jobs:
         run: python3 tests/radsec.py target/debug/radix-server
       - name: M3 local revocation, issuer rotation and restart recovery
         run: python3 tests/m3.py target/debug/radix-server
+      - name: M3 revoked session recheck against a synthetic peer
+        run: |
+          cargo build --locked --example revocation_driver
+          python3 tests/enforcement.py target/debug/radix-server
       - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
         run: python3 tests/enrollment.py target/debug/radix-server
       - name: M4 read-only diagnostics over accounting history
@@ -63,7 +67,7 @@ jobs:
           persist-credentials: false
       - name: Build the server and check system TLS libraries
         run: |
-          cargo build --locked --bin radix-server
+          cargo build --locked --bin radix-server --example revocation_driver
           pkg-config --atleast-version=3.5 openssl
           /usr/bin/python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'
       - name: Require hybrid EAP-TLS over UDP
@@ -74,7 +78,7 @@ jobs:
         run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid
       - name: Require hybrid HTTPS management
         run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
-      - name: A08 isolated loopback without fallback in either direction
+      - name: A08 isolated loopback, DNS and session rechecks without fallback
         run: bash tests/isolated-loopback.sh target/debug/radix-server
 
   container:

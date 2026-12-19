@@ -8,7 +8,7 @@ The first complete workflow starts with a new device requesting credentials and 
 | --- | --- | --- |
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, read-only session rechecks, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
 | [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI and management HTTPS, optional read-only MCP process | Management UI |
 
 ## Address families and identity
@@ -34,6 +34,8 @@ M1 implements steps 2–3. M2 adds step 4 and records both TLS layers. M3 implem
 ## Revocation and failure handling
 
 SQLite uses WAL, foreign keys and FULL synchronization on every writer. [Local device revocation](m3.md) authorizes the operator, disables one device and commits revocation, audit and pending enforcement together. Current authorization and replay consult SQLite directly. A future in-memory authorization cache must publish the committed version or block affected stale grants while rebuilding. Restore revocations before accepting requests after a restart.
+
+The [synthetic control exercise](m3.md#recheck-a-revoked-session) uses a separate inventory and compares the owner again at removal. The driver has no control socket. A successful snapshot check grants no continuing permission to act.
 
 Verify loss of live access separately. Failed enforcement can be retried. Never disconnect users in bulk by username. Use one consistent snapshot per decision. Directory, AI, operations platform and extension failures must never broaden access.
 

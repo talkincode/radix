@@ -7,15 +7,14 @@ import ssl
 import sys
 import tempfile
 
+import enforcement
 import enrollment
+from lab_dns import LabDNS, LOOPBACK
 import m1
 import m1_lab as lab
 import m2
 import management
 import radsec
-
-
-LOOPBACK = {4: (socket.AF_INET, lab.V4), 6: (socket.AF_INET6, lab.V6)}
 
 
 def verify_isolation(family):
@@ -53,9 +52,26 @@ def exercise(binary, family, require_hybrid):
             raise SystemExit("Hybrid offers require Python with OpenSSL 3.5+")
         print("GAP: Hybrid offers unavailable. Required mode checks rejection only.")
 
-    for suite in (enrollment, management):
+    for suite, client in ((enrollment, enrollment.Lab), (management, management.Management)):
         with tempfile.TemporaryDirectory() as directory:
-            suite.exercise(binary, Path(directory), [ip])
+            root = Path(directory)
+            resolve = LabDNS(family, pipe=m1.PIPE)
+            probe = client(binary, root, [ip], resolve=resolve)
+            for record in (None, 6 if family == 4 else 4):
+                resolve.record = record
+                before = resolve.queries
+                try:
+                    with probe.connection(ip, denied=False):
+                        raise AssertionError("HTTPS connected without a matching DNS answer")
+                except socket.gaierror as error:
+                    assert error.errno == socket.EAI_NONAME
+                assert resolve.queries == before + 1
+            resolve.record = family
+            before = resolve.queries
+            suite.exercise(binary, root, [ip], resolve=resolve)
+            assert resolve.queries > before
+            transport = "synthetic DNS frames" if m1.PIPE else "loopback UDP DNS"
+            print(f"IPv{family} {suite.__name__} passed with {transport} and no fallback")
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -69,6 +85,9 @@ def exercise(binary, family, require_hybrid):
                 lab.enroll(root, db)
                 lab.enroll(root, db, name="b", vlan=20)
         m2.single_stack(driver, root, ip)
+
+    with tempfile.TemporaryDirectory() as directory:
+        enforcement.exercise(binary, Path(directory), [ip])
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -86,7 +105,7 @@ def exercise(binary, family, require_hybrid):
             print(f"IPv{family} RadSec checks passed in {mode} mode")
     if not m1.PIPE:
         verify_isolation(family)
-    print("DNS, off-network bootstrap, NAS dynamic authorization and hardware traffic remain open.")
+    print("External DNS, off-network bootstrap, NAS dynamic authorization and hardware traffic remain open.")
 
 
 if __name__ == "__main__":

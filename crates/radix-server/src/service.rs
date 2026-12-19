@@ -3,7 +3,8 @@ use crate::{
     eap::{Engine, Replay},
     https, radsec,
 };
-use hmac::{Hmac, Mac};
+#[path = "session.rs"]
+mod session;
 use radix_radius::{Code, verify_request};
 use radix_store::{Accounting, Store, Trace, Transport};
 use serde_json::json;
@@ -261,14 +262,9 @@ impl Handler {
                 return None;
             }
         };
-        let session_token = response.session_id.map(|session| {
-            let mut tag = Hmac::<Sha256>::new_from_slice(digest_key).expect("valid HMAC key");
-            tag.update(b"radix/session/v1\0");
-            tag.update(nas.as_bytes());
-            tag.update(&[0]);
-            tag.update(session);
-            tag.finalize().into_bytes().into()
-        });
+        let session_token = response
+            .session_id
+            .map(|id| session::token(digest_key, nas, id));
         let trace = Trace {
             nas_id: nas,
             family,

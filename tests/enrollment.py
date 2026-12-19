@@ -66,8 +66,9 @@ def snapshot(db):
 
 
 class Lab:
-    def __init__(self, binary, root, ips):
+    def __init__(self, binary, root, ips, *, resolve=None):
         self.binary, self.root, self.ips = binary, root, ips
+        self.resolve = resolve
         self.config = root / "enrollment.toml"
         self.log = root / "https.log"
         self.path = root / "test.db"
@@ -175,6 +176,8 @@ post_quantum = "{mode}"
 
     @contextmanager
     def connection(self, ip, denied):
+        if self.resolve is not None:
+            ip = self.resolve("radix.test")
         if m1.PIPE:
             with self.process(6 if ip == lab.V6 else 4, denied) as proc:
                 def read():
@@ -243,8 +246,8 @@ post_quantum = "{mode}"
         return body
 
 
-def exercise(binary, root, ips):
-    test = Lab(binary, root, ips)
+def exercise(binary, root, ips, *, resolve=None):
+    test = Lab(binary, root, ips, resolve=resolve)
     lab.fixtures(root)
     c_hybrid = m1.build_peer(root)
     (root / "overlap.pem").write_bytes((root / "ca.pem").read_bytes()

@@ -73,8 +73,12 @@ For RadSec hybrid offers, use Python linked to OpenSSL 3.5 or later and add `--r
 Reuse the Linux dependencies and both loopback families above. The test uses UDP ports 18120–18121 and TCP port 18208 and creates temporary operators and devices in isolated databases.
 
 ```sh
+cargo build --locked --bin radix-server --example revocation_driver
 python3 tests/m3.py target/debug/radix-server
+python3 tests/enforcement.py target/debug/radix-server
 ```
+
+The second test uses a synthetic control peer on stdio. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Expect `Control used synthetic stdio only. Hardware removal and endpoint traffic remain unknown.`
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
@@ -129,8 +133,8 @@ Check for `Read-only MCP, role changes, independent policy approval and outage r
 Run as an unprivileged user on a disposable Linux runner with sudo, iproute2, util-linux, GCC, OpenSSL development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The script configures loopback in two new network namespaces and drops privileges before running the tests.
 
 ```sh
-cargo build --locked --bin radix-server
+cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
 ```
 
-The test fails if the other loopback address is reachable. See [the test scope](ipv6.md#isolated-loopback) for remaining DNS, routing and endpoint checks.
+The test fails if the other loopback address is reachable. Enrollment and management clients query A or AAAA over UDP loopback. Missing or wrong-family records must stop the request. Restoring the record allows certificate validation and normal requests. See [the test scope](ipv6.md#isolated-loopback) for host resolver, external DNS, routing and endpoint gaps.

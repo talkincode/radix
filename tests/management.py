@@ -54,8 +54,9 @@ def fixtures(root):
 
 
 class Management:
-    def __init__(self, binary, root, ips):
+    def __init__(self, binary, root, ips, *, resolve=None):
         self.binary, self.root, self.ips = binary, root, ips
+        self.resolve = resolve
         self.driver = binary.parent / "examples/packet_driver" if m1.PIPE else binary
         self.config = root / "management.toml"
         self.log = root / "management.log"
@@ -135,6 +136,8 @@ post_quantum = "{mode}"
 
     @contextmanager
     def connection(self, ip, denied):
+        if self.resolve is not None:
+            ip = self.resolve("radix.test")
         if m1.PIPE:
             with self.process(ip, denied) as proc:
                 def read():
@@ -240,10 +243,10 @@ def fail_then_retry(test, db, ip, route, data, vlan, version):
     assert snapshot(db) == committed
 
 
-def exercise(binary, root, ips):
+def exercise(binary, root, ips, *, resolve=None):
     fixtures(root)
     c_hybrid = m1.build_peer(root)
-    test = Management(binary, root, ips)
+    test = Management(binary, root, ips, resolve=resolve)
     with lab.server(test.driver, root, ips, fragment_size=300) as db:
         m3.enroll(root, db)
         # Simulate a device upgraded without a recoverable version 1.

@@ -11,6 +11,8 @@ mod diagnostics;
 pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
 mod accounting;
 pub use accounting::Accounting;
+mod enforcement;
+pub use enforcement::SessionClaim;
 mod revocation;
 pub use revocation::{Revocation, RevocationReason, RevokeError};
 mod eap;

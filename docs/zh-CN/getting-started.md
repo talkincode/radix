@@ -73,8 +73,12 @@ UDP 实验检查 VLAN 10 和 20、地址轮换、迟到的计费报文和写入�
 沿用上述 Linux 依赖和双栈回环环境。测试使用 UDP 18120–18121 和 TCP 18208 端口，在独立数据库里创建临时操作员和设备。
 
 ```sh
+cargo build --locked --bin radix-server --example revocation_driver
 python3 tests/m3.py target/debug/radix-server
+python3 tests/enforcement.py target/debug/radix-server
 ```
+
+第二项测试只通过标准输入输出连接合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Control used synthetic stdio only. Hardware removal and endpoint traffic remain unknown.`
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
@@ -129,8 +133,8 @@ python3 tests/operations.py target/debug/radix-server
 仅在一次性 Linux 测试机上，以普通用户运行。需要 sudo、iproute2、util-linux、GCC、OpenSSL 开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。脚本在两个新建的网络命名空间内分别配置回环地址，然后降低权限运行测试。
 
 ```sh
-cargo build --locked --bin radix-server
+cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
 ```
 
-如果另一种地址族的回环地址仍可达，测试会失败。此检查不覆盖 DNS、实际路由和终端连通性。详见[单栈验证范围](../ipv6.md#isolated-loopback)。
+如果另一种地址族的回环地址仍可达，测试会失败。注册与管理客户端向回环 UDP 测试服务查询 A 或 AAAA。无记录或地址族错误时必须停止，恢复记录后重新校验证书并完成请求。此检查未覆盖系统解析器、外部 DNS、实际路由和终端连通性。详见[单栈验证范围](../ipv6.md#isolated-loopback)。
