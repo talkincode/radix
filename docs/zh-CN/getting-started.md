@@ -80,6 +80,8 @@ python3 tests/enforcement.py target/debug/radix-server
 
 第二项测试在回环地址上绑定两个临时 UDP 端口，合成对端交换 Disconnect 报文，Rust 驱动通过标准输入输出接收并校验报文。测试检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
+如需单独验证合成控制连接，请准备 Python 3、OpenSSL 和双栈回环环境，运行 `python3 tests/lab_control.py`。测试使用临时 TCP 端口，先拒绝证书未固定的 NAS，再通过同一条双向 TLS 连接投递两次相同请求。两次投递之间，设备 B 接管同一会话号。完整套接字测试应输出 `Synthetic TLS duplicate after reassignment preserved B`。管道模式跳过此项。RadSec 服务本身不会发送控制请求。
+
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
 ## 验证证书登记和轮换

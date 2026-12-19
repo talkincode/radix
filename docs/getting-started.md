@@ -80,6 +80,8 @@ python3 tests/enforcement.py target/debug/radix-server
 
 The second test binds two UDP sockets on temporary loopback ports. A synthetic peer exchanges Disconnect frames and the Rust driver verifies them over stdio. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Expect `Synthetic Disconnect: paired loopback UDP` and `Hardware removal and endpoint traffic remain unknown.`
 
+To check the synthetic control stream independently, run `python3 tests/lab_control.py` with Python 3, OpenSSL and both loopback families. This uses temporary TCP ports. The test rejects an unpinned NAS, then delivers the same request twice on one mutual TLS connection. B takes over the session between deliveries. In the full socket test, look for `Synthetic TLS duplicate after reassignment preserved B`. Pipe mode skips this stream. The RadSec service does not send control requests.
+
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
 ## Test enrollment and rotation

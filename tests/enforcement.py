@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 
+import lab_control
 import lab_disconnect
 import m1
 import m1_lab as lab
@@ -22,6 +23,7 @@ PRIMARY = ("lab", m2.SESSION)
 LOST = ("lab", m2.SESSION + b"-lost\x00\xff")
 BEFORE = ("lab", m2.SESSION + b"-before")
 AFTER = ("lab", m2.SESSION + b"-after")
+STREAM = ("lab", m2.SESSION + b"-stream")
 AMBIGUOUS = ("lab", m2.SESSION + b"-ambiguous")
 
 
@@ -118,7 +120,8 @@ def exercise(binary, root, ips):
     slots = {}
     with lab.server(driver, root, **config, crash=True) as db:
         m3.enroll(root, db)
-        for key in (PRIMARY, LOST, BEFORE, AFTER, AMBIGUOUS):
+        races = (BEFORE, AFTER) if m1.PIPE else (BEFORE, AFTER, STREAM)
+        for key in (PRIMARY, LOST, AMBIGUOUS, *races):
             cert = "renewed" if key == LOST else "a"
             slots[key] = m1.authenticate(root, db, ips[0], "TLS1.3", cert=cert)
             record(ips[0], key, m2.START, slots[key])
@@ -126,7 +129,7 @@ def exercise(binary, root, ips):
         record(ips[-1], sibling, m2.START, slots[sibling])
         # New grants for B are accepted but their Starts have not arrived yet.
         replacements = {key: m1.authenticate(root, db, ips[0], "TLS1.3", cert="b",
-                                              expected_vlan=20) for key in (BEFORE, AFTER)}
+                                              expected_vlan=20) for key in races}
         owners(db, slots)
         for grant in slots.values():
             m2.addresses(db, grant, *SHARED)
@@ -248,6 +251,18 @@ def exercise(binary, root, ips):
             assert peer.slots[AFTER] == replacements[AFTER]
             send(proc, reply)
             result(proc, "nak")
+        if not m1.PIPE:
+            # Establish the transport before starting the driver's response timer.
+            with lab_control.verified_channel(ips[-1]) as pair, start(STREAM) as proc:
+                observed = peer.observe(proc, STREAM)
+                send(proc, observed)
+                exchange = peer.challenge(proc, observed)
+                reply = lab_control.replay(pair, exchange, peer.slots, lambda: replace(STREAM))
+                send(proc, reply)
+                result(proc, "nak")
+            owners(db, peer.slots)
+            assert m3.snapshot(db)[:4] == committed[:4]
+            print("Synthetic TLS duplicate after reassignment preserved B")
         for key, grant in replacements.items():
             assert peer.slots[key] == grant
             for status in (m2.STOP, m2.START):

@@ -38,7 +38,7 @@ HTTPS enrollment, renewal and management use a [single-name DNS fixture](../test
 
 [Linux CI](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155429) verified enrollment and management with UDP DNS in each namespace. Before and after the suites, the IPv4-only run reported `EADDRNOTAVAIL` for the IPv6 probe. The IPv6-only run reported `ENETUNREACH` for the IPv4 probe.
 
-EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#recheck-a-revoked-session) uses a separate pair of synthetic UDP sockets on the selected loopback for Disconnect evidence. Both ends are inside the test. The driver receives frames only over stdio. This suite cannot validate external DNS or routing, a physical NAS, CoA, RadSec control, or endpoint traffic. A08 stays open pending those checks. A09 and A11 need separate hardware evidence for both endpoint families.
+EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#recheck-a-revoked-session) uses a separate pair of synthetic UDP sockets on the selected loopback for Disconnect evidence. Both ends are inside the test. A [separate TLS fixture](../tests/lab_control.py) replays a duplicate on one loopback connection in each namespace after the session changes owner. The driver receives frames only over stdio. This suite cannot validate external DNS or routing, a physical NAS, CoA, RadSec control, or endpoint traffic. A08 stays open pending those checks. A09 and A11 need separate hardware evidence for both endpoint families.
 
 ## Evidence
 
