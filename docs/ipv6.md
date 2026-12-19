@@ -1,6 +1,6 @@
 # IPv6 and dual-stack design
 
-The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 Linux CI](m1.md#evidence-and-gaps) passed EAP-TLS over UDP on all three stacks. [M2](m2.md#evidence-and-gaps) covers session ownership and RadSec using synthetic addresses. Full device acceptance remains open.
+The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 Linux CI](m1.md#evidence-and-gaps) passed EAP-TLS over UDP on all three stacks. [M2](m2.md#evidence-and-gaps) passed accounting and RadSec on both loopback families, including a session that switched from IPv4 UDP to IPv6 RadSec. Full device acceptance remains open.
 
 Test authentication transport and endpoint access independently. A switch can forward EAP over IPv4 while the admitted device reaches services over IPv6. That verifies IPv6 application traffic. RADIUS over IPv6 still needs its own test.
 

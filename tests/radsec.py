@@ -243,7 +243,23 @@ def session(root, stream, db, ip, mode, groups, tls12=False):
         (m2.START, token), (m2.STOP, token)]
 
 
-def exercise(binary, root, ips, mode, hybrid):
+def hybrid_only_denial(root, stream):
+    # Older Python versions cannot restrict SSLContext to a hybrid group.
+    # The independent C peer emits a normal TLS ClientHello before EAP framing.
+    with m1.peer(root, "TLS1.3", m1.HYBRID, "a") as peer:
+        hello = peer.exchange(b"")
+    write, read = stream
+    write(hello)
+    record = bytearray()
+    while len(record) < 7:
+        chunk = read()
+        assert chunk, "Expected a fatal TLS alert"
+        record.extend(chunk)
+    # No common group. The server must fail before sending a ServerHello.
+    assert record[0] == 21 and record[3:7] == bytes([0, 2, 2, 40]), record[:7]
+
+
+def exercise(binary, root, ips, mode, hybrid, c_hybrid):
     # TCP reuses the listener after errors. The stream driver owns one connection.
     server = nullcontext() if m1.PIPE else service(binary, root, ips, mode)
     with server, closing(sqlite3.connect(root / "test.db")) as db:
@@ -263,6 +279,12 @@ def exercise(binary, root, ips, mode, hybrid):
         elif mode == "disabled" and hybrid and hasattr(ssl.SSLContext, "set_groups"):
             failures = [{"groups": m1.HYBRID}]
         for ip in ips:
+            if mode == "disabled" and c_hybrid and not hasattr(ssl.SSLContext, "set_groups"):
+                before = m1.count(db, "auth_traces")
+                with connection(binary, root, ips, mode, ip, denied=True) as stream:
+                    hybrid_only_denial(root, stream)
+                assert m1.count(db, "auth_traces") == before
+                print("Hybrid-only ClientHello denied in disabled mode", ip)
             for case in failures + offers:
                 denied = case in failures
                 with connection(binary, root, ips, mode, ip, denied=denied) as stream:
@@ -357,7 +379,7 @@ if __name__ == "__main__":
         root = Path(directory)
         binary = args.binary.resolve()
         print("Test transport:", "TLS pipes (no TCP evidence)" if m1.PIPE else "TCP loopback")
-        m1.build_peer(root)
+        c_hybrid = m1.build_peer(root)
         lab.fixtures(root)
         print("RadSec TLS library:", ssl.OPENSSL_VERSION)
         hybrid = ssl.OPENSSL_VERSION_INFO >= (3, 5)
@@ -365,11 +387,13 @@ if __name__ == "__main__":
             if args.require_hybrid:
                 raise SystemExit("Python with OpenSSL 3.5+ required for hybrid offers")
             print("GAP: Python OpenSSL lacks hybrid support. Hybrid offers skipped.")
-        elif not hasattr(ssl.SSLContext, "set_groups"):
-            print("GAP: Python cannot select a hybrid-only offer against disabled mode.")
+        elif not c_hybrid and not hasattr(ssl.SSLContext, "set_groups"):
+            if args.require_hybrid:
+                raise SystemExit("No peer can send a hybrid-only offer")
+            print("GAP: No hybrid-only offer available against disabled mode.")
         for ips in m1.STACKS:
             for mode in ("preferred", "required", "disabled"):
-                exercise(binary, root, ips, mode, hybrid)
+                exercise(binary, root, ips, mode, hybrid, c_hybrid)
         if not m1.PIPE:
             mixed_transports(binary, root)
         print("RadSec client pinning, server verification, EAP and accounting passed")
