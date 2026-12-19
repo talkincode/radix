@@ -149,7 +149,7 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
 
-Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. A synthetic reply neither drains the queue nor proves loss of connectivity. [Single-stack tests](getting-started.md#verify-each-stack-without-fallback) use a temporary loopback DNS peer and leave the host resolver unchanged.
+Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. The [Disconnect fixture](m3.md#synthetic-disconnect-evidence) only uses temporary UDP loopback ports. It has no destination setting. Checking a synthetic reply leaves the outbox pending and live connectivity unknown. [Single-stack tests](getting-started.md#verify-each-stack-without-fallback) use a temporary loopback DNS peer and leave the host resolver unchanged.
 
 ## Audit and policy management
 

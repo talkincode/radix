@@ -78,7 +78,7 @@ python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 ```
 
-The second test uses a synthetic control peer on stdio. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Expect `Control used synthetic stdio only. Hardware removal and endpoint traffic remain unknown.`
+The second test binds two UDP sockets on temporary loopback ports. A synthetic peer exchanges Disconnect frames and the Rust driver verifies them over stdio. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Expect `Synthetic Disconnect: paired loopback UDP` and `Hardware removal and endpoint traffic remain unknown.`
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 

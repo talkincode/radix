@@ -7,6 +7,9 @@ use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use subtle::ConstantTimeEq;
 
+mod disconnect;
+pub use disconnect::{DisconnectEvidence, DisconnectReply};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     Framing,

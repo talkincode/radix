@@ -4,6 +4,7 @@
 #[path = "../src/session.rs"]
 mod session;
 
+use radix_radius::{DisconnectEvidence, DisconnectReply};
 use radix_store::{RevokeError, SessionClaim, Store};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
@@ -42,7 +43,8 @@ struct Observation {
 #[serde(deny_unknown_fields)]
 struct Reply {
     id: String,
-    removed: bool,
+    request: String,
+    response: String,
 }
 
 // A stalled peer may stop mid-line. The reader never holds a database snapshot.
@@ -148,7 +150,20 @@ fn attempt(path: &Path, frames: &Frames) -> Result<&'static str, &'static str> {
     if id != reply.id {
         return Err("unknown");
     }
-    Ok(if reply.removed { "ack" } else { "nak" })
+    let nonce = decode(&id).ok_or("unknown")?;
+    let evidence = DisconnectEvidence {
+        nas: request.nas.as_bytes(),
+        session: &session,
+        class: request.grant.as_bytes(),
+        nonce: nonce.as_slice().try_into().map_err(|_| "unknown")?,
+    };
+    let sent = decode(&Zeroizing::new(reply.request)).ok_or("unknown")?;
+    let received = decode(&Zeroizing::new(reply.response)).ok_or("unknown")?;
+    match evidence.verify(secret.as_bytes(), &sent, &received) {
+        Ok(DisconnectReply::Ack) => Ok("ack"),
+        Ok(DisconnectReply::Nak) => Ok("nak"),
+        Err(_) => Err("unknown"),
+    }
 }
 
 fn main() -> Result<(), &'static str> {

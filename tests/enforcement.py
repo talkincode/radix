@@ -1,4 +1,4 @@
-"""A04, A06, A10 and A11. Rehearse revocation against a synthetic NAS on stdio."""
+"""A04, A06, A10 and A11. Rehearse revocation with a synthetic NAS and a stdio verifier."""
 import argparse
 from contextlib import contextmanager
 import json
@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 
+import lab_disconnect
 import m1
 import m1_lab as lab
 import m2
@@ -85,17 +86,9 @@ class Peer:
         nonce = self.phase(proc, "observe")
         return dict(id=nonce, **fields(key, self.slots.get(key, b"")))
 
-    def compare_remove(self, proc, observation, *, before_compare=None):
+    def challenge(self, proc, observation):
         nonce = self.phase(proc, "compare_remove")
-        if before_compare:
-            before_compare()
-        # No yield between comparing the live owner and deleting its one slot.
-        key = observation["nas"], bytes.fromhex(observation["session"])
-        grant = observation["grant"].encode("ascii")
-        removed = self.slots.get(key) == grant
-        if removed:
-            del self.slots[key]
-        return dict(id=nonce, removed=removed)
+        return lab_disconnect.LabDisconnect(observation, nonce)
 
 
 def record(ip, key, status, *grants):
@@ -193,22 +186,28 @@ def exercise(binary, root, ips):
             proc.stdin.write(b'{"id":')
             proc.stdin.flush()
             result(proc, "unknown")
-        with start() as proc:
-            observed = peer.observe(proc, PRIMARY)
-            send(proc, observed)
-            peer.phase(proc, "compare_remove")
-            # A late reply bearing the observation ID cannot acknowledge removal.
-            send(proc, dict(id=observed["id"], removed=True))
-            result(proc, "unknown")
+        previous = None
+        for fault in lab_disconnect.INVALID:
+            with start() as proc:
+                observed = peer.observe(proc, PRIMARY)
+                send(proc, observed)
+                exchange = peer.challenge(proc, observed)
+                previous = exchange.invalid(fault, peer.slots, previous)
+                send(proc, previous)
+                result(proc, "unknown")
+            assert peer.slots == slots, fault
         assert peer.slots == slots and m3.snapshot(db) == committed
         print("Restart, exact claim, operator recheck, stale replies and timeout passed")
+        print("Rejected synthetic Disconnect evidence:", ", ".join(lab_disconnect.INVALID))
 
         # Removal can succeed while its reply is lost. A retry must observe
         # the now empty slot, even though accounting still shows an owner.
         with start(LOST) as proc:
             observed = peer.observe(proc, LOST)
             send(proc, observed)
-            assert peer.compare_remove(proc, observed)["removed"]
+            reply = peer.challenge(proc, observed).exchange(ips[0], peer.slots)
+            assert bytes.fromhex(reply["response"])[0] == lab_disconnect.ACK
+            assert LOST not in peer.slots
             result(proc, "unknown")
         with start(LOST) as proc:
             send(proc, peer.observe(proc, LOST))
@@ -216,8 +215,8 @@ def exercise(binary, root, ips):
         with start() as proc:
             observed = peer.observe(proc, PRIMARY)
             send(proc, observed)
-            reply = peer.compare_remove(proc, observed)
-            assert reply["removed"]
+            reply = peer.challenge(proc, observed).exchange(ips[0], peer.slots)
+            assert PRIMARY not in peer.slots
             send(proc, reply)
             result(proc, "ack")
         assert peer.slots == {k: g for k, g in slots.items() if k not in (PRIMARY, LOST)}
@@ -244,8 +243,9 @@ def exercise(binary, root, ips):
         with start(AFTER) as proc:
             observed = peer.observe(proc, AFTER)
             send(proc, observed)
-            reply = peer.compare_remove(proc, observed, before_compare=lambda: replace(AFTER))
-            assert not reply["removed"]
+            exchange = peer.challenge(proc, observed)
+            reply = exchange.exchange(ips[-1], peer.slots, before_compare=lambda: replace(AFTER))
+            assert peer.slots[AFTER] == replacements[AFTER]
             send(proc, reply)
             result(proc, "nak")
         for key, grant in replacements.items():
@@ -271,7 +271,8 @@ def exercise(binary, root, ips):
         assert m3.snapshot(db)[:4] == committed[:4]
     check_log(root, grants)
     print("Reassignment, delayed events, ambiguous Start, A denial and B reauthentication passed")
-    print("Control used synthetic stdio only. Hardware removal and endpoint traffic remain unknown.")
+    print("Synthetic Disconnect:", "in-memory frames" if m1.PIPE else "paired loopback UDP")
+    print("Hardware removal and endpoint traffic remain unknown.")
 
 
 if __name__ == "__main__":

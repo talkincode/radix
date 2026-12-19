@@ -4,7 +4,10 @@
 pub mod dictionary;
 mod integrity;
 mod mppe;
-pub use integrity::{DropReason, Response, VerifiedRequest, process, verify_request};
+pub use integrity::{
+    DisconnectEvidence, DisconnectReply, DropReason, Response, VerifiedRequest, process,
+    verify_request,
+};
 
 const HEADER: usize = 20;
 

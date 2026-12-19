@@ -78,7 +78,7 @@ python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 ```
 
-第二项测试只通过标准输入输出连接合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Control used synthetic stdio only. Hardware removal and endpoint traffic remain unknown.`
+第二项测试在回环地址上绑定两个临时 UDP 端口，合成对端交换 Disconnect 报文，Rust 驱动通过标准输入输出接收并校验报文。测试检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
