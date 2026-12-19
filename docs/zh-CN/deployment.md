@@ -196,3 +196,18 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 | `drop` 原因为 `unknown_source` 或 `disabled` | 对照实际来源与生效的登记信息，修改后重启。 |
 | `drop` 原因为 `storage` | 检查目录权限、剩余空间和 SQLite 写冲突。修复后重试，未提交的计费观测不会收到确认。 |
 | 收到签名 `Access-Reject` | 示例配置下符合预期。已启用 EAP-TLS 时，请查看 `auth_traces` 中最新的脱敏决策。 |
+
+## 隔离容器测试
+
+仅在可访问本机 Docker Engine 的一次性 Linux 测试机上运行。安装 Rust 工具链、C 构建工具、`musl-tools` 和 Python 3。在 x86_64 或 ARM64 主机上原生构建。
+
+```sh
+TARGET="$(uname -m)-unknown-linux-musl"
+rustup target add "$TARGET"
+env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/container.py "target/$TARGET/release/radix-server"
+```
+
+测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
+
+恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。演练脚本能识别预先准备的过期副本，服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。

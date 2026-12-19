@@ -196,3 +196,18 @@ If reverting the binary, restore a compatible database snapshot and reconcile al
 | `drop` with `unknown_source` or `disabled` | Compare the observed sender with the active source registrations. Restart after edits. |
 | `drop` with `storage` | Check directory permissions, free space and SQLite writer contention. Fix the cause, then retry. An uncommitted observation receives no acknowledgment. |
 | Signed `Access-Reject` | Expected with the sample. With EAP-TLS enabled inspect the latest redacted decision in `auth_traces`. |
+
+## Isolated container test
+
+Use a disposable Linux runner with access to its local Docker Engine. Install the Rust toolchain, C build tools, `musl-tools` and Python 3. Build natively on x86_64 or ARM64.
+
+```sh
+TARGET="$(uname -m)-unknown-linux-musl"
+rustup target add "$TARGET"
+env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/container.py "target/$TARGET/release/radix-server"
+```
+
+The test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
+
+Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. The test harness detects its deliberately stale copy. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).

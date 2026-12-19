@@ -15,6 +15,7 @@
 - [Enroll and renew a device](docs/deployment.md#enroll-and-renew-a-device) using an administrator-approved signing request over HTTPS. Test a replacement issuer while the previous CA is still trusted.
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Administrators can change or roll back a device's VLAN for the next full authentication.
+- [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, then test a non-root Linux container on an isolated runner.
 
 ## Try it locally
 
@@ -40,6 +41,7 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Test HTTPS issuance and rotate client CAs | [M3 enrollment](docs/enrollment.md) |
 | Verify revocation, permissions and recovery | [M3 local revocation](docs/m3.md) |
 | Inspect authorization history and manage VLAN policy | [M4 management and diagnostics](docs/m4.md) |
+| Rehearse upgrades, backup recovery and container startup | [M5 deployment](docs/m5.md) |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 

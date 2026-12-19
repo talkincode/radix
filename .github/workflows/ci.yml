@@ -49,6 +49,8 @@ jobs:
         run: python3 tests/diagnostics.py target/debug/radix-server
       - name: M4 HTTPS management and policy rollback (IPv4, IPv6, dual stack)
         run: python3 tests/management.py target/debug/radix-server
+      - name: M5 binary relocation, migration and backup recovery
+        run: python3 tests/recovery.py target/debug/radix-server
 
   hybrid:
     runs-on: ubuntu-26.04
@@ -70,3 +72,33 @@ jobs:
         run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid
       - name: Require hybrid HTTPS management
         run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
+
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build a static binary for the native runner
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$TARGET"
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" --bin radix-server
+          file "target/$TARGET/release/radix-server"
+      - name: M5 isolated non-root image and volume recovery
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 tests/container.py "target/$TARGET/release/radix-server"

@@ -101,3 +101,14 @@ python3 tests/management.py target/debug/radix-server
 ```
 
 The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second checks HTTPS client authentication, operator permissions and VLAN selection after a change and rollback. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
+
+## Rehearse an upgrade and restore
+
+Use the EAP-TLS lab dependencies and both loopback families with UDP ports 18120–18121 free. The exercise uses temporary directories and synthetic credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/recovery.py target/debug/radix-server
+```
+
+Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The exercise verifies server decisions. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
