@@ -9,10 +9,108 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    require_tls_approval: bool,
     auth_bind: Vec<SocketAddr>,
     acct_bind: Vec<SocketAddr>,
     database: PathBuf,
     nas: Vec<Registration>,
+    eap_tls: Option<EapConfig>,
+    radsec: Option<RadSecConfig>,
+    enrollment: Option<EnrollmentConfig>,
+    management: Option<MutualTlsConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentConfig {
+    pub bind: Vec<SocketAddr>,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub issuer_file: PathBuf,
+    pub issuer_key_file: PathBuf,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
+}
+
+pub type RadSecConfig = MutualTlsConfig;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutualTlsConfig {
+    pub bind: Vec<SocketAddr>,
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EapConfig {
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
+    #[serde(default = "default_size")]
+    pub fragment_size: usize,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn preferred() -> String {
+    "preferred".to_owned()
+}
+fn default_size() -> usize {
+    900
+}
+fn default_timeout() -> u64 {
+    30
+}
+
+fn resolve_tls<const N: usize>(
+    base: &Path,
+    mode: &str,
+    files: [&mut PathBuf; N],
+    error: &'static str,
+) -> Result<(), &'static str> {
+    if !matches!(mode, "preferred" | "required" | "disabled") {
+        return Err(error);
+    }
+    for file in files {
+        if file.as_os_str().is_empty() {
+            return Err(error);
+        }
+        *file = base.join(&*file);
+    }
+    Ok(())
+}
+
+fn validate_binds<'a>(addresses: impl Iterator<Item = &'a SocketAddr>) -> Result<(), &'static str> {
+    let mut binds = HashSet::new();
+    for &addr in addresses {
+        if addr.port() == 0
+            || !valid_source(addr.ip())
+            || !binds.insert(addr)
+            || matches!(addr, SocketAddr::V6(a) if a.scope_id() != 0)
+        {
+            return Err("invalid or duplicate listener");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hex32(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut value = [0; 32];
+    for (out, pair) in value.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(value)
 }
 
 #[derive(Deserialize)]
@@ -22,52 +120,126 @@ struct Registration {
     endpoints: Vec<IpAddr>,
     secret_env: String,
     enabled: bool,
+    radsec_fingerprint: Option<String>,
 }
 
 pub struct Config {
+    pub require_tls_approval: bool,
     pub auth_bind: Vec<SocketAddr>,
     pub acct_bind: Vec<SocketAddr>,
     pub database: PathBuf,
     pub devices: Vec<Nas>,
+    pub eap_tls: Option<EapConfig>,
+    pub radsec: Option<RadSecConfig>,
+    pub enrollment: Option<EnrollmentConfig>,
+    pub management: Option<MutualTlsConfig>,
+    pub radsec_pins: HashMap<[u8; 32], String>,
     sources: HashMap<IpAddr, usize>,
-    secrets: Vec<Option<String>>,
+    secrets: HashMap<String, String>,
 }
 
 impl Config {
     pub fn lookup(&self, ip: IpAddr) -> Option<(&str, Option<&[u8]>)> {
         let i = *self.sources.get(&ip)?;
-        Some((
-            &self.devices[i].id,
-            self.secrets[i].as_deref().map(str::as_bytes),
-        ))
+        let id = &self.devices[i].id;
+        Some((id, self.nas_secret(id)))
+    }
+
+    /// Per-NAS secret for UDP integrity and local session digests.
+    pub fn nas_secret(&self, id: &str) -> Option<&[u8]> {
+        self.secrets.get(id).map(String::as_bytes)
     }
 
     pub fn load(path: &Path) -> Result<Self, &'static str> {
         let text = std::fs::read_to_string(path).map_err(|_| "cannot read configuration")?;
+        Self::parse(&text, path.parent().unwrap_or(Path::new(".")), |key| {
+            std::env::var(key).ok()
+        })
+    }
+
+    fn parse(
+        text: &str,
+        base: &Path,
+        secret_value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, &'static str> {
         // Do not include TOML fragments, environment names or values in errors.
-        let file: File =
-            toml::from_str(&text).map_err(|_| "invalid TOML or configuration fields")?;
-        if file.auth_bind.is_empty()
-            || file.acct_bind.is_empty()
+        let mut file: File =
+            toml::from_str(text).map_err(|_| "invalid TOML or configuration fields")?;
+        let udp = !file.auth_bind.is_empty();
+        if file.auth_bind.is_empty() != file.acct_bind.is_empty()
+            || (!udp && file.radsec.is_none())
             || file.nas.is_empty()
             || file.database.as_os_str().is_empty()
         {
             return Err("missing listeners, database or NAS");
         }
-        let mut binds = HashSet::new();
-        for &addr in file.auth_bind.iter().chain(&file.acct_bind) {
-            if addr.port() == 0
-                || !valid_source(addr.ip())
-                || !binds.insert(addr)
-                || matches!(addr,SocketAddr::V6(a) if a.scope_id()!=0)
-            {
-                return Err("invalid or duplicate listener");
+        validate_binds(file.auth_bind.iter().chain(&file.acct_bind))?;
+        // TCP and UDP can occupy the same numeric port independently.
+        for (settings, missing, invalid) in [
+            (
+                &mut file.radsec,
+                "missing RadSec listener",
+                "invalid RadSec settings",
+            ),
+            (
+                &mut file.management,
+                "missing management listener",
+                "invalid management settings",
+            ),
+        ] {
+            let Some(opts) = settings else { continue };
+            if opts.bind.is_empty() {
+                return Err(missing);
             }
+            resolve_tls(
+                base,
+                &opts.post_quantum,
+                [&mut opts.ca_file, &mut opts.cert_file, &mut opts.key_file],
+                invalid,
+            )?;
+        }
+        if let Some(opts) = &mut file.enrollment {
+            if opts.bind.is_empty() || file.eap_tls.is_none() {
+                return Err("enrollment requires a listener and EAP-TLS");
+            }
+            resolve_tls(
+                base,
+                &opts.post_quantum,
+                [
+                    &mut opts.cert_file,
+                    &mut opts.key_file,
+                    &mut opts.issuer_file,
+                    &mut opts.issuer_key_file,
+                ],
+                "invalid enrollment settings",
+            )?;
+        }
+        validate_binds(
+            file.radsec
+                .iter()
+                .chain(&file.management)
+                .flat_map(|r| &r.bind)
+                .chain(file.enrollment.iter().flat_map(|e| &e.bind)),
+        )?;
+        if let Some(opts) = &mut file.eap_tls {
+            if !(256..=1200).contains(&opts.fragment_size)
+                || !(1..=300).contains(&opts.timeout_secs)
+            {
+                return Err("invalid EAP-TLS settings");
+            }
+            resolve_tls(
+                base,
+                &opts.post_quantum,
+                [&mut opts.ca_file, &mut opts.cert_file, &mut opts.key_file],
+                "invalid EAP-TLS settings",
+            )?;
         }
         let mut ids = HashSet::new();
         let mut sources = HashMap::new();
         let mut devices = Vec::new();
-        let mut secrets = Vec::new();
+        let mut secrets = HashMap::new();
+        let mut all_pins = HashSet::new();
+        let mut radsec_pins = HashMap::new();
         for (i, nas) in file.nas.into_iter().enumerate() {
             if nas.id.is_empty()
                 || nas.id.len() > 64
@@ -76,9 +248,24 @@ impl Config {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
                 || !ids.insert(nas.id.clone())
-                || nas.endpoints.is_empty()
+                || (nas.endpoints.is_empty() && nas.radsec_fingerprint.is_none())
             {
                 return Err("invalid or duplicate NAS");
+            }
+            if !udp && !nas.endpoints.is_empty() {
+                return Err("UDP source requires UDP listeners");
+            }
+            if let Some(hex) = nas.radsec_fingerprint {
+                if file.radsec.is_none() {
+                    return Err("RadSec fingerprint requires RadSec listener");
+                }
+                let pin = hex32(hex.as_bytes()).ok_or("invalid RadSec fingerprint")?;
+                if !all_pins.insert(pin) {
+                    return Err("duplicate RadSec fingerprint");
+                }
+                if nas.enabled {
+                    radsec_pins.insert(pin, nas.id.clone());
+                }
             }
             for &ip in &nas.endpoints {
                 if !valid_source(ip) || sources.insert(ip, i).is_some() {
@@ -93,29 +280,239 @@ impl Config {
             {
                 return Err("invalid secret reference");
             }
-            let secret = if nas.enabled {
-                let value = std::env::var(nas.secret_env).map_err(|_| "missing NAS secret")?;
+            if nas.enabled {
+                let value = secret_value(&nas.secret_env).ok_or("missing NAS secret")?;
                 if value.trim().len() < 16 {
                     return Err("NAS secret must be at least 16 bytes");
                 }
-                Some(value)
-            } else {
-                None
-            };
-            secrets.push(secret);
+                secrets.insert(nas.id.clone(), value);
+            }
             devices.push(Nas {
                 id: nas.id,
                 enabled: nas.enabled,
                 endpoints: nas.endpoints,
             });
         }
+        if file.radsec.is_some() && radsec_pins.is_empty() {
+            return Err("RadSec requires an enabled pinned NAS");
+        }
         Ok(Self {
+            require_tls_approval: file.require_tls_approval,
+            eap_tls: file.eap_tls,
+            radsec: file.radsec,
+            enrollment: file.enrollment,
+            management: file.management,
+            radsec_pins,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
-            database: path.parent().unwrap_or(Path::new(".")).join(file.database),
+            database: base.join(file.database),
             devices,
             sources,
             secrets,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIN: &str = "abababababababababababababababababababababababababababababababab";
+    const RADSEC: &str = r#"
+database = "state.db"
+auth_bind = []
+acct_bind = []
+[radsec]
+bind = ["[::1]:2083"]
+ca_file = "trust.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+[[nas]]
+id = "pinned"
+enabled = true
+endpoints = []
+secret_env = "TEST_SECRET"
+radsec_fingerprint = "abababababababababababababababababababababababababababababababab"
+"#;
+    const MANAGEMENT: &str = r#"
+[management]
+bind = ["[::1]:9443"]
+ca_file = "operators.pem"
+cert_file = "web.pem"
+key_file = "web.key"
+"#;
+
+    fn parse(text: &str) -> Result<Config, &'static str> {
+        Config::parse(text, Path::new("lab"), |name| {
+            (name == "TEST_SECRET").then(|| "synthetic-lab-value".to_string())
+        })
+    }
+
+    #[test]
+    fn radsec_only_has_no_udp_source_and_ignores_disabled_peers() {
+        let mut text = RADSEC.to_owned();
+        text.push_str(
+            r#"
+[[nas]]
+id = "disabled"
+enabled = false
+endpoints = []
+secret_env = "ABSENT"
+radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+"#,
+        );
+        let c = parse(&text).unwrap();
+        assert!(c.auth_bind.is_empty() && c.acct_bind.is_empty());
+        assert!(c.lookup("::1".parse().unwrap()).is_none());
+        assert_eq!(c.radsec_pins.len(), 1);
+        assert_eq!(c.radsec_pins[&[0xab; 32]], "pinned");
+        assert!(c.nas_secret("pinned").is_some());
+        assert!(c.nas_secret("disabled").is_none());
+        assert!(c.nas_secret("unknown").is_none());
+        let opts = c.radsec.unwrap();
+        assert_eq!(opts.post_quantum, "preferred");
+        assert_eq!(opts.ca_file, Path::new("lab/trust.pem"));
+        assert_eq!(opts.cert_file, Path::new("lab/server.pem"));
+        assert_eq!(opts.key_file, Path::new("lab/server.key"));
+    }
+
+    #[test]
+    fn transports_share_ports_without_sharing_identity_rules() {
+        let text = RADSEC
+            .replace("auth_bind = []", r#"auth_bind = ["[::1]:2083"]"#)
+            .replace("acct_bind = []", r#"acct_bind = ["[::1]:1813"]"#)
+            .replace("endpoints = []", r#"endpoints = ["::1","127.0.0.1"]"#)
+            .replace("[radsec]", "[radsec]\npost_quantum = 'required'")
+            .replace(PIN, &PIN.to_uppercase());
+        let c = parse(&text).unwrap();
+        assert_eq!(c.radsec.as_ref().unwrap().post_quantum, "required");
+        for source in ["::1", "127.0.0.1"] {
+            let (id, secret) = c.lookup(source.parse().unwrap()).unwrap();
+            assert_eq!(id, c.radsec_pins[&[0xab; 32]]);
+            assert_eq!(secret, c.nas_secret(id));
+        }
+        let udp =
+            include_str!("../../../radix.example.toml").replace("RADIX_LAB_SECRET", "TEST_SECRET");
+        let legacy = parse(&udp).unwrap();
+        assert!(legacy.radsec.is_none() && legacy.radsec_pins.is_empty());
+        assert!(legacy.lookup("::1".parse().unwrap()).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn management_has_independent_trust_and_requires_a_radius_transport() {
+        let text = format!("{RADSEC}{MANAGEMENT}");
+        let config = parse(&text).unwrap();
+        assert!(config.eap_tls.is_none());
+        let options = config.management.unwrap();
+        assert_eq!(options.post_quantum, "preferred");
+        assert_eq!(options.ca_file, Path::new("lab/operators.pem"));
+        assert_eq!(options.cert_file, Path::new("lab/web.pem"));
+        assert_eq!(options.key_file, Path::new("lab/web.key"));
+        let udp =
+            include_str!("../../../radix.example.toml").replace("RADIX_LAB_SECRET", "TEST_SECRET");
+        let dual = MANAGEMENT.replace(r#"["[::1]:9443"]"#, r#"["[::1]:1812", "127.0.0.1:1812"]"#);
+        let mixed = parse(&format!("{udp}{dual}post_quantum='required'")).unwrap();
+        assert_eq!(mixed.management.unwrap().post_quantum, "required");
+        let standalone = RADSEC.replace("[radsec]", "[management]");
+        assert_eq!(
+            parse(&standalone).err(),
+            Some("missing listeners, database or NAS")
+        );
+        for invalid in [
+            text.replace("9443", "2083"),
+            text.replace("9443", "0"),
+            text.replace("[::1]:9443", "[::]:9443"),
+            text.replace("[::1]:9443", "[::ffff:127.0.0.1]:9443"),
+            text.replace(r#"["[::1]:9443"]"#, "[]"),
+            text.replace("operators.pem", ""),
+            text.replace("web.pem", ""),
+            text.replace("web.key", ""),
+            format!("{text}post_quantum='invalid'"),
+            format!("{text}allow_anonymous=true"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn enrollment_needs_eap_trust_and_its_own_tcp_endpoints() {
+        let settings = r#"
+[enrollment]
+bind = ["[::1]:8443", "127.0.0.1:8443"]
+cert_file = "web.pem"
+key_file = "web.key"
+issuer_file = "issuer.pem"
+issuer_key_file = "issuer.key"
+"#;
+        let tls = r#"
+[eap_tls]
+ca_file = "clients.pem"
+cert_file = "eap.pem"
+key_file = "eap.key"
+"#;
+        assert!(parse(&format!("{RADSEC}{settings}")).is_err());
+        let valid = format!("{RADSEC}{tls}{settings}");
+        assert!(parse(&format!("{valid}{MANAGEMENT}")).is_ok());
+        assert!(parse(&format!("{valid}{MANAGEMENT}").replace("9443", "8443")).is_err());
+        let options = parse(&valid).unwrap().enrollment.unwrap();
+        assert_eq!(options.post_quantum, "preferred");
+        assert_eq!(options.issuer_file, Path::new("lab/issuer.pem"));
+        assert_eq!(options.issuer_key_file, Path::new("lab/issuer.key"));
+        for invalid in [
+            valid.replace(":8443", ":2083"),
+            valid.replace("[::1]:8443", "127.0.0.1:8443"),
+            valid.replace("127.0.0.1:8443", "0.0.0.0:8443"),
+            valid.replace("issuer.key", ""),
+            valid.replace("issuer.pem", ""),
+            valid.replace("[enrollment]", "[enrollment]\npost_quantum = 'invalid'"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_radsec_configuration_fails_before_readiness() {
+        for invalid in ["0", &"ab".repeat(33), &"+1".repeat(32), &"é".repeat(32)] {
+            assert_eq!(
+                parse(&RADSEC.replace(PIN, invalid)).err(),
+                Some("invalid RadSec fingerprint")
+            );
+        }
+        let duplicate = format!(
+            "{RADSEC}\n[[nas]]\nid='disabled'\nendpoints=[]\nenabled=false\nsecret_env='ABSENT'\nradsec_fingerprint='{}'",
+            PIN.to_uppercase()
+        );
+        assert_eq!(
+            parse(&duplicate).err(),
+            Some("duplicate RadSec fingerprint")
+        );
+        for bind in [
+            "[]",
+            "['[::]:2083']",
+            "['127.0.0.1:0']",
+            "['224.0.0.1:2083']",
+            "['[::1]:2083','[0:0:0:0:0:0:0:1]:2083']",
+        ] {
+            assert!(parse(&RADSEC.replace(r#"["[::1]:2083"]"#, bind)).is_err());
+        }
+        for bad in [
+            RADSEC.replace("enabled = true", "enabled = false"),
+            RADSEC.replace("TEST_SECRET", "ABSENT"),
+            RADSEC.replace("server.key", ""),
+            RADSEC.replace("[radsec]", "[radsec]\npost_quantum = 'unsafe'"),
+            RADSEC.replace("auth_bind = []", "auth_bind = ['127.0.0.1:1812']"),
+            RADSEC.replace("endpoints = []", "endpoints = ['127.0.0.1']"),
+            RADSEC
+                .split("radsec_fingerprint")
+                .next()
+                .unwrap()
+                .to_owned(),
+            include_str!("../../../radix.example.toml").replace("RADIX_LAB_SECRET", "TEST_SECRET")
+                + &format!("\nradsec_fingerprint='{PIN}'"),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+        assert!(Config::parse(RADSEC, Path::new("."), |_| Some("short".into())).is_err());
+        assert!(parse(RADSEC).is_ok());
     }
 }

@@ -4,7 +4,7 @@
 
 在隔离的 Linux 测试机上准备 Git、rustup、编译内置 SQLite 所需的 C 工具链和 OpenSSL 命令行工具。以下命令均在仓库根目录运行。首次构建需要下载依赖。
 
-本实验验证 RADIUS/UDP。OpenSSL 命令用于生成实验密钥。M0 尚不支持 [TLS 混合密钥交换](../post-quantum.md)。
+示例配置仅启用拒绝认证的 UDP 服务。下方的可选 EAP-TLS 实验会单独生成配置、密钥和数据库。
 
 ## 检查构建
 
@@ -40,3 +40,128 @@ python3 tests/m0.py target/debug/radix-server --radclient
 测试会自行启动和关闭服务，使用临时密钥和独立数据库。两种地址族均应收到 `Access-Reject` 和 `Accounting-Response`，三种监听模式应分别输出 `M0 process checks passed`。M0 返回签名拒绝即符合预期。
 
 启动失败时参阅[实验部署与恢复](deployment.md)。详细用例见 [M0 验收](../m0.md)。
+
+## 验证 EAP-TLS
+
+在 Ubuntu 24.04 上安装下列实验依赖，确保回环地址的 UDP 18120–18121 和 18130–18131 端口空闲。测试脚本会自动创建和清理临时证书。
+
+```sh
+sudo apt-get install eapoltest openssl libssl-dev pkg-config gcc
+cargo build --locked --bin radix-server
+python3 tests/m1.py target/debug/radix-server
+python3 tests/eapol.py target/debug/radix-server
+```
+
+设备 A 应通过认证，设备 B 应被拒绝。如果链接的 OpenSSL 不支持 `X25519MLKEM768`，第一项测试会报告缺口。在支持该组的环境中，可加 `--require-hybrid` 强制验证。无套接字测试和证据范围见 [M1 验证说明](../m1.md)。
+
+## 验证 VLAN 分配、计费和 RadSec
+
+使用上面的 Linux 实验依赖，确保 IPv4 和 IPv6 回环均可用，UDP 18120–18121 和 TCP 18208 端口空闲。每个脚本单独创建设备登记记录。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/m2.py target/debug/radix-server
+python3 tests/radsec.py target/debug/radix-server
+```
+
+UDP 实验检查 VLAN 10 和 20、地址轮换、迟到的计费报文和写入失败后的恢复。RadSec 实验中，A 是已绑定证书的 NAS，B 是已登记的终端。A 尝试以终端身份认证时必须被拒绝。实验还会检查服务器身份校验，以及同一 TLS 连接上的计费收发。
+
+验证 RadSec 混合密钥交换时，使用链接 OpenSSL 3.5 或更高版本的 Python，并在最后一条命令加上 `--require-hybrid`。旧版本默认报告验证缺口。证据范围见 [M2 验证说明](../m2.md)。RouterOS 实际执行效果和终端流量仍需实机验证。
+
+## 验证本地撤权
+
+沿用上述 Linux 依赖和双栈回环环境。测试使用 UDP 18120–18121 和 TCP 18208 端口，在独立数据库里创建临时操作员和设备。
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+python3 tests/m3.py target/debug/radix-server
+python3 tests/enforcement.py target/debug/radix-server
+```
+
+第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
+
+测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
+
+## 验证证书登记和轮换
+
+沿用上述实验依赖，确保 TCP 18443、UDP 18120–18121 和 RadSec 使用的 TCP 18208 端口空闲。测试自动创建临时签发密钥、邀请和设备密钥。请勿使用生产凭据。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/enrollment.py target/debug/radix-server
+python3 tests/m3.py target/debug/radix-server
+```
+
+三种网络配置均应输出 `Enrollment, renewal, rollback, retry and revocation passed`，随后应看到 `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在登记测试命令末尾加上 `--require-hybrid`。详见[部署说明](deployment.md#登记和续期设备证书)与[验证范围](../enrollment.md#evidence-and-gaps)。
+
+## 验证审计查询与策略回滚
+
+确保 IPv4 和 IPv6 回环均可用，UDP 18120–18121 和 TCP 18208、19443 端口空闲。测试会创建临时操作员、证书和数据库。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/diagnostics.py target/debug/radix-server
+python3 tests/management.py target/debug/radix-server
+```
+
+第一项测试检查地址复用，并区分 NAS 传输与终端地址。第二项先在没有授权记录时按设备查询当前策略，再检查 HTTPS 客户端认证、操作员权限、版本冲突和回滚后的 VLAN。预期看到 `Current policy lookup without grants and after rollback passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在管理测试命令末尾加上 `--require-hybrid`。详见[实验部署](deployment.md#审计查询与策略管理)与 [M4 验证说明](../m4.md)。
+
+## 验证 TLS 审批
+
+沿用证书登记实验依赖，启用两种地址族的回环，使用链接到 OpenSSL 3.5 或更高版本的 Python。确保 UDP 18120–18121、TCP 18208、18443 和 19443 端口空闲。测试使用临时数据库与凭据。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
+```
+
+三种网络配置均应输出 `TLS roles, audit rollback, retry and RadSec restart policy passed`、`Stale TLS approval backup rejected by harness and managed restart passed` 和 `Approved issuer replacement, retirement, rollback and persistent revocation passed`。详见[审批 TLS 变更](deployment.md#审批-tls-变更)。批准后需要重启才能生效。
+
+## 演练升级和恢复
+
+沿用 EAP-TLS 实验依赖，确保两种地址族的回环可用，UDP 18120–18121、TCP 18443 和 19443 端口空闲。脚本仅使用临时目录和合成凭据。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/recovery.py target/debug/radix-server
+python3 tests/independent_recovery.py target/debug/radix-server
+```
+
+在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。第二项在两个 HTTPS 接口均不可用时使用本地管理员撤权。预期看到 `Offline revocation, stale restore refusal and authenticated policy rollback passed`。脚本通过独立记录识别过期备份。服务端决策和实机连通性需分别验证。详见 [M5](../m5.md)。
+
+## 验证只读 MCP 与故障恢复
+
+在 Unix 实验主机上沿用管理接口测试依赖，保持 TCP 19443、UDP 18120–18121 及两种回环地址可用。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/operations.py target/debug/radix-server
+```
+
+检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
+
+## 验证单栈无回退
+
+仅在一次性 Linux 测试机上，以有 sudo 权限的普通用户运行。需要 iproute2、util-linux、procps、GCC、OpenSSL 3.5 或更高版本及其开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。系统解析器测试要求使用 glibc，`/var/run` 指向 `/run`，内核支持 veth，并允许创建网络、挂载和 PID 命名空间。三个脚本均在降低权限后运行 Radix 与客户端。
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-loopback.sh target/debug/radix-server
+bash tests/isolated-resolver.sh target/debug/radix-server
+bash tests/isolated-recovery.sh target/debug/radix-server
+```
+
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。无记录或应答地址族错误时必须阻止写入。恢复记录后，两种单栈环境均应输出 `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.`。外部 DNS、实际路由与终端连通性仍需现场验证。
+
+第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
+
+## 验证虚拟 VLAN
+
+沿用上文的一次性 Linux 环境，内核需支持网桥 VLAN 过滤，并提供 iproute2 的 `bridge` 命令。脚本创建隔离网桥和四个终端网络命名空间，降低权限后再启动 Radix、模拟 NAS 和所有探针。
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-vlans.sh target/debug/radix-server
+```
+
+A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。

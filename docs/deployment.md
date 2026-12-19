@@ -2,13 +2,51 @@
 
 [简体中文](zh-CN/deployment.md) · [Quickstart](getting-started.md) · [Packet behavior](m0.md)
 
-M0 rejects every supported authentication request that passes integrity checks. Keep the service in an isolated lab. Start from [radix.example.toml](../radix.example.toml). Place the configuration and database in a dedicated, writable directory with restricted access. Keep local configuration, databases, logs and secrets out of Git.
+[The sample](../radix.example.toml) starts in rejection-only mode. Use an isolated lab and a dedicated directory with restricted access. Keep private keys, configuration, databases and logs out of Git.
 
-M0 accepts RADIUS/UDP only. Leave TLS policy settings out of the configuration. [Hybrid key exchange and issuer rotation](post-quantum.md) are planned for later milestones.
+## Optional certificate authentication
+
+Use the [automated lab](getting-started.md#test-eap-tls) first. To enable EAP-TLS on all authentication listeners, add this table to a private copy of the configuration. Restart after changes. Paths resolve relative to the configuration file.
+
+```toml
+[eap_tls]
+ca_file = "ca.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+post_quantum = "preferred"
+fragment_size = 900
+timeout_secs = 30
+```
+
+Supply a PEM bundle of 1–8 direct client CAs with distinct keys, the server certificate chain and its matching unencrypted PEM key. Require explicit `serverAuth` and `clientAuth` purposes on their respective leaf certificates. Configure clients to verify the server name and CA. Only directly issued client certificates are supported. Revocation checks use the local database. No OCSP stapling, CRL distribution, or session resumption is available.
+
+The last three values show defaults. [Key exchange modes](post-quantum.md#key-exchange-policy) are `preferred`, `required` and `disabled`. The fragment data limit is 256–1200 bytes. The exchange lifetime is 1–300 seconds. Check `ready.eap_tls` in the startup event. Invalid settings prevent readiness.
+
+Authorization requires a registered certificate fingerprint and device policy. See [synthetic enrollment](../tests/m1_lab.py) for the fixture format. To disable new admissions, remove `[enrollment]` and `[eap_tls]` and restart. This does not disconnect live devices.
+
+## Approve TLS changes
+
+Approval is optional for a new database. First initialize or upgrade the database to v8 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
+
+An enabled viewer or administrator can review the proposed modes and certificate fingerprints on a trusted host. Both commands validate the configuration and load the TLS keys without starting listeners. Protect the files and command environment. Never give untrusted callers direct access to the keys or database.
+
+```sh
+target/debug/radix-server tls-review --config ./radix.toml < data/operator.token
+```
+
+Check the [policy details](post-quantum.md#local-approval) and verify the intended trust changes independently. Set `VERSION` to the returned `approved_version` (initially `0`) and `DIGEST` to the reviewed `candidate_sha256`. Use the administrator token for approval.
+
+```sh
+target/debug/radix-server tls-approve --config ./radix.toml --expected-version "$VERSION" --sha256 "$DIGEST" < data/operator.token
+```
+
+The first approval makes matching mandatory for this database. Removing the flag prevents startup. The command records approval and audit together and returns `restart_required=true`. Stop the old process, restart with the reviewed files and verify `tls_approval_version` in the `ready` event. Existing connections retain their old policy until shutdown. Reconnect and check the negotiated group.
+
+On an error or lost output, run `tls-review` again before retrying. Compare `approved_sha256` and the version with the intended change. To roll back, stage the earlier files against the current database, approve the reviewed digest at the current version and restart. Repeat approval whenever the TLS policy changes, including when disabling a service. Check existing revocations after recovery.
 
 ## Listeners
 
-`auth_bind` and `acct_bind` each need at least one concrete unicast socket address. Use distinct address and port pairs. IPv6 listeners accept IPv6 only.
+For UDP, `auth_bind` and `acct_bind` each need at least one concrete unicast socket address. Use distinct address and port pairs within each transport. IPv6 listeners accept IPv6 only.
 
 | Mode | `auth_bind` | `acct_bind` | Lab NAS `endpoints` |
 | --- | --- | --- | --- |
@@ -16,30 +54,205 @@ M0 accepts RADIUS/UDP only. Leave TLS policy settings out of the configuration. 
 | IPv6 | `["[::1]:1812"]` | `["[::1]:1813"]` | `["::1"]` |
 | Dual stack | `["127.0.0.1:1812", "[::1]:1812"]` | `["127.0.0.1:1813", "[::1]:1813"]` | `["127.0.0.1", "::1"]` |
 
-Use brackets around IPv6 literals with ports. M0 excludes wildcard listeners, port zero, IPv4-mapped IPv6 and IPv6 link-local endpoints requiring a scope. The listeners are local server addresses. NAS endpoints are the sender's source IPs.
+Use brackets around IPv6 literals with ports. Radix excludes wildcard listeners, port zero, IPv4-mapped IPv6 and IPv6 link-local endpoints requiring a scope. The listeners are local server addresses. NAS endpoints are the sender's source IPs.
 
 ## Register a NAS
 
-Add one `[[nas]]` table per network access server. Set all four fields.
+Add one `[[nas]]` table per network access server. The first four fields are required.
 
 | Field | Meaning |
 | --- | --- |
 | `id` | Unique stable alias of 1–64 ASCII letters, digits, dots, underscores or hyphens. Visible in traces. |
 | `enabled` | Set to `false` to disable the registration. |
-| `endpoints` | One or more unique source IPs without ports. Equivalent IPv6 spellings collide, even for disabled registrations. |
+| `endpoints` | Unique UDP source IPs without ports. Use `[]` for a RadSec-only NAS. Equivalent IPv6 spellings collide, even for disabled registrations. |
 | `secret_env` | Name of the environment variable holding this NAS's secret. Use a different random secret per NAS, at least 16 bytes after trimming. Only enabled entries require a value. |
+| `radsec_fingerprint` | Required for RadSec. Unique SHA-256 digest of the NAS leaf certificate in DER format, as 64 hexadecimal digits. |
 
 Edit the file and restart to change the snapshot. The server binds every listener, migrates SQLite, commits the NAS configuration in a transaction and emits `ready`. TOML is authoritative for UDP sources. Omitting a NAS disables it and preserves its history. An address claimed in a packet cannot authenticate its sender.
 
+## Optional RadSec transport
+
+RadSec authenticates the NAS over mutual TLS. Enable `[eap_tls]` separately for device authentication. Add this table to the configuration, adjusting the TCP listeners for the available address families.
+
+```toml
+[radsec]
+bind = ["127.0.0.1:2083", "[::1]:2083"]
+ca_file = "nas-ca.pem"
+cert_file = "radsec-server.pem"
+key_file = "radsec-server.key"
+post_quantum = "preferred"
+```
+
+RadSec requires exactly one NAS CA in PEM format. Use the same leaf certificate purpose requirements as above. Configure the NAS to verify the RadSec server name and CA. Set the key exchange mode independently for each TLS layer.
+
+For each RadSec NAS, add `radsec_fingerprint = "<digest>"` inside its `[[nas]]` table. Replace `<digest>` with the 64 hexadecimal digits printed by this command.
+
+```sh
+openssl x509 -in nas.pem -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':'
+```
+
+At least one pinned NAS must be enabled. Keep a stable, private `secret_env` value for local session digests even though RadSec uses the fixed RADIUS value `radsec` on the wire. To run RadSec only, set the top-level `auth_bind = []` and `acct_bind = []` and every NAS's `endpoints = []`. To keep UDP active, retain its listeners and the source IPs for each UDP peer. There is no automatic fallback. Check the TCP listeners in the `radsec` field of the `ready` event.
+
+## VLAN and accounting
+
+An EAP-TLS `Access-Accept` includes the policy VLAN (1–4094) and an opaque `Class`. Have the NAS echo that value unchanged on each accounting request. A matching Start binds a grant to the NAS and `Acct-Session-Id`. Interim-Update can add addresses and prefixes, and a matching Stop ends the session. An `Accounting-Response` confirms a committed observation even if no grant matched. See [M2 verification](m2.md). VLAN enforcement and endpoint connectivity remain unverified on hardware.
+
+## Enroll and renew a device
+
+Enable `[eap_tls]` first. [Provision a lab operator](m3.md#provision-a-lab-operator) and [a device with a policy](enrollment.md#provision-a-test-device). Add this optional table and restart. Use a dedicated disposable P-256 issuing CA already in the EAP trust bundle and its matching unencrypted PEM key. Never use a production root key. Bind only the required families on the isolated bootstrap network. Check `ready.enrollment`. Omitting this table disables HTTPS enrollment and renewal.
+
+```toml
+[enrollment]
+bind = ["127.0.0.1:18443", "[::1]:18443"]
+cert_file = "https.pem"
+key_file = "https.key"
+issuer_file = "ca.pem"
+issuer_key_file = "ca.key"
+post_quantum = "preferred"
+```
+
+On the endpoint, generate a fresh request in a private working directory. Keep the key on that device. Use new filenames for each key. Run the shell examples with tracing off and stop on any error.
+
+```sh
+umask 077
+mkdir -p data
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+  -keyout data/device.key -subj /CN=lab -outform DER -out data/device.csr
+openssl dgst -sha256 data/device.csr
+```
+
+On the administrator host, obtain only the CSR and verify its digest with the intended owner through a trusted channel. Replace `lab-a` with the exact device ID. The invitation lifetime must be 1–3600 seconds. Redirect both streams as shown and deliver only the invitation file to the endpoint through a private channel.
+
+```sh
+umask 077
+digest="$(openssl dgst -sha256 -r data/device.csr | cut -d' ' -f1)"
+target/debug/radix-server invite-device --database radix.db --device lab-a \
+  --csr-sha256 "$digest" --ttl-secs 600 < data/operator.token > data/invite.token
+```
+
+On the endpoint, use the actual service name and trusted HTTPS CA. In this example `radix.test` resolves to the lab listener and matches the server certificate. `ca.pem` is the device issuer certificate. Keep both tokens out of command arguments and logs.
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/invite.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/device.csr --output data/device.der \
+    https://radix.test:18443/v1/enroll
+openssl x509 -inform DER -in data/device.der -out data/device.pem
+openssl verify -purpose sslclient -CAfile ca.pem data/device.pem
+```
+
+For renewal, keep the current credential. Repeat the key and invitation steps with `next.key`, `next.csr` and `renew.token`. Present the current certificate and key over mutual TLS.
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --cert data/device.pem --key data/device.key \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/next.csr --output data/next.der \
+    https://radix.test:18443/v1/renew
+```
+
+Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS before retiring the old trust. After a lost response, use the same invitation, exact CSR, current credential and issuer before the invitation expires to recover the same certificate. An expired or revoked credential cannot renew. See [failure recovery and issuer rotation](enrollment.md#recovery-and-trust-changes).
+
+## Revoke one device
+
+Start the service once to initialize or upgrade `radix.db`. Schema v8 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
+
+Replace `lab-a` with the exact ID of an enrolled test device. Check the ID before running the command. Revocation permanently invalidates every certificate bound to that device. Choose `lost`, `compromised` or `retired` and supply the 64 hexadecimal token digits through redirected standard input.
+
+```sh
+target/debug/radix-server revoke-device --database radix.db --device lab-a --reason lost < data/operator.token
+```
+
+After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
+
+Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
+
+The [virtual VLAN exercise](getting-started.md#test-virtual-vlans) deliberately delays removal of one bridge port after the synthetic ACK. Only the test harness changes the disposable bridge. Record real NAS membership and endpoint traffic separately during a pilot.
+
+The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces.
+
+## Audit and policy management
+
+An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or `admin` can search the current database locally, even with management HTTPS disabled. Supply an IPv4 or IPv6 address or an aligned CIDR prefix and a limit of 1–100.
+
+```sh
+target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
+```
+
+The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity.
+
+For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
+
+```toml
+[management]
+bind = ["[::1]:19443"]
+ca_file = "operator-ca.pem"
+cert_file = "management.pem"
+key_file = "management.key"
+post_quantum = "preferred"
+```
+
+This IPv6 loopback example assumes a `serverAuth` certificate for `radix.test` trusted through `https-ca.pem`. Keep the operator key and token private. Disable shell tracing before running the command.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
+  curl --fail --silent --show-error --http1.1 --noproxy '*' \
+    --resolve 'radix.test:19443:[::1]' --cacert https-ca.pem \
+    --cert data/operator.pem --key data/operator.key \
+    --header @- --header 'Content-Type: application/json' \
+    --data '{"address":"2001:db8:10::/64","limit":20}' \
+    https://radix.test:19443/v1/audit/search
+```
+
+To read one device’s current configuration, keep the same TLS settings, token and headers. Change the path to `/v1/policy/get` and the body to `{"device":"lab-a"}`. An enabled `viewer` or `admin` can read a result such as `{"vlan":10,"policy_version":1}` before the first grant. Unavailable devices or inconsistent revisions return 409.
+
+Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Verify the device ID and current policy version before writing. If the version conflicts, check the current policy before retrying. Rollback restores a previous VLAN under a new version and preserves revocations. Changes apply at the next full authentication. Existing NAS sessions may remain connected.
+
 ## Upgrade and recover
 
-The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry.
+The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Migration 008 adds TLS approvals and audit references. Only startup without required approval creates or upgrades the database to v8. Upgrade all readers and writers together. Local operator commands require the current schema. Back up and restrict access to these records.
 
-If reverting the binary, restore a compatible database snapshot and reconcile all later revocations before restoring access. Never point an old writer at the upgraded schema.
+Keep a separately protected local administrator credential. If both HTTPS listeners are down, use the local revocation command on the host. Follow the [outage rehearsal](m5.md#independent-local-operator) to recover management and verify revocations and policy versions before restoring enrollment. Check backup freshness against independent records.
+
+The [two-link rehearsal](m5.md#separate-management-link) keeps management reachable while enrollment is disconnected. Run it with synthetic credentials only. The namespaces share temporary files, so the test cannot establish credential isolation across hosts.
+
+If reverting the binary, restore a compatible database snapshot and reconcile all later revocations and policy changes before restoring access. Never point an old writer at the upgraded schema.
 
 | Symptom | Check |
 | --- | --- |
-| No `ready` event | Check TOML field names, enabled NAS secrets and duplicate addresses. For `bind_failed`, check that the local address exists and the UDP port is free, then restart. |
+| No `ready` event | Check TOML field names, enabled NAS secrets, duplicate addresses or fingerprints and TLS files. For `bind_failed`, check that the local address exists and the configured port is free, then restart. |
 | `drop` with `unknown_source` or `disabled` | Compare the observed sender with the active source registrations. Restart after edits. |
 | `drop` with `storage` | Check directory permissions, free space and SQLite writer contention. Fix the cause, then retry. An uncommitted observation receives no acknowledgment. |
-| Signed `Access-Reject` | Expected in M0. The server cannot grant network access yet. |
+| Signed `Access-Reject` | Expected with the sample. With EAP-TLS enabled inspect the latest redacted decision in `auth_traces`. |
+
+## Isolated container test
+
+Use a disposable Linux runner with access to its local Docker Engine. Install the Rust toolchain, C build tools, `musl-tools` and Python 3. Build natively on x86_64 or ARM64.
+
+```sh
+TARGET="$(uname -m)-unknown-linux-musl"
+rustup target add "$TARGET"
+env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/measure.py "target/$TARGET/release/radix-server"
+python3 tests/container.py "target/$TARGET/release/radix-server"
+```
+
+The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and process lifetime peak while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
+
+The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
+
+Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. The test harness detects its deliberately stale copy. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
+
+## Optional read-only MCP access
+
+This feature is off by default. On a trusted Unix host, [provision a dedicated viewer token](m6.md#provision-a-dedicated-viewer) in a regular file with mode `0400` or `0600`. Symbolic links are rejected. Have a trusted launcher run the following command from the lab working directory and expose only its standard streams to the client.
+
+```sh
+target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
+```
+
+Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Restart the MCP child after token rotation. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read current policy.

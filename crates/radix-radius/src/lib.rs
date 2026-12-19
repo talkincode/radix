@@ -1,8 +1,13 @@
-//! RADIUS datagrams. Packet::decode checks framing only. Use process for
-//! verified M0 responses. Never log attribute values or authenticators.
+//! RADIUS datagrams. [Packet::decode] checks framing only. Use [verify_request]
+//! before making an EAP decision, or [process] for the original rejection and
+//! accounting paths. Never log attribute values, key material or authenticators.
 pub mod dictionary;
 mod integrity;
-pub use integrity::{DropReason, Response, process};
+mod mppe;
+pub use integrity::{
+    DisconnectEvidence, DisconnectReply, DropReason, Response, VerifiedRequest, process,
+    verify_request,
+};
 
 const HEADER: usize = 20;
 

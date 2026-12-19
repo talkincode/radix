@@ -1,6 +1,6 @@
 # IPv6 and dual-stack design
 
-The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. Full device acceptance is pending.
+The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 Linux CI](m1.md#evidence-and-gaps) passed EAP-TLS over UDP on all three stacks. [M2](m2.md#evidence-and-gaps) passed accounting and RadSec on both loopback families, including a session that switched from IPv4 UDP to IPv6 RadSec. [M3 Linux CI](https://github.com/talkincode/radix/actions/runs/50490200144) passed enrollment, renewal and revocation checks on loopback. [M4](m4.md#evidence-and-gaps) keeps management peer family, NAS family and observed endpoint addresses independent. An IPv4 address query can match a grant issued over IPv6 RadSec. These tests cannot establish external routing, off-host DNS, VLAN isolation, address ownership on hardware or loss of live traffic. A08–A11 remain open.
 
 Test authentication transport and endpoint access independently. A switch can forward EAP over IPv4 while the admitted device reaches services over IPv6. That verifies IPv6 application traffic. RADIUS over IPv6 still needs its own test.
 
@@ -30,12 +30,48 @@ Test authentication transport and endpoint access independently. A switch can fo
 | `nas_endpoints` | Each row references a NAS. Distinguish packet sources from control targets. Record family, normalized address, transport, scope, applicable port and enabled state. Reject ambiguous sources in the same context. |
 | `session_addresses` | Each grant can have zero or more addresses or prefixes. Record family, address, prefix length, source, first and last observation and expiry. Temporary addresses may overlap. Expiry must neither close a session nor transfer authorization to a new user of an address. |
 
+## Isolated loopback
+
+[The single-stack runner](../tests/isolated-loopback.sh) creates two temporary Linux network namespaces on a disposable CI host. It checks that the new namespace differs from the host and has just one interface. It brings up loopback and removes the other address family’s host addresses inside that namespace. It drops privileges before launching [the tests](../tests/single_stack.py). A missing route to the other loopback is a prerequisite. Test setup fails if fallback is available.
+
+HTTPS enrollment, renewal and management use a [single-name DNS fixture](../tests/lab_dns.py) on a temporary UDP loopback port. The clients request only A on IPv4 and only AAAA on IPv6. Missing data and a wrong-family response each fail after one query. Restoring the record allows the tests to connect to the returned address and verify `radix.test`. The fixture bypasses the host resolver and leaves its configuration unchanged. Pipe mode tests only the DNS frames.
+
+[Linux CI](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155429) verified enrollment and management with UDP DNS in each namespace. Before and after the suites, the IPv4-only run reported `EADDRNOTAVAIL` for the IPv6 probe. The IPv6-only run reported `ENETUNREACH` for the IPv4 probe.
+
+EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#synthetic-disconnect-evidence) checks paired UDP frames and reuses a separate synthetic RadSec connection for reverse Disconnect requests. The driver receives evidence over stdio. [Linux CI](https://github.com/talkincode/radix/actions/runs/50494779056) passed paired UDP verification. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) passed synthetic RadSec control over loopback TCP on both families.
+
+## Isolated system resolver
+
+The [resolver runner](../tests/isolated-resolver.sh) creates separate client and server namespaces connected by a veth pair. Each run has a single address family and no default route. The script isolates resolver files and sockets in a private mount namespace. The unprivileged DNS fixture listens on UDP 53 in the server namespace. [Clients](../tests/resolver.py) call `getaddrinfo` for `radix.test.` with the selected family. The peer expects one A or AAAA query per lookup, including failures.
+
+Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require physical endpoint tests on both families.
+
+The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
+
+
+## Isolated virtual VLANs
+
+Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable Linux runner. The [shell](../tests/isolated-vlans.sh) creates a VLAN-filtering bridge without a default VLAN or external uplink. A, B and two resources have separate network namespaces. They share one documentation subnet per family and use permanent neighbor entries, so a failed neighbor lookup cannot stand in for isolation. The [simulated NAS](../tests/vlan_lab.py) authenticates A over IPv6 UDP and B over IPv4 UDP. It checks the signed VLAN attributes and the installed bridge membership. Each endpoint tests IPv4 and IPv6 independently of its NAS transport.
+
+| Phase | A to resource 10 | B to resource 20 | Cross-VLAN access |
+| --- | --- | --- | --- |
+| No access VLANs | Blocked | Blocked | Blocked |
+| A on VLAN 10, B on VLAN 20 | Existing and new TCP succeed, UDP arrives | Existing and new TCP succeed, UDP arrives | Blocked |
+| A adds a second IPv6 address | Held TCP uses the old address, new IPv6 probes use the new address | Both families still succeed | Blocked |
+| A revoked, synthetic peer removed A and sent ACK | All three still succeed | All three still succeed | Blocked |
+| Test harness removes A from VLAN 10 | No data on existing TCP, no new connections or UDP delivery | All three still succeed | Blocked |
+
+The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
+
+For A10 the runner keeps the original IPv6 address assigned with zero preferred lifetime and adds a second IPv6 address. The NAS reports the second address in an Interim-Update. An injected storage failure must leave the session intact. Retrying and receiving a late report for the original address must yield one grant for both addresses. Both history searches must show the same revoked and closed grant after Stop. The target is selected by device and verified session ownership throughout.
+
+
 ## Evidence
 
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.
 
 - Run each single-stack configuration. On dual stack, explicitly force both families. Automatic route selection proves only the path it chose.
-- During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Verify live ownership starting in M2.
+- During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Compare the [session tests](../tests/m2.py) with the actual NAS session.
 - Before revocation verify A and B can reach their authorized resources over both families. After commit, require A to fail full reauthentication. Independently check NAS state, existing connections and fresh requests over both families. B must remain usable.
 - Any forbidden access on either family fails isolation or enforcement. Mark missing observations unknown. An acknowledgment or a single timeout cannot establish loss of traffic.
 

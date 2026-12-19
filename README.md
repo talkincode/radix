@@ -4,17 +4,27 @@
 
 **Self-hosted network access control, built in Rust.** Radix aims to let network administrators enroll a device, grant it access to a VLAN through 802.1X, and revoke that access without interrupting other devices. The first hardware target is a wired MikroTik RouterOS v7 network.
 
-> **M0 is a lab prototype.** Every supported, verified Access-Request receives a signed `Access-Reject`. EAP-TLS, certificate issuance and live admission are still planned. Keep production access ports on your existing service.
+> **Isolated labs only.** The default configuration rejects authentication. With explicit EAP-TLS configuration and a registered test certificate, Radix can issue an `Access-Accept`. RouterOS VLAN enforcement and endpoint connectivity remain unverified. Keep production ports on your existing service.
 
 ## What you can try today
 
-- Run one RADIUS/UDP server on IPv4, IPv6 or both. Register multiple source addresses for one network access server (NAS).
+- Run RADIUS/UDP, opt in to RadSec or use both over IPv4, IPv6 or dual stack. Register multiple UDP sources or pin a client certificate per network access server (NAS).
 - Verify packet integrity, replay a cached response on retransmission and inspect redacted decisions in SQLite.
-- Receive an `Accounting-Response` after the server commits an observation. No live session is created.
+- [Test certificate authentication](docs/getting-started.md#test-eap-tls) with TLS 1.2, TLS 1.3 and optional hybrid key exchange. Compare two clients sharing an anonymous outer identity.
+- Return a policy VLAN and an opaque grant reference in `Class`. Follow the session through accounting Start, Interim-Update and Stop when the NAS echoes that reference.
+- [Enroll and renew a device](docs/deployment.md#enroll-and-renew-a-device) using an administrator-approved signing request over HTTPS. Test a replacement issuer while the previous CA is still trusted.
+- [Review and approve TLS changes](docs/deployment.md#approve-tls-changes) locally. On managed databases, a restart requires an exact match with the latest approved modes, trust anchors, server chains, signer and NAS pins.
+- [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
+- [Check Disconnect replies](docs/m3.md#synthetic-disconnect-evidence) with synthetic UDP and RadSec peers on loopback. [Test system DNS without fallback](docs/ipv6.md#isolated-system-resolver) across two Linux network namespaces.
+- [Test virtual VLANs](docs/getting-started.md#test-virtual-vlans) on a disposable Linux bridge. Observe TCP connections and UDP traffic over both families before and after removing one port from its VLAN.
+- [Disconnect enrollment](docs/m5.md#separate-management-link) while keeping management on a separate virtual link. Verify a policy rollback after a restart and reject a replayed invitation when the link returns.
+- [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
+- [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.
+- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running.
 
 ## Try it locally
 
-With Git and rustup installed, run these commands from a shell with a Rust build environment. The repository pins the [toolchain](rust-toolchain.toml).
+With Git and rustup installed, run these commands from a shell with a Rust build environment. The repository pins the [toolchain](rust-toolchain.toml). If you are reading a test branch, switch to that branch after `cd radix` and before building.
 
 ```sh
 git clone https://github.com/talkincode/radix.git
@@ -31,11 +41,29 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Configure listeners, register a NAS or upgrade SQLite | [Lab deployment](docs/deployment.md) |
 | Understand packet handling and reproduce the tests | [M0 behavior and verification](docs/m0.md) |
 | Review trust boundaries and identity | [Architecture](docs/architecture.md) · [IPv6 and dual stack](docs/ipv6.md) |
-| Review planned hybrid TLS and issuer rotation | [Post-quantum migration](docs/post-quantum.md) · No TLS support in M0 |
+| Check EAP-TLS behavior and limits | [M1 verification](docs/m1.md) · [Post-quantum migration](docs/post-quantum.md) |
+| Test RadSec, VLAN assignment and accounting | [M2 verification](docs/m2.md) |
+| Test HTTPS issuance and rotate client CAs | [M3 enrollment](docs/enrollment.md) |
+| Verify revocation, permissions and recovery | [M3 local revocation](docs/m3.md) |
+| Inspect authorization history and manage VLAN policy | [M4 management and diagnostics](docs/m4.md) |
+| Rehearse upgrades, backup recovery and container startup | [M5 deployment](docs/m5.md) |
+| Limit MCP access and test an outage | [M6 optional operations](docs/m6.md) |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 
 English is the authoritative documentation language. The [Chinese guides](README.zh-CN.md) cover setup and deployment.
+
+## Protocols and RouterOS manuals
+
+These references cover current and planned features. Check the [acceptance matrix](docs/roadmap.md#acceptance-matrix) for implementation and hardware test results.
+
+| Topic | Official references |
+| --- | --- |
+| RADIUS | [Authentication (RFC 2865)](https://www.rfc-editor.org/info/rfc2865/) · [Accounting (RFC 2866)](https://www.rfc-editor.org/info/rfc2866/) · [Disconnect and CoA (RFC 5176)](https://www.rfc-editor.org/info/rfc5176/) |
+| 802.1X | [EAP over RADIUS (RFC 3579)](https://www.rfc-editor.org/info/rfc3579/) · [VLAN assignment (RFC 3580)](https://www.rfc-editor.org/info/rfc3580/) · [EAP-TLS 1.3 (RFC 9190)](https://www.rfc-editor.org/info/rfc9190/) |
+| IPv6 | [RADIUS and IPv6 (RFC 3162)](https://www.rfc-editor.org/info/rfc3162/) · [IPv6 access attributes (RFC 6911)](https://www.rfc-editor.org/info/rfc6911/) |
+| TLS | [RadSec (RFC 6614)](https://www.rfc-editor.org/info/rfc6614/) · [Hybrid key exchange (RFC 10024)](https://www.rfc-editor.org/info/rfc10024/) |
+| MikroTik RouterOS | [RADIUS and RadSec](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/) · [Wired 802.1X](https://manual.mikrotik.com/docs/cli-reference/interface/dot1x/server/) · [WiFi security](https://manual.mikrotik.com/docs/cli-reference/interface/wifi/security/) |
 
 ## License
 

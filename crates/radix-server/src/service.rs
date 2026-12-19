@@ -1,7 +1,14 @@
-use crate::config::Config;
-use hmac::{Hmac, Mac};
-use radix_radius::{Code, process};
-use radix_store::{Store, Trace};
+use crate::{
+    config::Config,
+    eap::{Engine, Replay},
+    https, radsec,
+};
+#[path = "session.rs"]
+mod session;
+#[path = "tls_policy.rs"]
+pub(crate) mod tls_policy;
+use radix_radius::{Code, verify_request};
+use radix_store::{Accounting, Store, Trace, Transport};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -10,10 +17,17 @@ use std::{
     future::poll_fn,
     net::SocketAddr,
     path::Path,
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{io::ReadBuf, net::UdpSocket};
+use tls_policy::Services;
+use tokio::{
+    io::ReadBuf,
+    net::{TcpListener, UdpSocket},
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
 
 const TTL: Duration = Duration::from_secs(30);
 const CAPACITY: usize = 4096;
@@ -28,7 +42,7 @@ struct Key {
 #[derive(Default)]
 struct Cache {
     order: VecDeque<(Instant, Key)>,
-    replies: HashMap<Key, (i64, Vec<u8>)>,
+    replies: HashMap<Key, (i64, Vec<u8>, Replay)>,
 }
 
 impl Cache {
@@ -46,45 +60,133 @@ impl Cache {
             self.replies.remove(&key);
         }
     }
-    fn insert(&mut self, key: Key, id: i64, reply: Vec<u8>) {
+    fn insert(&mut self, key: Key, id: i64, reply: Vec<u8>, replay: Replay) {
         if self.order.len() >= CAPACITY {
             self.evict();
         }
         self.order.push_back((Instant::now(), key));
-        self.replies.insert(key, (id, reply));
+        self.replies.insert(key, (id, reply, replay));
     }
 }
 
-struct Handler {
+pub(crate) struct Handler {
+    eap: Option<Engine>,
     config: Config,
     db: Store,
     cache: Cache,
+    tls_approval_version: Option<i64>,
 }
 
 impl Handler {
-    // Single writer: no second datagram can advance state before commit.
-    fn handle(
+    pub(crate) fn new(config: Config, services: Services) -> Result<Self, &'static str> {
+        let mut db = if config.require_tls_approval {
+            Store::open_existing(&config.database)
+        } else {
+            Store::open(&config.database)
+        }
+        .map_err(|_| "database unavailable or migration failed")?;
+        let approval = db
+            .approved_tls()
+            .map_err(|_| "invalid TLS approval history")?;
+        match approval {
+            Some(record)
+                if config.require_tls_approval
+                    && record.digest == services.policy(&config).digest()? => {}
+            None if !config.require_tls_approval => {}
+            _ => return Err("TLS approval required or does not match"),
+        }
+        db.configure_with_tls(&config.devices, approval)
+            .map_err(|_| "cannot commit NAS snapshot")?;
+        Ok(Self {
+            config,
+            db,
+            tls_approval_version: approval.map(|a| a.version),
+            eap: services.eap,
+            cache: Cache::default(),
+        })
+    }
+
+    // Single writer: no second request can advance state before commit.
+    pub(crate) fn handle(
         &mut self,
         listener: usize,
         expected: Code,
         peer: SocketAddr,
         wire: &[u8],
     ) -> Option<(i64, Vec<u8>)> {
+        self.process(listener, expected, peer, wire, None)
+    }
+
+    pub(crate) fn https(&mut self, job: https::Job) {
+        job.process(&mut self.db);
+    }
+
+    pub(crate) fn frame(&mut self, frame: radsec::Frame) {
+        if frame.reply.is_closed() || frame.validity.check().is_err() {
+            return;
+        }
+        let code = match frame.packet.first() {
+            Some(1) => Code::AccessRequest,
+            Some(4) => Code::AccountingRequest,
+            _ => return,
+        };
+        let result = self.process(
+            usize::MAX,
+            code,
+            frame.peer,
+            &frame.packet,
+            Some((&frame.nas, frame.version, frame.group)),
+        );
+        let _ = frame.reply.send(result.map(|(_, wire)| wire));
+    }
+
+    fn process(
+        &mut self,
+        listener: usize,
+        expected: Code,
+        peer: SocketAddr,
+        wire: &[u8],
+        tls: Option<(&str, &str, &str)>,
+    ) -> Option<(i64, Vec<u8>)> {
         let family = if peer.is_ipv4() { 4 } else { 6 };
-        let Some((nas, secret)) = self.config.lookup(peer.ip()) else {
-            eprintln!(
-                "{}",
-                json!({"event":"drop","reason":"unknown_source","family":family})
-            );
-            return None;
+        let mut hash = Sha256::new();
+        let (nas, secret, digest_key, transport) = if let Some((nas, version, group)) = tls {
+            let mode = &self.config.radsec.as_ref()?.post_quantum;
+            hash.update(version);
+            hash.update([0]);
+            hash.update(group);
+            hash.update([0]);
+            // RFC 6614's wire value is public. Keep using the private NAS
+            // key for persistent session tokens, including across transports.
+            (
+                nas,
+                b"radsec".as_slice(),
+                self.config.nas_secret(nas)?,
+                Transport::RadSec {
+                    version,
+                    group,
+                    mode,
+                },
+            )
+        } else {
+            let Some((nas, secret)) = self.config.lookup(peer.ip()) else {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"unknown_source","family":family})
+                );
+                return None;
+            };
+            let Some(secret) = secret else {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"disabled","family":family,"nas":nas})
+                );
+                return None;
+            };
+            (nas, secret, secret, Transport::Udp)
         };
-        let Some(secret) = secret else {
-            eprintln!(
-                "{}",
-                json!({"event":"drop","reason":"disabled","family":family,"nas":nas})
-            );
-            return None;
-        };
+        hash.update(nas);
+        hash.update([0]);
         // Ignore padding exactly as the codec does. Only verified, committed
         // responses from this immutable startup snapshot ever enter the cache.
         let size = wire
@@ -94,17 +196,81 @@ impl Handler {
         let key = Key {
             listener,
             peer,
-            fingerprint: Sha256::digest(wire.get(..size).unwrap_or(wire)).into(),
+            fingerprint: hash
+                .chain_update(wire.get(..size).unwrap_or(wire))
+                .finalize()
+                .into(),
         };
-        self.cache.expire(Instant::now());
-        if let Some((id, reply)) = self.cache.replies.get(&key) {
+        let now = Instant::now();
+        self.cache.expire(now);
+        if let Some(engine) = &mut self.eap {
+            engine.expire(now);
+        }
+        if let Some((id, reply, guard)) = self.cache.replies.get(&key) {
+            let valid = match guard {
+                Replay::Plain => true,
+                Replay::Challenge(state) => {
+                    self.eap.as_ref().is_some_and(|engine| engine.active(state))
+                }
+                Replay::Grant { id, not_after } => {
+                    rustls::pki_types::UnixTime::now().as_secs() < *not_after
+                        && self.db.grant_valid(nas, id).unwrap_or(false)
+                }
+            };
+            if !valid {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"stale_replay","trace_id":id,"family":family})
+                );
+                return None;
+            }
             eprintln!(
                 "{}",
                 json!({"event":"retransmit","trace_id":id,"family":family})
             );
             return Some((*id, reply.clone()));
         }
-        let response = match process(wire, expected, secret) {
+        let req = match verify_request(wire, expected, secret) {
+            Ok(req) => req,
+            Err(reason) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":format!("{reason:?}"),"family":family,"source_candidate":nas})
+                );
+                return None;
+            }
+        };
+        if req.has_eap()
+            && let Some(engine) = &mut self.eap
+        {
+            let response = match engine.handle(
+                (nas, family),
+                transport,
+                wire[1],
+                &req,
+                secret,
+                &mut self.db,
+            ) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"drop","reason":reason,"family":family,"nas":nas})
+                    );
+                    return None;
+                }
+            };
+            let id = response.trace_id;
+            eprintln!(
+                "{}",
+                json!({"event":"decision","trace_id":id,"nas":nas,"family":family,
+                    "identifier":wire[1],"decision":response.decision,"eap":true})
+            );
+            self.cache
+                .insert(key, id, response.wire.clone(), response.replay);
+            return Some((id, response.wire));
+        }
+        let response = match req.baseline_response(secret) {
             Ok(response) => response,
             Err(reason) => {
                 eprintln!(
@@ -114,14 +280,9 @@ impl Handler {
                 return None;
             }
         };
-        let session_token = response.session_id.map(|session| {
-            let mut tag = Hmac::<Sha256>::new_from_slice(secret).expect("valid HMAC key");
-            tag.update(b"radix/session/v1\0");
-            tag.update(nas.as_bytes());
-            tag.update(&[0]);
-            tag.update(session);
-            tag.finalize().into_bytes().into()
-        });
+        let session_token = response
+            .session_id
+            .map(|id| session::token(digest_key, nas, id));
         let trace = Trace {
             nas_id: nas,
             family,
@@ -131,7 +292,19 @@ impl Handler {
             session_token,
             framed_count: response.framed_count,
         };
-        let Ok(id) = self.db.record(&trace) else {
+        let result = if expected == Code::AccountingRequest {
+            self.db.record_accounting_over(
+                &trace,
+                &Accounting {
+                    grant_id: req.grant_id,
+                    addresses: &req.addresses,
+                },
+                transport,
+            )
+        } else {
+            self.db.record_over(&trace, transport)
+        };
+        let Ok(id) = result else {
             eprintln!(
                 "{}",
                 json!({"event":"drop","reason":"storage","family":family,"nas":nas})
@@ -143,7 +316,8 @@ impl Handler {
             json!({"event":"decision","trace_id":id,"nas":nas,"family":family,
             "identifier":trace.identifier,"decision":trace.decision(),"eap":trace.eap,"acct_status":trace.status})
         );
-        self.cache.insert(key, id, response.wire.clone());
+        self.cache
+            .insert(key, id, response.wire.clone(), Replay::Plain);
         Some((id, response.wire))
     }
 }
@@ -158,10 +332,91 @@ fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    TcpListener::from_std(sock.into())
+}
+
+#[derive(Clone)]
+enum TcpService {
+    RadSec(Arc<radsec::Transport>, mpsc::Sender<radsec::Frame>),
+    Https(Arc<https::Transport>, mpsc::Sender<https::Job>),
+}
+
+fn start_listeners(
+    listeners: &mut JoinSet<std::io::Result<()>>,
+    addresses: &[SocketAddr],
+    service: TcpService,
+    limit: usize,
+) -> Result<(), &'static str> {
+    let slots = Arc::new(Semaphore::new(limit));
+    for &addr in addresses {
+        let listener = listen(addr).map_err(|err| {
+            eprintln!(
+                "{}",
+                json!({"event":"bind_failed","listener":addr,"error":err.kind().to_string()})
+            );
+            "required listener unavailable"
+        })?;
+        listeners.spawn(accept_tcp(listener, service.clone(), slots.clone()));
+    }
+    Ok(())
+}
+
+async fn accept_tcp(
+    listener: TcpListener,
+    service: TcpService,
+    slots: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let service = service.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let (event, result) = match service {
+                TcpService::RadSec(transport, tx) => {
+                    ("radsec_closed", transport.serve(stream, peer, tx).await)
+                }
+                TcpService::Https(transport, tx) => (
+                    transport.closed_event(),
+                    transport.serve(stream, peer, tx).await,
+                ),
+            };
+            if let Err(reason) = result {
+                eprintln!("{}", json!({"event":event,"reason":reason}));
+            }
+        });
+    }
+}
+
 pub fn run(path: &Path) -> Result<(), &'static str> {
     let config = Config::load(path)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
         .map_err(|_| "runtime unavailable")?
         .block_on(serve(config))
@@ -194,19 +449,39 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             })?,code));
         }
     }
-    let mut db =
-        Store::open(&config.database).map_err(|_| "database unavailable or migration failed")?;
-    db.configure(&config.devices)
-        .map_err(|_| "cannot commit NAS snapshot")?;
+    let services = Services::load(&config)?;
+    let mut listeners = JoinSet::new();
+    let (tx, mut frames) = mpsc::channel(64);
+    if let Some(transport) = &services.radsec {
+        start_listeners(
+            &mut listeners,
+            &config.radsec.as_ref().unwrap().bind,
+            TcpService::RadSec(transport.clone(), tx),
+            64,
+        )?;
+    }
+    let (requests, mut jobs) = mpsc::channel(16);
+    if let Some(transport) = &services.enrollment {
+        start_listeners(
+            &mut listeners,
+            &config.enrollment.as_ref().unwrap().bind,
+            TcpService::Https(transport.clone(), requests.clone()),
+            16,
+        )?;
+    }
+    if let Some(transport) = &services.management {
+        start_listeners(
+            &mut listeners,
+            &config.management.as_ref().unwrap().bind,
+            TcpService::Https(transport.clone(), requests),
+            16,
+        )?;
+    }
+    let mut handler = Handler::new(config, services)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","auth":config.auth_bind,"acct":config.acct_bind})
+        json!({"event":"ready","tls_approval_version":handler.tls_approval_version,"management":handler.config.management.as_ref().map(|o| &o.bind),"enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
-    let mut handler = Handler {
-        config,
-        db,
-        cache: Cache::default(),
-    };
     let mut cursor = 0;
     let mut buf = [0; 65535];
     loop {
@@ -222,8 +497,10 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             Poll::Pending
         });
         let (i, peer, n) = tokio::select! {
-            biased;
             _=&mut shutdown=>break,
+            _=listeners.join_next(), if !listeners.is_empty()=>return Err("TCP listener failed"),
+            Some(job)=jobs.recv()=>{handler.https(job);continue;},
+            Some(frame)=frames.recv()=>{handler.frame(frame);continue;},
             result=next=>result.map_err(|_|"UDP receive failed")?,
         };
         cursor = (i + 1) % sockets.len();
@@ -249,7 +526,7 @@ mod tests {
             fingerprint: [0; 32],
         };
         for i in 0..=CAPACITY {
-            cache.insert(key(i), 1, vec![]);
+            cache.insert(key(i), 1, vec![], Replay::Plain);
         }
         assert!(!cache.replies.contains_key(&key(0)));
         assert_eq!(cache.replies.len(), CAPACITY);

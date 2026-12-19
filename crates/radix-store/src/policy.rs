@@ -1,0 +1,420 @@
+//! Device VLAN changes and rollback share a transaction with their audit record.
+use crate::{PolicySnapshot, Store};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyAction {
+    /// Apply a VLAN ID in the range 1 through 4094.
+    Set(u16),
+    /// Restore the VLAN of an earlier version of this device's policy.
+    Rollback(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyError {
+    Forbidden,
+    Conflict,
+    Invalid,
+    Storage,
+}
+
+impl From<rusqlite::Error> for PolicyError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+
+fn remember(tx: &Transaction<'_>, device: &str, policy: PolicySnapshot) -> Result<(), PolicyError> {
+    let inserted = tx.execute(
+        "INSERT INTO policy_history(device_id,policy_version,vlan_id) VALUES (?1,?2,?3)",
+        params![device, policy.version, policy.vlan],
+    )?;
+    if inserted != 1 {
+        return Err(PolicyError::Storage);
+    }
+    Ok(())
+}
+
+// Direct provisioning can precede the first managed change. Reads and writes
+// must agree on whether this version identifies a single, current VLAN.
+fn checked_policy(
+    tx: &Transaction<'_>,
+    device: &str,
+) -> Result<(PolicySnapshot, bool), PolicyError> {
+    tx.query_row(
+        "SELECT p.vlan_id,p.policy_version,h.device_id IS NOT NULL
+         FROM device_policies p
+         JOIN devices d ON d.id=p.device_id
+         JOIN users u ON u.id=d.user_id
+         LEFT JOIN policy_history h USING(device_id,policy_version)
+         WHERE p.device_id=?1 AND d.status='active' AND u.status='active'
+           AND (h.device_id IS NULL OR h.vlan_id=p.vlan_id)
+           AND NOT EXISTS (SELECT 1 FROM policy_history newer
+                           WHERE newer.device_id=p.device_id AND newer.policy_version>p.policy_version)
+           AND NOT EXISTS (
+               SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
+               WHERE c.device_id=p.device_id AND (g.policy_version>p.policy_version
+                  OR (g.policy_version=p.policy_version AND g.vlan_id<>p.vlan_id)))",
+        [device],
+        |row| {
+            Ok((
+                PolicySnapshot {
+                    vlan: row.get(0)?,
+                    version: row.get(1)?,
+                },
+                row.get(2)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or(PolicyError::Conflict)
+}
+
+impl Store {
+    /// Read the configured policy by exact device ID in the same snapshot as
+    /// the operator check. Neither a grant nor an address observation is needed.
+    pub fn current_policy(
+        &self,
+        token: &[u8; 32],
+        device: &str,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        if !crate::diagnostics::can_read(&tx, token, true)? {
+            return Err(PolicyError::Forbidden);
+        }
+        if device.is_empty() || device.chars().any(char::is_control) {
+            return Err(PolicyError::Invalid);
+        }
+        let (policy, _) = checked_policy(&tx, device)?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
+    /// Change an active device's policy only if the administrator's version
+    /// is still current. Even rollback issues a fresh version so that old
+    /// grants and pending signed replies cannot become valid again.
+    pub fn change_policy(
+        &mut self,
+        token: &[u8; 32],
+        device: &str,
+        expected_version: i64,
+        action: PolicyAction,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = crate::administrator(&tx, token)?.ok_or(PolicyError::Forbidden)?;
+        if expected_version <= 0 {
+            return Err(PolicyError::Invalid);
+        }
+        let version = expected_version
+            .checked_add(1)
+            .ok_or(PolicyError::Conflict)?;
+
+        let (current, recorded) = checked_policy(&tx, device)?;
+        if current.version != expected_version {
+            return Err(PolicyError::Conflict);
+        }
+
+        let (vlan, event, reason) = match action {
+            PolicyAction::Set(vlan @ 1..=4094) => {
+                (vlan, "policy_set", format!("version={version}"))
+            }
+            PolicyAction::Rollback(source) if (1..expected_version).contains(&source) => {
+                let vlan = tx
+                    .query_row(
+                        "SELECT h.vlan_id FROM policy_history h
+                         WHERE h.device_id=?1 AND h.policy_version=?2 AND NOT EXISTS (
+                            SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
+                            WHERE c.device_id=?1 AND g.policy_version=?2 AND g.vlan_id<>h.vlan_id)",
+                        params![device, source],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(PolicyError::Conflict)?;
+                (
+                    vlan,
+                    "policy_rolled_back",
+                    format!("version={version},restored_from={source}"),
+                )
+            }
+            _ => return Err(PolicyError::Invalid),
+        };
+        if !recorded {
+            remember(&tx, device, current)?;
+        }
+        let next = PolicySnapshot { vlan, version };
+        remember(&tx, device, next)?;
+        let changed = tx.execute(
+            "UPDATE device_policies SET vlan_id=?1,policy_version=?2
+             WHERE device_id=?3 AND policy_version=?4",
+            params![vlan, version, device, expected_version],
+        )?;
+        let audited = tx.execute(
+            "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+             VALUES (?1,?2,?3,?4,unixepoch())",
+            params![actor, event, device, reason],
+        )?;
+        if changed != 1 || audited != 1 {
+            return Err(PolicyError::Storage);
+        }
+        tx.commit()?;
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PolicyAction::{Rollback, Set};
+    use super::*;
+    use crate::{EapTrace, Identity};
+    use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
+
+    const ADMIN: [u8; 32] = [1; 32];
+
+    fn fixture() -> rusqlite::Result<Store> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(crate::MIGRATION_001)?;
+        crate::migrate_v1(&mut db)?;
+        crate::migrate_v2(&mut db)?;
+        crate::migrate_v3(&mut db)?;
+        crate::migrate_v4(&mut db)?;
+        crate::migrate_v5(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO nas_devices VALUES ('n',1);
+             INSERT INTO users VALUES ('u','user','active'), ('off','inactive','disabled');
+             INSERT INTO devices VALUES ('a','u','active'), ('b','u','active'),
+                ('disabled','u','disabled'), ('inactive','off','active'), ('empty','u','active');
+             INSERT INTO device_policies VALUES ('b',20,1), ('disabled',10,3), ('inactive',10,3);
+             INSERT INTO certificates VALUES ('live','ca',x'01','u','a',0,unixepoch()+3600),
+                ('old','ca',x'02','u','a',0,unixepoch()+3600);
+             INSERT INTO certificate_fingerprints VALUES ('live',zeroblob(32)), ('old',randomblob(32));
+             INSERT INTO certificate_revocations VALUES ('old','original','lost',7);",
+        )?;
+        crate::migrate_v6(&mut db)?;
+        db.execute("INSERT INTO device_policies VALUES ('a',10,3)", [])?;
+        for (actor, token, role, enabled) in [
+            ("operator", ADMIN, "admin", true),
+            ("reader", [2; 32], "viewer", true),
+            ("former", [3; 32], "admin", false),
+        ] {
+            db.execute(
+                "INSERT INTO local_operators VALUES (?1,?2,?3,?4)",
+                params![actor, &Sha256::digest(token)[..], role, enabled],
+            )?;
+        }
+        Ok(Store(db))
+    }
+
+    #[test]
+    fn policy_read_checks_roles_and_owner_without_requiring_a_grant() -> rusqlite::Result<()> {
+        let store = fixture()?;
+        let before = store.0.total_changes();
+        for token in [ADMIN, [2; 32]] {
+            assert_eq!(
+                store.current_policy(&token, "a"),
+                Ok(PolicySnapshot {
+                    vlan: 10,
+                    version: 3
+                })
+            );
+            for device in ["A", "disabled", "inactive", "empty", "missing"] {
+                assert_eq!(
+                    store.current_policy(&token, device),
+                    Err(PolicyError::Conflict)
+                );
+            }
+        }
+        for token in [[3; 32], [4; 32]] {
+            for device in ["a", "missing"] {
+                assert_eq!(
+                    store.current_policy(&token, device),
+                    Err(PolicyError::Forbidden)
+                );
+            }
+        }
+        assert_eq!(store.0.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_enabled_admin_can_change_an_active_current_policy() -> rusqlite::Result<()> {
+        let mut store = fixture()?;
+        let before = store.0.total_changes();
+        for token in [[2; 32], [3; 32], [4; 32]] {
+            for device in ["a", "missing"] {
+                for action in [Set(20), Rollback(1)] {
+                    assert_eq!(
+                        store.change_policy(&token, device, 3, action),
+                        Err(PolicyError::Forbidden)
+                    );
+                }
+            }
+        }
+        for device in ["disabled", "inactive", "empty", "missing"] {
+            assert_eq!(
+                store.change_policy(&ADMIN, device, 3, Set(20)),
+                Err(PolicyError::Conflict)
+            );
+        }
+        for (version, action) in [
+            (0, Set(1)),
+            (3, Set(0)),
+            (3, Set(4095)),
+            (3, Rollback(0)),
+            (3, Rollback(3)),
+            (3, Rollback(4)),
+        ] {
+            assert_eq!(
+                store.change_policy(&ADMIN, "a", version, action),
+                Err(PolicyError::Invalid)
+            );
+        }
+        // Only device b has a historical version 1.
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 3, Rollback(1)),
+            Err(PolicyError::Conflict)
+        );
+        assert_eq!(store.0.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_legacy_revisions_require_fresh_provisioning() -> rusqlite::Result<()> {
+        let mut store = fixture()?;
+        store.0.execute_batch(
+            "INSERT INTO grants VALUES ('legacy','n','live','legacy',3,20,1);
+             INSERT INTO policy_history VALUES ('a',3,10);",
+        )?;
+        // The live policy and the upgrade snapshot agree, but a legacy grant
+        // would assign a different VLAN to that same revision.
+        assert_eq!(
+            store.current_policy(&ADMIN, "a"),
+            Err(PolicyError::Conflict)
+        );
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 3, Set(30)),
+            Err(PolicyError::Conflict)
+        );
+        store.0.execute(
+            "UPDATE device_policies SET policy_version=4 WHERE device_id='a'",
+            [],
+        )?;
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 4, Rollback(3)),
+            Err(PolicyError::Conflict)
+        );
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 4, Set(30)),
+            Ok(PolicySnapshot {
+                vlan: 30,
+                version: 5
+            })
+        );
+        for (version, vlan) in [(4, 10), (5, 40), (i64::MAX, 30)] {
+            store.0.execute(
+                "UPDATE device_policies SET policy_version=?1,vlan_id=?2 WHERE device_id='a'",
+                [version, vlan],
+            )?;
+            assert_eq!(
+                store.change_policy(&ADMIN, "a", version, Set(20)),
+                Err(PolicyError::Conflict)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_restores_only_the_vlan_and_invalidates_old_grants() -> rusqlite::Result<()> {
+        let mut store = fixture()?;
+        let peer = Identity {
+            issuer_id: "ca",
+            serial: &[1],
+            fingerprint: &[0; 32],
+        };
+        let trace = EapTrace {
+            nas_id: "n",
+            family: 6,
+            identifier: 12,
+            tls_version: Some("TLS1.3"),
+            tls_group: Some("X25519MLKEM768"),
+            mode: "preferred",
+        };
+        let original = store.policy_snapshot(&peer)?.unwrap();
+        store.admit(&trace, &peer, "grant")?.unwrap();
+        assert!(store.grant_valid("n", "grant")?);
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 3, Set(4094)),
+            Ok(PolicySnapshot {
+                vlan: 4094,
+                version: 4
+            })
+        );
+        assert!(!store.grant_valid("n", "grant")?);
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 3, Set(1)),
+            Err(PolicyError::Conflict)
+        );
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 4, Rollback(3)),
+            Ok(PolicySnapshot {
+                vlan: 10,
+                version: 5
+            })
+        );
+        assert!(!store.grant_valid("n", "grant")?);
+        assert_eq!(
+            store.admit_checked(&trace, &peer, "pending", original)?,
+            Err("reject_policy_changed")
+        );
+        store.admit(&trace, &peer, "fresh")?.unwrap();
+        assert!(store.grant_valid("n", "fresh")?);
+        for sql in [
+            "SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
+             WHERE cert_id='old' AND actor='original' AND revoked_at=7",
+            "SELECT 1 FROM audit_logs WHERE actor='operator' AND action='policy_set'
+             AND target_id='a' AND reason='version=4'",
+            "SELECT 1 FROM audit_logs WHERE actor='operator' AND action='policy_rolled_back'
+             AND target_id='a' AND reason='version=5,restored_from=3'",
+            "SELECT 1 FROM policy_history WHERE device_id='a' AND policy_version=4 AND vlan_id=4094",
+            "SELECT 1 FROM policy_history WHERE device_id='a' AND policy_version=5 AND vlan_id=10",
+            "SELECT 1 FROM device_policies WHERE device_id='b' AND policy_version=1 AND vlan_id=20",
+        ] {
+            assert!(store.0.prepare(sql)?.exists([])?, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_writes_roll_back_policy_history_and_audit() -> rusqlite::Result<()> {
+        let mut store = fixture()?;
+        for operation in [
+            "INSERT ON policy_history",
+            "UPDATE ON device_policies",
+            "INSERT ON audit_logs",
+        ] {
+            store.0.execute_batch(&format!(
+                "CREATE TEMP TRIGGER skip_write BEFORE {operation} BEGIN SELECT RAISE(IGNORE); END;"
+            ))?;
+            assert_eq!(
+                store.change_policy(&ADMIN, "a", 3, Set(1)),
+                Err(PolicyError::Storage)
+            );
+            assert!(store.0.prepare(
+                "SELECT 1 FROM device_policies WHERE device_id='a' AND vlan_id=10 AND policy_version=3
+                 AND NOT EXISTS (SELECT 1 FROM policy_history WHERE device_id='a')
+                 AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE target_id='a')"
+            )?.exists([])?);
+            store.0.execute_batch("DROP TRIGGER skip_write;")?;
+        }
+        assert_eq!(
+            store.change_policy(&ADMIN, "a", 3, Set(1)),
+            Ok(PolicySnapshot {
+                vlan: 1,
+                version: 4
+            })
+        );
+        Ok(())
+    }
+}

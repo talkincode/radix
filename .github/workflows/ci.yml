@@ -26,8 +26,103 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 crates/radix-store/tests/schema.py -v
       - run: cargo run --locked --bin radix-server -- --self-check
-      - name: M0 UDP and FreeRADIUS interop (IPv4, IPv6, dual stack)
+      - name: Install loopback test clients and OpenSSL development headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends freeradius-utils
-          python3 tests/m0.py target/debug/radix-server --radclient
+          sudo apt-get install -y --no-install-recommends freeradius-utils eapoltest openssl libssl-dev pkg-config gcc
+          dpkg-query -W eapoltest openssl
+      - name: M0 UDP and FreeRADIUS interop (IPv4, IPv6, dual stack)
+        run: python3 tests/m0.py target/debug/radix-server --radclient
+      - name: M1 EAP-TLS over UDP (IPv4, IPv6, dual stack)
+        run: python3 tests/m1.py target/debug/radix-server
+      - name: M1 Linux supplicant and MPPE key agreement (IPv4)
+        run: python3 tests/eapol.py target/debug/radix-server
+      - name: M2 VLAN and session ownership over UDP (IPv4, IPv6, dual stack)
+        run: python3 tests/m2.py target/debug/radix-server
+      - name: M2 RadSec over mutual TLS (IPv4, IPv6, dual stack)
+        run: python3 tests/radsec.py target/debug/radix-server
+      - name: M3 local revocation, issuer rotation and restart recovery
+        run: python3 tests/m3.py target/debug/radix-server
+      - name: M3 revoked session recheck against a synthetic peer
+        run: |
+          cargo build --locked --example revocation_driver
+          python3 tests/enforcement.py target/debug/radix-server
+      - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
+        run: python3 tests/enrollment.py target/debug/radix-server
+      - name: M4 read-only diagnostics over accounting history
+        run: python3 tests/diagnostics.py target/debug/radix-server
+      - name: M4 HTTPS management and policy rollback (IPv4, IPv6, dual stack)
+        run: python3 tests/management.py target/debug/radix-server
+      - name: A12 and A13 restart-only TLS approvals and trust rollback
+        run: python3 tests/tls_approval.py target/debug/radix-server
+      - name: M5 binary relocation, migration and backup recovery
+        run: python3 tests/recovery.py target/debug/radix-server
+      - name: M5 independent local operator during HTTPS outages
+        run: python3 tests/independent_recovery.py target/debug/radix-server
+      - name: M6 read-only MCP, separate approval and outage recovery
+        run: python3 tests/operations.py target/debug/radix-server
+
+  hybrid:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the server and check system TLS libraries
+        run: |
+          cargo build --locked --bin radix-server --example revocation_driver
+          pkg-config --atleast-version=3.5 openssl
+          /usr/bin/python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+      - name: A07 independent management during enrollment link outage
+        run: bash tests/isolated-recovery.sh target/debug/radix-server
+      - name: A09 through A11 isolated VLANs, IPv6 rotation and dual-stack endpoint probes
+        run: bash tests/isolated-vlans.sh target/debug/radix-server
+      - name: Require hybrid EAP-TLS over UDP
+        run: /usr/bin/python3 tests/m1.py target/debug/radix-server --require-hybrid
+      - name: Require hybrid RadSec over TCP
+        run: /usr/bin/python3 tests/radsec.py target/debug/radix-server --require-hybrid
+      - name: Require hybrid HTTPS enrollment
+        run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid
+      - name: Require hybrid HTTPS management
+        run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
+      - name: A12 verify approved RadSec changes with fresh hybrid connections
+        run: /usr/bin/python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
+      - name: A08 isolated loopback, DNS and session rechecks without fallback
+        run: bash tests/isolated-loopback.sh target/debug/radix-server
+      - name: A08 system resolver and HTTPS across isolated single-stack links
+        run: bash tests/isolated-resolver.sh target/debug/radix-server
+
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build a static binary for the native runner
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools gcc openssl libssl-dev pkg-config
+          rustup target add "$TARGET"
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" --bin radix-server
+          file "target/$TARGET/release/radix-server"
+      - name: M5 native enrollment and EAP memory measurements
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 tests/measure.py "target/$TARGET/release/radix-server"
+      - name: M5 isolated non-root image and volume recovery
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 tests/container.py "target/$TARGET/release/radix-server"

@@ -9,7 +9,7 @@ fn setup() -> Connection {
         INSERT INTO users VALUES ('u','user','active');
         INSERT INTO devices VALUES ('d','u','active');
         INSERT INTO certificates VALUES ('c','ca',x'01','u','d',0,100);
-        INSERT INTO grants VALUES ('g','n','c','t',1,10,5);
+        INSERT INTO grants VALUES ('g','n','c','42',1,10,5);
         INSERT INTO online_sessions VALUES ('n','s','g',5);
         INSERT INTO certificate_revocations VALUES ('c','operator','lost',7);
     ",
@@ -55,6 +55,12 @@ fn upgrade_preserves_ownership_revocation_and_address_history() {
             .exists([])
             .unwrap()
     );
+    migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
+    migrate_v4(&mut db).unwrap();
+    migrate_v5(&mut db).unwrap();
+    migrate_v6(&mut db).unwrap();
+    migrate_v7(&mut db).unwrap();
     let mut store = Store(db);
     let nas = |id: &str| Nas {
         id: id.to_string(),
@@ -92,4 +98,459 @@ fn invalid_or_ambiguous_legacy_rows_roll_back() {
             2
         );
     }
+}
+
+#[test]
+fn trace_upgrade_rolls_back_then_preserves_old_rows() {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO auth_traces(id,created_at,nas_id,family,identifier,decision,eap,acct_status,session_token,framed_count)
+         VALUES (10,123,'n',4,3,'reject_unsupported',1,NULL,NULL,0),
+                (11,124,'n',6,4,'accounting_recorded',0,1,zeroblob(32),2);
+         CREATE TABLE eap_enrollments(id INTEGER);",
+    ).unwrap();
+    // The conflict occurs after the replacement table has been created.
+    assert!(migrate_v2(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(db.prepare("SELECT mode FROM auth_traces").is_err());
+    db.execute_batch("DROP TABLE eap_enrollments").unwrap();
+    migrate_v2(&mut db).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    for query in [
+        "SELECT 1 FROM auth_traces WHERE id=10 AND created_at=123 AND decision='reject_unsupported' AND mode IS NULL",
+        "SELECT 1 FROM auth_traces WHERE id=11 AND session_token=zeroblob(32) AND acct_status=1 AND framed_count=2",
+        "SELECT 1 FROM grants g JOIN certificate_revocations r ON r.cert_id=g.cert_id WHERE g.id='g' AND r.cert_id='c'",
+    ] {
+        assert!(db.prepare(query).unwrap().exists([]).unwrap());
+    }
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+fn lab_store() -> Store {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO certificates VALUES
+           ('a','issuer-a',x'01','u','d',0,unixepoch()+3600),
+           ('b','issuer-b',x'01','u','d',0,unixepoch()+3600);
+         INSERT INTO certificate_fingerprints VALUES ('a',zeroblob(32)), ('b',randomblob(32));
+         INSERT INTO device_policies VALUES ('d',10,7);",
+    )
+    .unwrap();
+    Store(db)
+}
+
+fn identity() -> Identity<'static> {
+    Identity {
+        issuer_id: "issuer-a",
+        serial: &[1],
+        fingerprint: &[0; 32],
+    }
+}
+
+fn eap_trace() -> EapTrace<'static> {
+    EapTrace {
+        nas_id: "n",
+        family: 6,
+        identifier: 12,
+        tls_version: Some("1.3"),
+        tls_group: Some("X25519MLKEM768"),
+        mode: "preferred",
+    }
+}
+
+#[test]
+fn radsec_and_eap_evidence_stay_separate_and_commit_with_their_decisions() -> Result<()> {
+    let mut store = lab_store();
+    let eap = eap_trace();
+    let peer = identity();
+    let policy = store.policy_snapshot(&peer)?.unwrap();
+    let radsec = Transport::RadSec {
+        version: "TLS1.2",
+        group: "X25519",
+        mode: "disabled",
+    };
+    let missing_group = Transport::RadSec {
+        version: "TLS1.2",
+        group: "",
+        mode: "disabled",
+    };
+
+    let challenge = store.eap_trace_over(&eap, "challenge", radsec)?;
+    let reject = store.eap_trace_over(&eap, "reject_unregistered", radsec)?;
+    assert!(
+        store
+            .admit_checked_over(&eap, &peer, "fresh", policy, missing_group)
+            .is_err()
+    );
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM grants WHERE id='fresh'")?
+            .exists([])?
+    );
+    let accept = store
+        .admit_checked_over(&eap, &peer, "fresh", policy, radsec)?
+        .unwrap();
+    let trace = Trace {
+        nas_id: "n",
+        family: 6,
+        identifier: 7,
+        eap: false,
+        status: Some(1),
+        session_token: Some([7; 32]),
+        framed_count: 0,
+    };
+    let start = Accounting {
+        grant_id: Some("fresh"),
+        addresses: &[],
+    };
+    assert!(
+        store
+            .record_accounting_over(&trace, &start, missing_group)
+            .is_err()
+    );
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM online_sessions WHERE grant_id='fresh'")?
+            .exists([])?
+    );
+    let accounting = store.record_accounting_over(&trace, &start, radsec)?;
+    let unsupported = Trace {
+        status: None,
+        session_token: None,
+        ..trace
+    };
+    let baseline = store.record_over(&unsupported, radsec)?;
+    let udp = store.record(&unsupported)?;
+
+    for id in [challenge, reject, accept, accounting, baseline] {
+        assert!(
+            store
+                .0
+                .prepare(
+                    "SELECT 1 FROM auth_traces WHERE id=?1 AND transport='radsec'
+             AND transport_tls_version='TLS1.2' AND transport_tls_group='X25519'
+             AND transport_mode='disabled'
+             AND ((eap=1 AND tls_version='1.3' AND tls_group='X25519MLKEM768' AND mode='preferred')
+               OR (eap=0 AND tls_version IS NULL AND tls_group IS NULL AND mode IS NULL))",
+                )?
+                .exists([id])?
+        );
+    }
+    assert!(store.0.prepare(
+        "SELECT 1 FROM auth_traces WHERE id=?1 AND transport='udp'
+          AND transport_tls_version IS NULL AND transport_tls_group IS NULL AND transport_mode IS NULL",
+    )?.exists([udp])?);
+    assert_eq!(
+        store
+            .0
+            .query_row("SELECT count(*) FROM auth_traces", [], |row| row
+                .get::<_, usize>(0))?,
+        6
+    );
+    assert!(
+        store
+            .0
+            .prepare("SELECT 1 FROM online_sessions WHERE grant_id='fresh'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn enrollment_is_explicit_and_scoped_to_the_issuer() {
+    let store = lab_store();
+    let check = |id: Identity<'_>| store.check_identity(&id).unwrap();
+    assert_eq!(check(identity()), Ok(()));
+    assert_eq!(
+        check(Identity {
+            issuer_id: "issuer-b",
+            ..identity()
+        }),
+        Err("reject_mismatched")
+    );
+    assert_eq!(
+        check(Identity {
+            serial: &[2],
+            ..identity()
+        }),
+        Err("reject_unregistered")
+    );
+    assert_eq!(
+        check(Identity {
+            issuer_id: "ca",
+            ..identity()
+        }),
+        Err("reject_unregistered")
+    );
+    store.0.execute("DELETE FROM device_policies", []).unwrap();
+    assert_eq!(check(identity()), Err("reject_no_policy"));
+    store
+        .0
+        .execute("UPDATE users SET status='disabled'", [])
+        .unwrap();
+    assert_eq!(check(identity()), Err("reject_disabled"));
+}
+
+#[test]
+fn failed_grant_rolls_back_accept_trace_and_rechecks_revocation() {
+    let mut store = lab_store();
+    let t = eap_trace();
+    assert!(store.eap_trace(&t, "accept").is_err());
+    let challenge = store.eap_trace(&t, "challenge").unwrap();
+    assert!(challenge > 42); // Legacy grant already references this trace ID.
+    assert!(store.admit(&t, &identity(), "g").is_err()); // Duplicate grant ID.
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM auth_traces WHERE decision='accept'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let success = store.admit(&t, &identity(), "new").unwrap().unwrap();
+    assert!(success > challenge);
+    assert!(store.0.prepare(
+        "SELECT 1 FROM grants g JOIN auth_traces t ON t.id=g.trace_id
+         WHERE g.id='new' AND g.cert_id='a' AND g.vlan_id=10 AND g.policy_version=7
+           AND t.id=?1 AND t.decision='accept' AND t.mode='preferred' AND t.tls_group='X25519MLKEM768'",
+    ).unwrap().exists([success]).unwrap());
+    assert!(store.grant_valid("n", "new").unwrap());
+    assert!(!store.grant_valid("other", "new").unwrap());
+    assert!(store.check_identity(&identity()).unwrap().is_ok());
+    store
+        .0
+        .execute(
+            "INSERT INTO certificate_revocations VALUES ('a','admin','test',unixepoch())",
+            [],
+        )
+        .unwrap();
+    assert!(!store.grant_valid("n", "new").unwrap());
+    let reason = store.admit(&t, &identity(), "again").unwrap().unwrap_err();
+    assert_eq!(reason, "reject_revoked");
+    store.eap_trace(&t, reason).unwrap();
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM grants WHERE id='again'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[test]
+fn replay_requires_unchanged_policy_and_active_bindings() {
+    let mut store = lab_store();
+    store
+        .admit(&eap_trace(), &identity(), "new")
+        .unwrap()
+        .unwrap();
+    for change in [
+        "UPDATE nas_devices SET enabled=0",
+        "UPDATE users SET status='disabled'",
+        "UPDATE devices SET status='disabled'",
+        "UPDATE device_policies SET vlan_id=11",
+        "UPDATE device_policies SET policy_version=8",
+        "DELETE FROM device_policies",
+    ] {
+        store.0.execute_batch("SAVEPOINT test").unwrap();
+        store.0.execute(change, []).unwrap();
+        assert!(!store.grant_valid("n", "new").unwrap(), "{change}");
+        store
+            .0
+            .execute_batch("ROLLBACK TO test; RELEASE test")
+            .unwrap();
+        assert!(store.grant_valid("n", "new").unwrap());
+    }
+}
+
+#[test]
+fn operator_upgrade_preserves_revocations_and_requires_explicit_provisioning() {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
+    db.execute_batch("CREATE TABLE local_operators(legacy TEXT)")
+        .unwrap();
+    assert!(migrate_v4(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    db.execute_batch("DROP TABLE local_operators").unwrap();
+    migrate_v4(&mut db).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM local_operators")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM certificate_revocations r JOIN revocation_outbox o
+                        ON o.cert_id=r.cert_id WHERE r.cert_id='c' AND r.revoked_at=7"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap()
+    );
+    for sql in [
+        "INSERT INTO local_operators VALUES ('viewer',zeroblob(31),'viewer',1)",
+        "INSERT INTO local_operators VALUES ('',zeroblob(32),'admin',1)",
+        "INSERT INTO local_operators VALUES ('other',zeroblob(32),'owner',1)",
+    ] {
+        assert!(db.execute(sql, []).is_err());
+    }
+}
+
+#[test]
+fn local_administration_cannot_upgrade_or_create_the_service_database() {
+    let root = std::env::temp_dir().join(format!("radix-admin-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("lab.db");
+    assert!(Store::open_existing(&path).is_err());
+    assert!(!path.exists());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(MIGRATION_001)
+        .unwrap();
+    assert!(Store::open_existing(&path).is_err());
+    let version = Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    drop(Store::open(&path).unwrap());
+    drop(Store::open_existing(&path).unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_issuance_upgrade_preserves_v5_then_retries() -> Result<()> {
+    let mut db = setup();
+    migrate_v1(&mut db)?;
+    migrate_v2(&mut db)?;
+    migrate_v3(&mut db)?;
+    migrate_v4(&mut db)?;
+    db.execute_batch(
+        "INSERT INTO local_operators VALUES ('viewer',zeroblob(32),'viewer',1);
+         CREATE TABLE certificate_issuances(legacy TEXT);",
+    )?;
+    assert!(migrate_v5(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        5
+    );
+    assert!(db.prepare("SELECT 1 FROM enrollment_invitations").is_err());
+    db.execute_batch("DROP TABLE certificate_issuances")?;
+    migrate_v5(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        6
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM local_operators WHERE id='viewer' AND role='viewer'")?
+            .exists([])?
+    );
+    assert!(db.prepare("SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id) WHERE cert_id='c'")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn policy_upgrade_retries_and_keeps_only_provisioned_revisions() -> Result<()> {
+    let mut db = lab_store().0;
+    migrate_v4(&mut db)?;
+    migrate_v5(&mut db)?;
+    // Force a failure after the initial history has been populated.
+    db.execute_batch(
+        "CREATE TRIGGER keep_policy_history BEFORE DELETE ON device_policies
+         BEGIN SELECT RAISE(ABORT, 'simulated name conflict'); END;",
+    )?;
+    assert!(migrate_v6(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        6
+    );
+    assert!(db.prepare("SELECT 1 FROM policy_history").is_err());
+    db.execute_batch("DROP TRIGGER keep_policy_history;")?;
+    migrate_v6(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        7
+    );
+    for sql in [
+        "UPDATE policy_history SET vlan_id=20",
+        "DELETE FROM policy_history",
+        "INSERT OR REPLACE INTO policy_history VALUES ('d',7,20)",
+    ] {
+        assert!(db.execute(sql, []).is_err(), "{sql}");
+    }
+    // The legacy grant for version 1 does not create a rollback target.
+    assert!(db.prepare(
+        "SELECT 1 FROM policy_history h JOIN device_policies p USING(device_id,policy_version,vlan_id)
+         WHERE h.device_id='d' AND h.policy_version=7 AND h.vlan_id=10
+           AND (SELECT count(*) FROM policy_history)=1
+           AND EXISTS (SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
+                       WHERE cert_id='c' AND revoked_at=7)",
+    )?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn tls_upgrade_rolls_back_then_preserves_policy_and_revocations() -> Result<()> {
+    let mut db = lab_store().0;
+    migrate_v4(&mut db)?;
+    migrate_v5(&mut db)?;
+    migrate_v6(&mut db)?;
+    db.execute_batch(
+        "CREATE TRIGGER keep_tls_approval BEFORE DELETE ON local_operators
+         BEGIN SELECT RAISE(ABORT, 'simulated name conflict'); END;",
+    )?;
+    assert!(migrate_v7(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        7
+    );
+    assert!(db.prepare("SELECT 1 FROM tls_approvals").is_err());
+    db.execute_batch("DROP TRIGGER keep_tls_approval")?;
+    migrate_v7(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        8
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM policy_history WHERE device_id='d' AND policy_version=7 AND vlan_id=10
+         AND EXISTS (SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
+                     WHERE cert_id='c' AND revoked_at=7)",
+        )?
+        .exists([])?
+    );
+    assert_eq!(Store(db).approved_tls()?, None);
+    Ok(())
 }

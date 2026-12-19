@@ -4,7 +4,7 @@
 
 Use an isolated Linux lab with Git, rustup, a C toolchain for bundled SQLite and the OpenSSL CLI. Run the examples from the repository root. The first build downloads dependencies.
 
-This exercise tests RADIUS/UDP. The OpenSSL command generates a lab secret. M0 cannot negotiate [hybrid TLS](post-quantum.md).
+The sample runs the rejection-only UDP service. The optional EAP-TLS lab below creates its own configuration, keys and database.
 
 ## Check the build
 
@@ -40,3 +40,128 @@ python3 tests/m0.py target/debug/radix-server --radclient
 The test starts its own processes with temporary credentials and a separate database. Expect `Access-Reject` and `Accounting-Response` for each family, then `M0 process checks passed` for each of the three listener configurations. A signed rejection is the expected M0 result.
 
 See [deployment and recovery](deployment.md) for startup errors and [M0 verification](m0.md) for test coverage.
+
+## Test EAP-TLS
+
+On Ubuntu 24.04 install the following lab dependencies. Leave UDP ports 18120–18121 and 18130–18131 free on loopback. The scripts create and delete temporary certificates.
+
+```sh
+sudo apt-get install eapoltest openssl libssl-dev pkg-config gcc
+cargo build --locked --bin radix-server
+python3 tests/m1.py target/debug/radix-server
+python3 tests/eapol.py target/debug/radix-server
+```
+
+A must authenticate and B must be denied. If the linked OpenSSL lacks `X25519MLKEM768`, the first script reports a gap. Use `--require-hybrid` on a capable build to make this mandatory. See [M1 verification](m1.md) for the socket-free alternative and evidence limits.
+
+## Test VLAN assignment, accounting and RadSec
+
+Use the Linux dependencies above with IPv4 and IPv6 loopback available. Leave UDP ports 18120–18121 and TCP port 18208 free. Each script creates its own enrollment records.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/m2.py target/debug/radix-server
+python3 tests/radsec.py target/debug/radix-server
+```
+
+The UDP lab checks VLANs 10 and 20, address rotation, late reports and recovery after a failed write. In the RadSec lab, A is the pinned NAS and B is the enrolled device. A must fail device authentication. The lab checks server verification and accounting over the same TLS connection.
+
+For RadSec hybrid offers, use Python linked to OpenSSL 3.5 or later and add `--require-hybrid` to the last command. Older versions report a gap by default. See [M2 verification](m2.md) for evidence limits. RouterOS enforcement and endpoint traffic still require a hardware trial.
+
+## Test local revocation
+
+Reuse the Linux dependencies and both loopback families above. The test uses UDP ports 18120–18121 and TCP port 18208 and creates temporary operators and devices in isolated databases.
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+python3 tests/m3.py target/debug/radix-server
+python3 tests/enforcement.py target/debug/radix-server
+```
+
+The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
+
+The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
+
+## Test enrollment and rotation
+
+Use the same lab dependencies. Leave TCP port 18443 and UDP ports 18120–18121 free, along with TCP port 18208 for RadSec. The tests create disposable signing keys, invitations and device keys. Do not use production credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/enrollment.py target/debug/radix-server
+python3 tests/m3.py target/debug/radix-server
+```
+
+Check for `Enrollment, renewal, rollback, retry and revocation passed` on all three stacks, then `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`. Add `--require-hybrid` to the enrollment command with Python linked to OpenSSL 3.5 or later. See [deployment](deployment.md#enroll-and-renew-a-device) and [evidence limits](enrollment.md#evidence-and-gaps).
+
+## Test audit search and policy rollback
+
+Keep both loopback families available with UDP ports 18120–18121 and TCP ports 18208 and 19443 free. The tests create temporary operators, certificates and databases.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/diagnostics.py target/debug/radix-server
+python3 tests/management.py target/debug/radix-server
+```
+
+The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second reads current policy without prior grants, then checks HTTPS credentials, permissions, revision conflicts and VLANs after rollback. Expect `Current policy lookup without grants and after rollback passed`. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
+
+## Test TLS approval
+
+Use the enrollment lab dependencies, both loopback families, Python linked to OpenSSL 3.5 or later and free UDP 18120–18121 and TCP 18208, 18443 and 19443 ports. The test uses temporary databases and credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/tls_approval.py target/debug/radix-server --require-hybrid
+```
+
+Expect `TLS roles, audit rollback, retry and RadSec restart policy passed`, `Stale TLS approval backup rejected by harness and managed restart passed` and `Approved issuer replacement, retirement, rollback and persistent revocation passed` on all three stacks. See [how to approve TLS changes](deployment.md#approve-tls-changes). A restart is required for activation.
+
+## Rehearse an upgrade and restore
+
+Use the EAP-TLS lab dependencies and both loopback families with UDP ports 18120–18121 and TCP ports 18443 and 19443 free. The exercise uses temporary directories and synthetic credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/recovery.py target/debug/radix-server
+python3 tests/independent_recovery.py target/debug/radix-server
+```
+
+Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The second exercise revokes through a local administrator while both HTTPS services are down. Expect `Offline revocation, stale restore refusal and authenticated policy rollback passed`. The test checks freshness against an independent record. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
+
+## Test read-only MCP and outage recovery
+
+Use a Unix lab host with the management test prerequisites. Keep TCP 19443 and UDP 18120–18121 available on both loopback families.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/operations.py target/debug/radix-server
+```
+
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
+
+## Verify each stack without fallback
+
+Use a disposable Linux runner as a non-root user with sudo. Install iproute2, util-linux, procps, GCC, OpenSSL 3.5 or later with development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The resolver test expects glibc, `/var/run` pointing to `/run`, veth support and permission to create network, mount and PID namespaces. All three scripts drop privileges before running Radix and its clients.
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-loopback.sh target/debug/radix-server
+bash tests/isolated-resolver.sh target/debug/radix-server
+bash tests/isolated-recovery.sh target/debug/radix-server
+```
+
+The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+
+The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
+
+## Test virtual VLANs
+
+Use the same disposable Linux environment as above with kernel bridge VLAN filtering and the iproute2 `bridge` command. The script creates an isolated bridge and four endpoint namespaces. It drops privileges before starting Radix, the simulated NAS and all probes.
+
+```sh
+cargo build --locked --bin radix-server --example revocation_driver
+bash tests/isolated-vlans.sh target/debug/radix-server
+```
+
+A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.

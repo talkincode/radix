@@ -4,15 +4,25 @@
 
 Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设备凭证书接入有线或无线网络，按策略进入指定 VLAN，管理员可以单独撤销一台设备的访问权限。首个实机目标是 MikroTik RouterOS v7 有线接入。
 
-> **M0 仅供隔离实验。** 当前支持的认证报文通过校验后，服务统一返回带签名的 `Access-Reject`。EAP-TLS、发证、实际放行及硬件验收尚未完成。请保留现有生产认证服务。
+> **仅供隔离实验。** 默认配置拒绝认证。显式启用 EAP-TLS 并登记测试证书后，Radix 可签发 `Access-Accept`。RouterOS 实际 VLAN 分配与终端连通性尚未验证。请保留现有生产认证服务。
 
 ## 现在能验证什么
 
-- 在 IPv4、IPv6 或双栈上运行 RADIUS/UDP，为同一网络接入服务器（NAS）登记多个来源地址。
+- 在 IPv4、IPv6 或双栈上运行 RADIUS/UDP，也可单独或同时启用 RadSec。每台网络接入服务器（NAS）可登记多个 UDP 源地址或绑定客户端证书。
 - 校验报文完整性，重传时复用响应，在 SQLite 里查看脱敏决策记录。
-- 计费观测落库后返回 `Accounting-Response`。此阶段不会据此建立在线会话。
+- 用两台外层匿名身份相同的客户端[验证证书认证](docs/zh-CN/getting-started.md#验证-eap-tls)，覆盖 TLS 1.2、TLS 1.3 和可选的混合密钥交换。
+- 按策略返回 VLAN，并在 `Class` 中携带不透明的授权标识。NAS 原样回传该标识时，可通过计费报文 Start、Interim-Update 和 Stop 跟踪会话。
+- 使用管理员批准的签名请求，通过 HTTPS [登记和续期设备证书](docs/zh-CN/deployment.md#登记和续期设备证书)。保留对旧 CA 的信任时，可先验证新 CA 签发的凭据。
+- [在本地审核与批准 TLS 变更](docs/zh-CN/deployment.md#审批-tls-变更)。启用审批后，重启时会核对各服务的模式、信任根、服务端证书链、签发机构和 NAS 证书绑定。
+- [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
+- 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)。
+- 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。将一个端口移出 VLAN，检查变更前后两台终端的 IPv4 和 IPv6 TCP 连接及 UDP 流量。
+- 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。
+- 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。通过管理 HTTPS 接口按设备 ID 核对当前 VLAN 和版本。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
+- 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，模拟 HTTPS 故障期间由本地操作员恢复服务，并在隔离的 Linux 测试机上验证非 root 容器。
+- 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。查询当前策略和修改策略均通过独立的管理接口执行。读取进程不可用时仍能认证。
 
-准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
+准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。若你正在阅读测试分支的说明，请在 `cd radix` 后切换到对应分支，再执行构建。
 
 ```sh
 git clone https://github.com/talkincode/radix.git
@@ -28,7 +38,27 @@ cargo run --locked --bin radix-server -- --self-check
 
 - [M0 行为与验收](docs/m0.md) · [路线图与验收矩阵](docs/roadmap.md#acceptance-matrix)
 - [系统架构](docs/architecture.md) · [IPv6 与双栈](docs/ipv6.md) · [RouterOS 试点](docs/routeros.md)
-- [后量子迁移计划](docs/post-quantum.md)涵盖混合密钥交换和证书签发机构轮换。M0 尚不支持 TLS。
+- [M1 验证与限制](docs/m1.md) · [后量子迁移计划](docs/post-quantum.md)
+- [M2 验证：RadSec、VLAN 分配与计费](docs/m2.md)
+- [M3 证书登记、续期与 CA 轮换](docs/enrollment.md)
+- [M3 本地撤权、权限检查与故障恢复](docs/m3.md)
+- [M4 审计查询与 VLAN 策略管理](docs/m4.md)
+- [M5 部署与恢复](docs/m5.md)
+- [M6 可选运维接口](docs/m6.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
+
+## 协议规范与 RouterOS 手册
+
+以下资料涵盖已实现和规划中的功能。实现进度和实机验证结果请查阅[验收矩阵](docs/roadmap.md#acceptance-matrix)。
+
+| 主题 | 官方资料 |
+| --- | --- |
+| RADIUS | [认证 (RFC 2865)](https://www.rfc-editor.org/info/rfc2865/) · [计费 (RFC 2866)](https://www.rfc-editor.org/info/rfc2866/) · [断开会话与 CoA (RFC 5176)](https://www.rfc-editor.org/info/rfc5176/) |
+| 802.1X | [RADIUS 承载 EAP (RFC 3579)](https://www.rfc-editor.org/info/rfc3579/) · [VLAN 分配 (RFC 3580)](https://www.rfc-editor.org/info/rfc3580/) · [EAP-TLS 1.3 (RFC 9190)](https://www.rfc-editor.org/info/rfc9190/) |
+| IPv6 | [RADIUS 与 IPv6 (RFC 3162)](https://www.rfc-editor.org/info/rfc3162/) · [IPv6 接入属性 (RFC 6911)](https://www.rfc-editor.org/info/rfc6911/) |
+| TLS | [RadSec (RFC 6614)](https://www.rfc-editor.org/info/rfc6614/) · [混合密钥交换 (RFC 10024)](https://www.rfc-editor.org/info/rfc10024/) |
+| MikroTik RouterOS | [RADIUS 与 RadSec](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/) · [有线 802.1X](https://manual.mikrotik.com/docs/cli-reference/interface/dot1x/server/) · [WiFi 安全设置](https://manual.mikrotik.com/docs/cli-reference/interface/wifi/security/) |
+
+## 许可证
 
 开源许可可选 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

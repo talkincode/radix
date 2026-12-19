@@ -2,13 +2,51 @@
 
 [English](../deployment.md) · [快速上手](getting-started.md) · [协议行为](../m0.md)
 
-M0 对通过校验且格式受支持的认证请求统一返回拒绝。仅在隔离实验环境使用。以[示例配置](../../radix.example.toml)为起点，准备可写的专用目录，限制配置、数据库和日志的访问权限。不要将本地配置、数据库、日志或密钥提交到 Git。
+[示例配置](../../radix.example.toml)默认拒绝认证。仅在隔离实验环境使用，准备权限受限的专用目录。禁止将私钥、本地配置、数据库和日志提交到 Git。
 
-M0 仅支持 RADIUS/UDP，配置文件中请勿添加 TLS 策略。[混合密钥交换和证书签发机构轮换](../post-quantum.md)将在后续阶段实现。
+## 可选的证书认证
+
+建议先跑[自动化实验](getting-started.md#验证-eap-tls)。在私有配置副本中加入下表，可对所有认证监听地址启用 EAP-TLS。修改后重启。相对路径以配置文件所在目录为准。
+
+```toml
+[eap_tls]
+ca_file = "ca.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+post_quantum = "preferred"
+fragment_size = 900
+timeout_secs = 30
+```
+
+提供包含 1–8 个密钥各异的客户端直接签发 CA 的 PEM 文件、服务器证书链和匹配的未加密 PEM 私钥。服务器和客户端叶证书须分别显式包含 `serverAuth` 和 `clientAuth` 用途。客户端须校验服务器名称和 CA。仅支持这些 CA 直接签发的客户端证书。撤权检查使用本地数据库，暂不支持 OCSP 装订、CRL 分发或会话恢复。
+
+后三项展示默认值。[密钥交换模式](../post-quantum.md#key-exchange-policy)可选 `preferred`、`required` 和 `disabled`。分片数据上限为 256–1200 字节，整次交换有效期为 1–300 秒。查看启动事件中的 `ready.eap_tls`。配置无效时服务不会就绪。
+
+授权前需登记证书指纹和设备策略。测试数据格式见[合成登记示例](../../tests/m1_lab.py)。移除 `[enrollment]` 和 `[eap_tls]` 并重启可停止新授权，已在线的设备不会因此断开。
+
+## 审批 TLS 变更
+
+新数据库默认关闭审批。先在隔离主机上用默认设置将数据库初始化或升级至 v8，并[创建管理员](../m3.md#provision-a-lab-operator)。妥善保留上次可用的 TLS 文件。在待审 TOML 的第一个表之前加入顶层配置 `require_tls_approval = true`，保持数据库路径不变，提供与服务启动时相同的 NAS 环境变量。
+
+已启用的查看者或管理员可以在受信任主机上核对拟启用的模式和证书指纹。两个命令都会校验配置并加载 TLS 密钥，均不启动监听。请保护文件及命令运行环境，禁止不受信任的调用者直接接触密钥或数据库。
+
+```sh
+target/debug/radix-server tls-review --config ./radix.toml < data/operator.token
+```
+
+核对[策略内容](../post-quantum.md#local-approval)，通过独立渠道确认信任变更。将 `VERSION` 设为返回的 `approved_version`（初始为 `0`），将 `DIGEST` 设为已核对的 `candidate_sha256`。使用管理员令牌批准。
+
+```sh
+target/debug/radix-server tls-approve --config ./radix.toml --expected-version "$VERSION" --sha256 "$DIGEST" < data/operator.token
+```
+
+首次批准后，该数据库强制校验审批记录。移除开关会导致启动失败。批准命令在同一事务中写入审批和审计记录，返回 `restart_required=true`。停止旧进程，使用已审核文件重新启动，在 `ready` 事件中核对 `tls_approval_version`。旧连接在服务停止之前仍使用原策略。重新连接并检查协商组。
+
+报错或输出丢失时，先重新执行 `tls-review`，核对 `approved_sha256` 及版本再决定是否重试。回滚时保留当前数据库，恢复旧配置文件，使用当前版本批准复核后的摘要，再重启服务。每次变更 TLS 策略都需要审批，包括停用服务。恢复后复查已有撤权记录。
 
 ## 监听地址
 
-`auth_bind` 和 `acct_bind` 各至少需要一个明确的本机单播地址和端口。地址与端口组合不可重复。IPv6 套接字只收 IPv6。
+启用 UDP 时，`auth_bind` 和 `acct_bind` 各至少需要一个明确的本机单播地址和端口。每种传输协议内的地址与端口组合不可重复。IPv6 套接字只收 IPv6。
 
 | 模式 | `auth_bind` | `acct_bind` | 实验 NAS 的 `endpoints` |
 | --- | --- | --- | --- |
@@ -16,30 +54,205 @@ M0 仅支持 RADIUS/UDP，配置文件中请勿添加 TLS 策略。[混合密钥
 | IPv6 | `["[::1]:1812"]` | `["[::1]:1813"]` | `["::1"]` |
 | 双栈 | `["127.0.0.1:1812", "[::1]:1812"]` | `["127.0.0.1:1813", "[::1]:1813"]` | `["127.0.0.1", "::1"]` |
 
-带端口的 IPv6 地址要加方括号。M0 暂不支持通配监听、端口 0、IPv4 映射 IPv6 和需要接口作用域的 IPv6 链路本地地址。监听项填服务器本机地址，NAS 端点填发送方源 IP。
+带端口的 IPv6 地址要加方括号。Radix 不支持通配监听、端口 0、IPv4 映射 IPv6 和需要接口作用域的 IPv6 链路本地地址。监听项填服务器本机地址，NAS 端点填发送方源 IP。
 
 ## 登记 NAS
 
-每台网络接入服务器对应一段 `[[nas]]`，四个字段都要填写。
+每台网络接入服务器对应一段 `[[nas]]`，前四个字段必填。
 
 | 字段 | 含义 |
 | --- | --- |
 | `id` | 稳定且唯一的代号，允许 1–64 个 ASCII 字母、数字、点、下划线或连字符。追踪中会显示。 |
 | `enabled` | 设为 `false` 可停用该设备。 |
-| `endpoints` | 一个或多个不带端口的源 IP。等价的 IPv6 写法算重复，停用的登记也参与检查。 |
+| `endpoints` | 不带端口的唯一 UDP 源 IP 列表。仅使用 RadSec 的 NAS 填 `[]`。等价的 IPv6 写法算重复，停用的登记也参与检查。 |
 | `secret_env` | 保存该 NAS 密钥的环境变量名。每台设备使用独立随机密钥，去除首尾空白后至少 16 字节。只有启用的设备需要设置变量值。 |
+| `radsec_fingerprint` | 使用 RadSec 时必填。NAS 叶证书 DER 编码的 SHA-256 摘要，须为 64 个十六进制字符，且不可重复。 |
 
 编辑文件后重启。程序依次绑定全部端点、迁移 SQLite、通过事务提交 NAS 配置，再输出 `ready`。TOML 是 UDP 来源的唯一配置依据。省略的设备会被停用，历史记录保留。报文自报的 NAS 地址不能证明发送方身份。
 
+## 可选的 RadSec 传输
+
+RadSec 通过双向 TLS 认证 NAS。终端认证需单独启用 `[eap_tls]`。在配置中加入下表，按可用地址族调整 TCP 监听地址。
+
+```toml
+[radsec]
+bind = ["127.0.0.1:2083", "[::1]:2083"]
+ca_file = "nas-ca.pem"
+cert_file = "radsec-server.pem"
+key_file = "radsec-server.key"
+post_quantum = "preferred"
+```
+
+RadSec 仅接受单个 PEM 格式的 NAS CA，叶证书用途要求同上。将 NAS 配置为校验 RadSec 服务器名称和 CA。两层 TLS 的密钥交换模式可分别设置。
+
+为每台使用 RadSec 的 NAS 在对应的 `[[nas]]` 表内添加 `radsec_fingerprint = "<digest>"`。将 `<digest>` 替换为下方命令输出的 64 个十六进制字符。
+
+```sh
+openssl x509 -in nas.pem -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':'
+```
+
+至少启用一台已绑定证书指纹的 NAS。RadSec 传输使用固定的 RADIUS 值 `radsec`，本地计算会话摘要仍需通过 `secret_env` 提供稳定且保密的密钥。仅使用 RadSec 时，将顶层设置改为 `auth_bind = []` 和 `acct_bind = []`，并为每台 NAS 设置 `endpoints = []`。如需同时使用 UDP，请保留 UDP 监听和相应 NAS 的源 IP。服务不会自动回退到 UDP。可在 `ready` 事件的 `radsec` 字段中核对 TCP 监听地址。
+
+## VLAN 与计费
+
+EAP-TLS 的 `Access-Accept` 携带策略指定的 VLAN（1–4094）和不透明的 `Class`。请让 NAS 在每次计费请求中原样回传该标识。匹配的 Start 会将授权与 NAS 和 `Acct-Session-Id` 绑定。Interim-Update 可追加地址和前缀，匹配的 Stop 会结束会话。即使没有匹配的授权，计费观测提交后也可收到 `Accounting-Response`。详见 [M2 验证说明](../m2.md)。VLAN 实际执行效果和终端连通性尚未经过实机验证。
+
+## 登记和续期设备证书
+
+先启用 `[eap_tls]`，[创建实验操作员](../m3.md#provision-a-lab-operator)，并[预置设备及其策略](../enrollment.md#provision-a-test-device)。加入下列可选配置后重启。使用 EAP 已信任的专用临时 P-256 签发 CA 及其匹配的未加密 PEM 私钥。禁止使用生产根密钥。只在隔离的引导网络上绑定需要的地址族。检查 `ready.enrollment`。省略本配置段即可关闭 HTTPS 登记和续期服务。
+
+```toml
+[enrollment]
+bind = ["127.0.0.1:18443", "[::1]:18443"]
+cert_file = "https.pem"
+key_file = "https.key"
+issuer_file = "ca.pem"
+issuer_key_file = "ca.key"
+post_quantum = "preferred"
+```
+
+在终端的私有目录生成新请求，私钥始终留在终端。每次生成密钥都使用新文件名。执行下列示例前关闭 shell 命令跟踪，遇到错误立即停止。
+
+```sh
+umask 077
+mkdir -p data
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+  -keyout data/device.key -subj /CN=lab -outform DER -out data/device.csr
+openssl dgst -sha256 data/device.csr
+```
+
+管理员主机只接收 CSR，通过可信渠道与设备所有人核对摘要。将 `lab-a` 换成准确的设备 ID。邀请有效期为 1–3600 秒。按示例重定向输入和输出，仅将邀请文件通过私密渠道交给终端。
+
+```sh
+umask 077
+digest="$(openssl dgst -sha256 -r data/device.csr | cut -d' ' -f1)"
+target/debug/radix-server invite-device --database radix.db --device lab-a \
+  --csr-sha256 "$digest" --ttl-secs 600 < data/operator.token > data/invite.token
+```
+
+在终端使用实际服务名和可信的 HTTPS CA。示例中 `radix.test` 解析到实验监听地址，并与服务器证书匹配。`ca.pem` 是设备签发 CA 的证书。操作员令牌和邀请令牌均不得出现在命令参数和日志中。
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/invite.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/device.csr --output data/device.der \
+    https://radix.test:18443/v1/enroll
+openssl x509 -inform DER -in data/device.der -out data/device.pem
+openssl verify -purpose sslclient -CAfile ca.pem data/device.pem
+```
+
+续期时保留当前凭据。重复前面的密钥生成和邀请步骤，改用 `next.key`、`next.csr` 和 `renew.token`。通过双向 TLS 出示当前证书并证明持有对应私钥。
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --cert data/device.pem --key data/device.key \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/next.csr --output data/next.der \
+    https://radix.test:18443/v1/renew
+```
+
+按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
+
+## 撤销单台设备的访问权限
+
+先启动一次服务，初始化或升级 `radix.db`。数据库架构 v8 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
+
+把 `lab-a` 替换为已登记测试设备的准确 ID。执行前请核对 ID，该设备绑定的所有证书都会永久失效。撤权原因可选 `lost`、`compromised` 或 `retired`。通过标准输入重定向传入由 64 个十六进制字符组成的令牌。
+
+```sh
+target/debug/radix-server revoke-device --database radix.db --device lab-a --reason lost < data/operator.token
+```
+
+事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
+
+仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
+
+[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
+
+[单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。
+
+## 审计查询与策略管理
+
+已启用的 `viewer` 或 `admin` 角色[实验操作员](../m3.md#provision-a-lab-operator)可以在本地查询当前数据库，无需启用管理 HTTPS 服务。查询条件为 IPv4 或 IPv6 地址，或主机位全为零的 CIDR 前缀。返回条数上限可设为 1–100。
+
+```sh
+target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
+```
+
+命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。
+
+如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
+
+```toml
+[management]
+bind = ["[::1]:19443"]
+ca_file = "operator-ca.pem"
+cert_file = "management.pem"
+key_file = "management.key"
+post_quantum = "preferred"
+```
+
+以下 IPv6 回环示例假设服务器持有匹配 `radix.test` 的 `serverAuth` 证书，客户端通过 `https-ca.pem` 验证该证书。妥善保管操作员私钥和令牌，执行命令前关闭 shell 命令跟踪。
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
+  curl --fail --silent --show-error --http1.1 --noproxy '*' \
+    --resolve 'radix.test:19443:[::1]' --cacert https-ca.pem \
+    --cert data/operator.pem --key data/operator.key \
+    --header @- --header 'Content-Type: application/json' \
+    --data '{"address":"2001:db8:10::/64","limit":20}' \
+    https://radix.test:19443/v1/audit/search
+```
+
+按设备 ID 查询时，保留上述请求的 TLS、令牌和请求头设置。将路径改为 `/v1/policy/get`，请求体改为 `{"device":"lab-a"}`。启用的 `viewer` 或 `admin` 均可读取当前配置，例如 `{"vlan":10,"policy_version":1}`。查询无需历史授权记录。设备不可用或记录矛盾时返回 409。
+
+只有已启用的 `admin` 才能通过 HTTPS [修改或回滚 VLAN 策略](../m4.md)。写入前核对设备 ID 和当前策略版本。遇到版本冲突，先确认当前策略再重试。回滚会用新的版本号恢复历史 VLAN，保留已有撤权记录。新策略在下次完整认证时生效，NAS 上的现有会话可能仍然在线。
+
 ## 升级与恢复
 
-`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。
+`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。即使关闭 TLS，迁移 003 和 004 也会新增 EAP-TLS 授权、传输记录和计费绑定。迁移 005 新增本地操作员，迁移 006 新增邀请摘要与包含公开证书的签发回执。迁移 007 将各设备的当前策略记为回滚起点。迁移 008 新增 TLS 审批及对应的审计引用。只有未要求审批的服务启动时才会创建数据库或将它升级至 v8。同步升级所有读写程序，本地操作员命令要求数据库已升级。请备份并限制这些记录的访问权限。
 
-回退程序时须恢复兼容的数据库快照，并在恢复服务前核对和补齐备份后的全部撤权。禁止用旧程序直接写入新库。
+保留受保护的本地管理员凭据。两个 HTTPS 接口均不可用时，可在主机本地执行撤权。按[恢复演练](../m5.md#independent-local-operator)先恢复管理服务，核对撤权和策略版本后再恢复登记服务。备份的新旧需要独立记录核实。
+
+[双链路演练](../m5.md#separate-management-link)在登记链路中断时保留独立管理通道。请仅使用合成凭据。实验中的命名空间共享临时文件，无法证明跨主机的凭据隔离。
+
+回退程序时须恢复兼容的数据库快照，并在恢复服务前核对和补齐备份后的全部撤权与策略变更。禁止用旧程序直接写入新库。
 
 | 现象 | 处理 |
 | --- | --- |
-| 没有 `ready` | 核对 TOML 字段、已启用 NAS 的密钥和重复地址。若出现 `bind_failed`，检查本地地址和端口占用后重启。 |
+| 没有 `ready` | 核对 TOML 字段、已启用 NAS 的密钥、重复地址或指纹以及 TLS 文件。若出现 `bind_failed`，检查本地地址和端口占用后重启。 |
 | `drop` 原因为 `unknown_source` 或 `disabled` | 对照实际来源与生效的登记信息，修改后重启。 |
 | `drop` 原因为 `storage` | 检查目录权限、剩余空间和 SQLite 写冲突。修复后重试，未提交的计费观测不会收到确认。 |
-| 收到签名 `Access-Reject` | 符合 M0 预期，此阶段尚不能放行终端。 |
+| 收到签名 `Access-Reject` | 示例配置下符合预期。已启用 EAP-TLS 时，请查看 `auth_traces` 中最新的脱敏决策。 |
+
+## 隔离容器测试
+
+仅在可访问本机 Docker Engine 的一次性 Linux 测试机上运行。安装 Rust 工具链、C 构建工具、`musl-tools` 和 Python 3。在 x86_64 或 ARM64 主机上原生构建。
+
+```sh
+TARGET="$(uname -m)-unknown-linux-musl"
+rustup target add "$TARGET"
+env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/measure.py "target/$TARGET/release/radix-server"
+python3 tests/container.py "target/$TARGET/release/radix-server"
+```
+
+第一次测试使用 GCC、OpenSSL 开发库和 pkg-config，在容器外测量服务启动时间、从邀请到首次签名授权应答的时间，以及 17 次顺序认证期间的进程内存。接着让 8 个独立会话同时等待最终 ACK，记录等待中和完成后的常驻内存与进程累计峰值。需要释放 UDP 18120–18121 和 TCP 18443 端口。
+
+容器测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
+
+恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。演练脚本能识别预先准备的过期副本，服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
+
+## 可选的只读 MCP 接口
+
+默认关闭。在可信 Unix 主机上[单独创建 viewer 令牌](../m6.md#provision-a-dedicated-viewer)，使用权限为 `0400` 或 `0600` 的普通文件，禁止使用符号链接。让可信启动器从实验工作目录运行以下命令，仅向客户端提供标准输入输出。
+
+```sh
+target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
+```
+
+仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。轮换令牌后重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。

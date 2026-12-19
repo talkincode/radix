@@ -1,6 +1,15 @@
-//! Shared application entry point. M0 never issues Access-Accept.
+//! Shared application entry point. Certificate authentication requires explicit configuration.
+mod admin;
 mod config;
+mod eap;
+mod fragments;
+mod https;
+mod issuer;
+mod management;
+mod operations;
+mod radsec;
 mod service;
+mod tls;
 use radix_policy::{Credential, Deny, Enrollment, authorize};
 use radix_radius::{Code, Packet};
 use std::process::ExitCode;
@@ -44,11 +53,32 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     }
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
+    if let Some(command @ ("tls-review" | "tls-approve")) = flag.as_deref().and_then(|v| v.to_str())
+    {
+        return admin::tls::run(command == "tls-approve", &args.collect::<Vec<_>>());
+    }
+    if flag.as_deref().is_some_and(|v| v == "mcp-stdio") {
+        return admin::mcp(&args.collect::<Vec<_>>());
+    }
+    if flag.as_deref().is_some_and(|v| v == "audit-search") {
+        return admin::audit(&args.collect::<Vec<_>>());
+    }
+    if let Some(command @ ("revoke-device" | "invite-device")) =
+        flag.as_deref().and_then(|v| v.to_str())
+    {
+        return admin::run(command == "invite-device", &args.collect::<Vec<_>>());
+    }
     match (flag.as_deref().and_then(|v| v.to_str()), args.next()) {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\nM0 rejects all verified authentication requests."
+                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nMCP requires a private viewer token file on Unix. Other operator commands read the token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
+                admin::REVOKE,
+                admin::INVITE,
+                admin::AUDIT,
+                admin::MCP,
+                admin::tls::REVIEW,
+                admin::tls::APPROVE
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
@@ -67,7 +97,15 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
             );
         }
         _ => {
-            eprintln!("Usage: {name} --version | --self-check | --config PATH | --help");
+            eprintln!(
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {} | {} | {} | {}",
+                admin::REVOKE,
+                admin::INVITE,
+                admin::AUDIT,
+                admin::MCP,
+                admin::tls::REVIEW,
+                admin::tls::APPROVE
+            );
             return ExitCode::from(2);
         }
     }

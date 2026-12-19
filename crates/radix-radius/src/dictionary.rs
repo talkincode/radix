@@ -1,10 +1,16 @@
-//! M0 subset of the RADIUS and MikroTik dictionaries. Unknown fields stay opaque.
+//! Supported subset of the RADIUS and MikroTik dictionaries. Unknown fields stay opaque.
 use super::Attribute;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub const STATE: u8 = 24;
+pub const CLASS: u8 = 25;
+pub const VENDOR_SPECIFIC: u8 = 26;
 pub const PROXY_STATE: u8 = 33;
+pub const TUNNEL_TYPE: u8 = 64;
+pub const TUNNEL_MEDIUM_TYPE: u8 = 65;
 pub const EAP_MESSAGE: u8 = 79;
 pub const MESSAGE_AUTHENTICATOR: u8 = 80;
+pub const TUNNEL_PRIVATE_GROUP_ID: u8 = 81;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field<'a> {
@@ -86,8 +92,8 @@ pub fn parse(attr: Attribute<'_>) -> Option<Vec<Field<'_>>> {
                 Field::FramedAddress(ip)
             }
         }
-        25 => Field::Class(v),
-        26 => return vendor(v),
+        CLASS => Field::Class(v),
+        VENDOR_SPECIFIC => return vendor(v),
         32 => Field::NasIdentifier(v),
         PROXY_STATE => Field::ProxyState(v),
         40 => Field::AcctStatus(u32::from_be_bytes(v.try_into().ok()?)),

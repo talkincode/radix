@@ -1,11 +1,69 @@
 //! Local SQLite writer. Call from one serialized application worker.
-use rusqlite::{Connection, Result, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Result, Transaction, TransactionBehavior, params,
+};
+use sha2::{Digest, Sha256};
 use std::{net::IpAddr, path::Path, time::Duration};
+
+mod policy;
+pub use policy::{PolicyAction, PolicyError};
+mod tls_approval;
+pub use tls_approval::{TlsApproval, TlsApprovalError};
+mod diagnostics;
+pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
+mod accounting;
+pub use accounting::Accounting;
+mod enforcement;
+pub use enforcement::SessionClaim;
+mod revocation;
+pub use revocation::{Revocation, RevocationReason, RevokeError};
+mod eap;
+pub use eap::{EapTrace, Identity, PolicySnapshot};
+mod enrollment;
+pub use enrollment::{EnrollmentError, IssuedCertificate};
 
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_eap.sql");
+const MIGRATION_004: &str = include_str!("../migrations/004_accounting.sql");
+const MIGRATION_005: &str = include_str!("../migrations/005_local_operators.sql");
+const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
+const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql");
+const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
+const SCHEMA_VERSION: i64 = 8;
 
 pub struct Store(Connection);
+
+/// Observed NAS transport for this request, independent of any EAP exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport<'a> {
+    Udp,
+    RadSec {
+        version: &'a str,
+        group: &'a str,
+        mode: &'a str,
+    },
+}
+
+impl<'a> Transport<'a> {
+    fn columns(
+        self,
+    ) -> (
+        &'static str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    ) {
+        match self {
+            Self::Udp => ("udp", None, None, None),
+            Self::RadSec {
+                version,
+                group,
+                mode,
+            } => ("radsec", Some(version), Some(group), Some(mode)),
+        }
+    }
+}
 
 pub struct Nas {
     pub id: String,
@@ -90,35 +148,152 @@ fn migrate_v1(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
 }
 
+fn migrate_v2(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_003)
+}
+
+fn migrate_v3(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_004)
+}
+
+fn migrate_v4(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_005)
+}
+
+fn migrate_v5(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_006)
+}
+
+fn migrate_v6(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_007)
+}
+
+fn migrate_v7(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_008)
+}
+
+// Check permissions before resolving a device, under the same lock as the write.
+fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT id FROM local_operators
+         WHERE token_hash=?1 AND role='admin' AND enabled=1",
+        [&Sha256::digest(token)[..]],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn migrate_schema(db: &mut Connection, sql: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(sql)?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        Self::initialize(Connection::open(path)?, true)
+    }
+
+    /// Open an existing, current database without provisioning or upgrading it.
+    /// Local administration never rewrites the running service's NAS snapshot.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::initialize(
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?,
+            false,
+        )
+    }
+
+    /// Audit tools must never create or migrate the database.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        Self::initialize(
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            false,
+        )
+    }
+
+    fn initialize(mut db: Connection, upgrade: bool) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        // REPLACE must not bypass the immutable enrollment and revocation triggers.
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
+        )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !upgrade && version != SCHEMA_VERSION {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         match version {
             0 => db.execute_batch(MIGRATION_001)?,
-            1 | 2 => {}
+            1..=SCHEMA_VERSION => {}
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         if version < 2 {
             migrate_v1(&mut db)?;
         }
-        let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if version < 3 {
+            migrate_v2(&mut db)?;
+        }
+        if version < 4 {
+            migrate_v3(&mut db)?;
+        }
+        if version < 5 {
+            migrate_v4(&mut db)?;
+        }
+        if version < 6 {
+            migrate_v5(&mut db)?;
+        }
+        if version < 7 {
+            migrate_v6(&mut db)?;
+        }
+        if version < 8 {
+            migrate_v7(&mut db)?;
+        }
+        let pragma = if upgrade {
+            "PRAGMA journal_mode=WAL"
+        } else {
+            "PRAGMA journal_mode"
+        };
+        let journal: String = db.query_row(pragma, [], |r| r.get(0))?;
         if journal != "wal" || db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u8>(0))? != 1
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        db.prepare("SELECT id FROM auth_traces LIMIT 0")?;
+        db.prepare(
+            "SELECT id,mode,tls_version,tls_group,transport,transport_tls_version,
+                    transport_tls_group,transport_mode FROM auth_traces LIMIT 0",
+        )?;
+        db.prepare("SELECT * FROM eap_enrollments LIMIT 0")?;
+        db.prepare("SELECT * FROM accounting_bindings LIMIT 0")?;
+        db.prepare("SELECT id,token_hash,role,enabled FROM local_operators LIMIT 0")?;
+        db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
+        db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
+        db.prepare("SELECT device_id,policy_version,vlan_id FROM policy_history LIMIT 0")?;
+        db.prepare("SELECT version,digest,actor,approved_at,audit_id FROM tls_approvals LIMIT 0")?;
         Ok(Self(db))
     }
 
     /// Startup TOML owns UDP source registration. Retain history and control
     /// targets. Omitted NAS registrations lose source access on restart.
+    /// Once TLS approval is enabled, use [Self::configure_with_tls] instead.
     pub fn configure(&mut self, entries: &[Nas]) -> Result<()> {
+        self.configure_with_tls(entries, None)
+    }
+
+    /// Publish the NAS snapshot only if the reviewed TLS version and digest
+    /// still match. No approval is valid only before the first approved policy.
+    pub fn configure_with_tls(
+        &mut self,
+        entries: &[Nas],
+        expected: Option<TlsApproval>,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tls_approval::checked(&tx)? != expected {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         tx.execute_batch(
             "UPDATE nas_devices SET enabled=0;
             UPDATE nas_endpoints SET enabled=0 WHERE purpose='source' AND transport='udp';",
@@ -138,8 +313,21 @@ impl Store {
     }
 
     pub fn record(&self, t: &Trace<'_>) -> Result<i64> {
-        self.0.execute("INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,acct_status,session_token,framed_count)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![t.nas_id,t.family,t.identifier,t.decision(),t.eap,t.status,t.session_token,t.framed_count])?;
+        self.record_over(t, Transport::Udp)
+    }
+
+    pub fn record_over(&self, t: &Trace<'_>, transport: Transport<'_>) -> Result<i64> {
+        let (kind, version, group, mode) = transport.columns();
+        let count = self.0.execute(
+            "INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,acct_status,
+                session_token,framed_count,transport,transport_tls_version,transport_tls_group,transport_mode)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![t.nas_id,t.family,t.identifier,t.decision(),t.eap,t.status,t.session_token,
+                t.framed_count,kind,version,group,mode],
+        )?;
+        if count != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         Ok(self.0.last_insert_rowid())
     }
 }

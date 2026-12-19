@@ -1,0 +1,313 @@
+"""A04, A06, A08, A10 and A11. Rehearse revocation with synthetic UDP and RadSec peers."""
+import argparse
+from contextlib import contextmanager, nullcontext
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import signal
+import subprocess
+import tempfile
+
+import lab_disconnect
+import lab_radsec
+import m1
+import m1_lab as lab
+import m2
+import m3
+
+
+SHARED = (m2.FIRST, m2.V4_HOST)
+PRIMARY = ("lab", m2.SESSION)
+LOST = ("lab", m2.SESSION + b"-lost\x00\xff")
+BEFORE = ("lab", m2.SESSION + b"-before")
+AFTER = ("lab", m2.SESSION + b"-after")
+AMBIGUOUS = ("lab", m2.SESSION + b"-ambiguous")
+
+
+def fields(key, grant):
+    nas, session = key
+    return dict(nas=nas, session=session.hex(), grant=grant.decode("ascii"))
+
+
+def send(proc, message):
+    proc.stdin.write(json.dumps(message).encode() + b"\n")
+    proc.stdin.flush()
+
+
+def receive(proc):
+    if not select.select([proc.stdout], [], [], 5)[0]:
+        raise TimeoutError("Revocation driver did not respond")
+    line = proc.stdout.readline(2048)
+    assert line.endswith(b"\n"), "Missing driver response"
+    return json.loads(line)
+
+
+@contextmanager
+def attempt(binary, root, key, grant, *, device=m3.DEVICE, token=m3.ADMIN, radsec=False):
+    # Keep stdin open until the driver exits. EOF must not substitute for a timeout.
+    driver = binary.parent / "examples/revocation_driver"
+    env = dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode())
+    args = [driver, "--database", root / "test.db"]
+    if radsec:
+        args.append("--radsec")
+    with subprocess.Popen(args, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            send(proc, dict(token=token.hex(), device=device, **fields(key, grant)))
+            yield proc
+            assert proc.poll() is not None, "Missing final result"
+            assert not proc.stdout.read() and not proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def result(proc, outcome):
+    assert receive(proc) == dict(event="result", outcome=outcome, enforcement="unknown"), outcome
+    assert proc.wait(timeout=5) == 0
+
+
+class Peer:
+    """Independent inventory, keyed by NAS and opaque session bytes, never IP."""
+
+    def __init__(self, slots):
+        self.slots = slots.copy()
+        self.ids = set()
+        self.channel = None
+
+    def phase(self, proc, event):
+        message = receive(proc)
+        nonce = message.get("id")
+        assert message == dict(event=event, id=nonce), event
+        assert len(nonce) == 32 and len(bytes.fromhex(nonce)) == 16 and nonce not in self.ids
+        self.ids.add(nonce)
+        return nonce
+
+    def observe(self, proc, key):
+        nonce = self.phase(proc, "observe")
+        return dict(id=nonce, **fields(key, self.slots.get(key, b"")))
+
+    def challenge(self, proc, observation):
+        nonce = self.phase(proc, "compare_remove")
+        return lab_disconnect.LabDisconnect(observation, nonce, self.channel)
+
+
+def record(ip, key, status, *grants):
+    addresses = SHARED if status == m2.START else ()
+    with m2.accounting(ip) as send_packet:
+        packet = m2.request(status, *grants, session=key[1], addresses=addresses)
+        m2.acknowledge(send_packet, packet)
+
+
+def owners(db, slots):
+    m2.owners(db, *((nas, grant) for (nas, _), grant in slots.items()))
+
+
+def check_log(root, grants):
+    logs = (root / "service.log").read_bytes()
+    for value in [lab.KEY, m3.DEVICE.encode(), m2.SESSION, m3.ADMIN, m3.VIEWER, m3.DISABLED,
+                  *map(str.encode, SHARED), *grants]:
+        assert value not in logs and value.hex().encode() not in logs
+
+
+def exercise(binary, root, ips):
+    scenario(binary, root, ips, radsec=False)
+    # Use independent state for each control transport. Never retry one
+    # removal over a different connection or address family.
+    for ip in ips:
+        directory = root / ("radsec6" if ip == lab.V6 else "radsec4")
+        directory.mkdir()
+        scenario(binary, directory, [ip], radsec=True)
+
+
+def scenario(binary, root, ips, *, radsec):
+    m1.build_peer(root)
+    lab.fixtures(root)
+    driver = binary.parent / "examples/packet_driver" if m1.PIPE else binary
+    config = dict(ips=ips, separate_nas=len(ips) == 2, fragment_size=300)
+    sibling = ("other", m2.SESSION) if len(ips) == 2 else ("lab", m2.SESSION + b"-b")
+    slots = {}
+    with lab.server(driver, root, **config, crash=True) as db:
+        m3.enroll(root, db)
+        for key in (PRIMARY, LOST, BEFORE, AFTER, AMBIGUOUS):
+            cert = "renewed" if key == LOST else "a"
+            slots[key] = m1.authenticate(root, db, ips[0], "TLS1.3", cert=cert)
+            record(ips[0], key, m2.START, slots[key])
+        slots[sibling] = m1.authenticate(root, db, ips[-1], "TLS1.3", cert="b", expected_vlan=20)
+        record(ips[-1], sibling, m2.START, slots[sibling])
+        # New grants for B are accepted but their Starts have not arrived yet.
+        replacements = {key: m1.authenticate(root, db, ips[0], "TLS1.3", cert="b",
+                                              expected_vlan=20) for key in (BEFORE, AFTER)}
+        owners(db, slots)
+        for grant in slots.values():
+            m2.addresses(db, grant, *SHARED)
+        peer = Peer(slots)
+
+        def start(key=PRIMARY, **opts):
+            return attempt(binary, root, key, slots[key], radsec=radsec, **opts)
+
+        with start() as proc:
+            result(proc, "ineligible")
+        m3.revoke(binary, root / "test.db", expected=2)
+        committed = m3.snapshot(db)
+        with start() as proc:
+            stale = peer.observe(proc, PRIMARY)
+            proc.kill()
+            assert proc.wait(timeout=5) == -signal.SIGKILL
+
+    grants = [*slots.values(), *replacements.values()]
+    check_log(root, grants)
+    stream = lab_radsec.paired(root, ips[0]) if radsec else nullcontext()
+    with lab.server(driver, root, **config) as db, stream as channel:
+        peer.channel = channel
+        if channel:
+            channel.interim(PRIMARY, slots[PRIMARY])
+        assert m3.snapshot(db) == committed
+        for token in (m3.VIEWER, m3.DISABLED, secrets.token_bytes(32)):
+            with start(token=token) as proc:
+                result(proc, "denied")
+        with start(device="b") as proc:
+            result(proc, "ineligible")
+        with start(sibling, device="b") as proc:
+            result(proc, "ineligible")
+        for wrong in (sibling, LOST):
+            with attempt(binary, root, wrong, slots[PRIMARY], radsec=radsec) as proc:
+                result(proc, "ineligible")
+        # A reply with just one mismatched field must fail, even with a fresh ID.
+        for field, value in (("nas", "other"), ("session", LOST[1].hex()),
+                             ("grant", slots[sibling].decode())):
+            with start() as proc:
+                observed = peer.observe(proc, PRIMARY)
+                observed[field] = value
+                send(proc, observed)
+                result(proc, "ineligible")
+
+        # The operator is demoted while an accurate observation is in flight.
+        with start() as proc:
+            observed = peer.observe(proc, PRIMARY)
+            with db:
+                db.execute("UPDATE local_operators SET role='viewer' WHERE id='owner'")
+            send(proc, observed)
+            result(proc, "denied")
+        with db:
+            db.execute("UPDATE local_operators SET role='admin' WHERE id='owner'")
+
+        with start() as proc:
+            peer.phase(proc, "observe")
+            send(proc, stale)
+            result(proc, "unknown")
+        with start() as proc:
+            peer.phase(proc, "observe")
+            proc.stdin.write(b'{"id":')
+            proc.stdin.flush()
+            result(proc, "unknown")
+        previous = None
+        for fault in lab_disconnect.INVALID:
+            with start() as proc:
+                observed = peer.observe(proc, PRIMARY)
+                send(proc, observed)
+                exchange = peer.challenge(proc, observed)
+                previous = exchange.invalid(fault, peer.slots, previous)
+                send(proc, previous)
+                result(proc, "unknown")
+            assert peer.slots == slots, fault
+        assert peer.slots == slots and m3.snapshot(db) == committed
+        print("Restart, exact claim, operator recheck, stale replies and timeout passed")
+        print("Rejected synthetic Disconnect evidence:", ", ".join(lab_disconnect.INVALID))
+
+        # Removal can succeed while its reply is lost. A retry must observe
+        # the now empty slot, even though accounting still shows an owner.
+        with start(LOST) as proc:
+            observed = peer.observe(proc, LOST)
+            send(proc, observed)
+            reply = peer.challenge(proc, observed).exchange(ips[0], peer.slots)
+            assert bytes.fromhex(reply["response"])[0] == lab_disconnect.ACK
+            assert LOST not in peer.slots
+            result(proc, "unknown")
+        with start(LOST) as proc:
+            send(proc, peer.observe(proc, LOST))
+            result(proc, "ineligible")
+        with start() as proc:
+            observed = peer.observe(proc, PRIMARY)
+            send(proc, observed)
+            reply = peer.challenge(proc, observed).exchange(ips[0], peer.slots)
+            assert PRIMARY not in peer.slots
+            send(proc, reply)
+            result(proc, "ack")
+        assert peer.slots == {k: g for k, g in slots.items() if k not in (PRIMARY, LOST)}
+        assert m3.snapshot(db) == committed
+        for key in (PRIMARY, LOST):
+            record(ips[0], key, m2.STOP, slots[key])
+            with start(key) as proc:
+                result(proc, "ineligible")
+            m2.addresses(db, slots[key], *SHARED, expired=True)
+        owners(db, peer.slots)
+        print("Synthetic removal, lost ACK, fresh inventory check and separate Stop passed")
+
+        def replace(key):
+            peer.slots[key] = replacements[key]
+            record(ips[0], key, m2.START, replacements[key])
+
+        # A recheck catches a new owner when an old observation arrives late.
+        with start(BEFORE) as proc:
+            observed = peer.observe(proc, BEFORE)
+            replace(BEFORE)
+            send(proc, observed)
+            result(proc, "ineligible")
+        # After the last local read, only the NAS can guard the final comparison.
+        with start(AFTER) as proc:
+            observed = peer.observe(proc, AFTER)
+            send(proc, observed)
+            exchange = peer.challenge(proc, observed)
+            reply = exchange.exchange(ips[-1], peer.slots, before_compare=lambda: replace(AFTER))
+            assert peer.slots[AFTER] == replacements[AFTER]
+            send(proc, reply)
+            result(proc, "nak")
+        for key, grant in replacements.items():
+            assert peer.slots[key] == grant
+            for status in (m2.STOP, m2.START):
+                record(ips[0], key, status, slots[key])
+                owners(db, peer.slots)
+            with start(key) as proc:
+                result(proc, "ineligible")
+            m2.addresses(db, grant, *SHARED)
+        # Multiple Class values leave the binding untouched but make the
+        # sequence of Starts ambiguous. No removal is safe on this evidence.
+        record(ips[0], AMBIGUOUS, m2.START, slots[AMBIGUOUS], slots[sibling])
+        with start(AMBIGUOUS) as proc:
+            result(proc, "ineligible")
+        for ip in ips:
+            for cert in ("a", "renewed"):
+                m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
+            grants.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20))
+        assert peer.slots[sibling] == slots[sibling]
+        if channel:
+            channel.interim(sibling, slots[sibling])
+        owners(db, peer.slots)
+        m2.addresses(db, slots[sibling], *SHARED)
+        assert m3.snapshot(db)[:4] == committed[:4]
+    check_log(root, grants)
+    print("Reassignment, delayed events, ambiguous Start, A denial and B reauthentication passed")
+    if radsec:
+        medium = "memory BIOs" if m1.PIPE else "loopback TCP"
+        print("Synthetic Disconnect: reused RadSec over", medium, ips[0])
+    else:
+        print("Synthetic Disconnect:", "in-memory frames" if m1.PIPE else "paired loopback UDP")
+    print("Hardware removal and endpoint traffic remain unknown.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--family", type=int, choices=(4, 6))
+    args = parser.parse_args()
+    if not __debug__:
+        raise SystemExit("Assertions required")
+    ips = {None: [lab.V4, lab.V6], 4: [lab.V4], 6: [lab.V6]}[args.family]
+    print("EAP and accounting:", "handler pipes (no UDP evidence)" if m1.PIPE else "UDP loopback")
+    with tempfile.TemporaryDirectory() as directory:
+        exercise(args.binary.resolve(), Path(directory), ips)

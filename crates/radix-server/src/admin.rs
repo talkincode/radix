@@ -1,0 +1,254 @@
+//! Local administration and diagnostics. No listeners are started.
+#[path = "admin_tls.rs"]
+pub(crate) mod tls;
+use crate::config::hex32;
+use radix_store::{AuditError, AuditFilter, EnrollmentError, RevocationReason, RevokeError, Store};
+use serde_json::json;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+use zeroize::Zeroizing;
+
+pub const MCP: &str = "mcp-stdio --database PATH --token-file PATH";
+pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N";
+pub const INVITE: &str =
+    "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS";
+pub const REVOKE: &str =
+    "revoke-device --database PATH --device ID --reason lost|compromised|retired";
+
+fn read_token(input: impl Read) -> Option<Zeroizing<[u8; 32]>> {
+    // Accept one hex token, with optional LF or CRLF. Bound memory even
+    // when the redirected input contains more than one line.
+    let mut raw = Zeroizing::new(Vec::with_capacity(67));
+    input.take(67).read_to_end(&mut raw).ok()?;
+    let bytes = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(&raw);
+    hex32(bytes).map(Zeroizing::new)
+}
+
+enum Operation {
+    Revoke(RevocationReason),
+    Invite { csr_hash: [u8; 32], ttl: u32 },
+}
+
+fn operator_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err("provide the operator token through redirected standard input");
+    }
+    read_token(stdin.lock()).ok_or("invalid operator token format")
+}
+
+#[cfg(unix)]
+fn viewer_token(path: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Validate the actual descriptor and avoid waiting on a named pipe.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o600) {
+        return None;
+    }
+    read_token(file)
+}
+
+#[cfg(not(unix))]
+fn viewer_token(_: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    None
+}
+
+pub fn mcp(args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {MCP}");
+        ExitCode::from(2)
+    };
+    let [database, path, token_file, credential] = args else {
+        return usage();
+    };
+    if database != "--database"
+        || path.is_empty()
+        || token_file != "--token-file"
+        || credential.is_empty()
+    {
+        return usage();
+    }
+    let Some(token) = viewer_token(Path::new(credential)) else {
+        eprintln!("MCP requires a private viewer token file on Unix");
+        return ExitCode::FAILURE;
+    };
+    // Do not hold a SQLite snapshot or writer lock between calls.
+    let search = |filter, limit| {
+        let store = Store::open_readonly(Path::new(path)).ok()?;
+        let events = store.viewer_audit_search(&token, filter, limit).ok()?;
+        Some(crate::management::project(events, false))
+    };
+    match crate::operations::serve(io::stdin().lock(), io::stdout().lock(), search) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("MCP stream failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub fn audit(args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {AUDIT}");
+        ExitCode::from(2)
+    };
+    let [database, path, address, input, count, n] = args else {
+        return usage();
+    };
+    if database != "--database" || path.is_empty() || address != "--address" || count != "--limit" {
+        return usage();
+    }
+    let Some(filter) = input.to_str().and_then(|s| s.parse::<AuditFilter>().ok()) else {
+        return usage();
+    };
+    let Some(limit @ 1..=100) = n.to_str().and_then(|s| s.parse::<u16>().ok()) else {
+        return usage();
+    };
+    let result = operator_token().and_then(|token| {
+        crate::management::search(Path::new(path), &token, filter, limit).map_err(|err| match err {
+            AuditError::Forbidden => "permission denied",
+            AuditError::Invalid => "invalid search",
+            AuditError::Storage => "current database unavailable",
+        })
+    });
+    match result {
+        Ok(value) => {
+            if writeln!(io::stdout().lock(), "{value}").is_ok() {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("audit search output failed");
+        }
+        Err(reason) => eprintln!("audit search failed: {reason}"),
+    }
+    ExitCode::FAILURE
+}
+
+fn execute(database: &Path, device: &str, operation: Operation) -> Result<(), &'static str> {
+    let token = operator_token()?;
+    let mut store = Store::open_existing(database).map_err(|_| "current database unavailable")?;
+    let reason = match operation {
+        Operation::Invite { csr_hash, ttl } => {
+            let mut out = io::stdout().lock();
+            if out.is_terminal() {
+                return Err("redirect the invitation to a private file");
+            }
+            let mut invite = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *invite).map_err(|_| "entropy unavailable")?;
+            store
+                .invite(&token, device, &csr_hash, &invite, ttl)
+                .map_err(|error| match error {
+                    EnrollmentError::Forbidden => "permission denied",
+                    EnrollmentError::Storage => "cannot commit invitation",
+                })?;
+            let mut line = Zeroizing::new(Vec::with_capacity(65));
+            for byte in invite.iter() {
+                write!(&mut *line, "{byte:02x}").expect("writing to memory");
+            }
+            line.push(b'\n');
+            return out
+                .write_all(&line)
+                .and_then(|_| out.flush())
+                .map_err(|_| "invitation committed but output failed");
+        }
+        Operation::Revoke(reason) => reason,
+    };
+    let result = store
+        .revoke_device(&token, device, reason)
+        .map_err(|e| match e {
+            RevokeError::Forbidden => "permission denied",
+            RevokeError::NotFound => "device not found",
+            RevokeError::Storage => "cannot commit revocation",
+        })?;
+    println!(
+        "{}",
+        json!({
+            "changed": result.changed,
+            "revoked_certificates": result.revoked_certificates,
+            "enforcement": "unknown"
+        })
+    );
+    Ok(())
+}
+
+pub fn run(invite: bool, args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {}", if invite { INVITE } else { REVOKE });
+        ExitCode::from(2)
+    };
+    let [database, path, device, id, rest @ ..] = args else {
+        return usage();
+    };
+    if database != "--database" || device != "--device" || path.is_empty() {
+        return usage();
+    }
+    let Some(id) = id
+        .to_str()
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+    else {
+        return usage();
+    };
+    let action = match rest {
+        [reason, value] if !invite && reason == "--reason" => {
+            Operation::Revoke(match value.to_str() {
+                Some("lost") => RevocationReason::Lost,
+                Some("compromised") => RevocationReason::Compromised,
+                Some("retired") => RevocationReason::Retired,
+                _ => return usage(),
+            })
+        }
+        [digest, value, seconds, ttl]
+            if invite && digest == "--csr-sha256" && seconds == "--ttl-secs" =>
+        {
+            let Some(csr_hash) = hex32(value.as_encoded_bytes()) else {
+                return usage();
+            };
+            let Some(ttl @ 1..=3600) = ttl.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                return usage();
+            };
+            Operation::Invite { csr_hash, ttl }
+        }
+        _ => return usage(),
+    };
+    match execute(Path::new(path), id, action) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            let name = if invite { "invitation" } else { "revocation" };
+            eprintln!("{name} failed: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_framing_is_exact() {
+        for ending in ["", "\n", "\r\n"] {
+            let input = format!("{}{ending}", "Af".repeat(32));
+            assert_eq!(*read_token(input.as_bytes()).unwrap(), [0xaf; 32]);
+        }
+        for input in [
+            "ab".repeat(31),
+            "zz".repeat(32),
+            "00".repeat(33),
+            format!("{}\n\n", "00".repeat(32)),
+            format!("{}\nX", "00".repeat(32)),
+        ] {
+            assert!(read_token(input.as_bytes()).is_none());
+        }
+    }
+}
