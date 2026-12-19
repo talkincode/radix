@@ -1,5 +1,5 @@
-//! Exercise the real authentication handler without opening UDP sockets.
-//! For synthetic loopback tests only. Each input line has a family (4 or 6),
+//! Exercise the authentication and accounting handlers without opening UDP sockets.
+//! For synthetic loopback tests only. Each input line has a listener (4, 6, acct4 or acct6),
 //! a space and one hex datagram. A single "-" indicates no response.
 
 #[path = "../src/config.rs"]
@@ -8,6 +8,8 @@ mod config;
 mod eap;
 #[path = "../src/fragments.rs"]
 mod fragments;
+#[path = "../src/radsec.rs"]
+mod radsec;
 #[allow(dead_code)] // This example does not start the production socket loop.
 #[path = "../src/service.rs"]
 mod service;
@@ -46,11 +48,20 @@ fn request(line: &str, listeners: &[SocketAddr]) -> Option<(usize, SocketAddr, V
     Some((listener, SocketAddr::new(ip, 43000), wire))
 }
 
-fn exchange(handler: &mut service::Handler, listeners: &[SocketAddr]) -> io::Result<()> {
+fn exchange(
+    handler: &mut service::Handler,
+    auth: &[SocketAddr],
+    acct: &[SocketAddr],
+) -> io::Result<()> {
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
-        let reply = request(&line?, listeners).and_then(|(listener, peer, wire)| {
-            handler.handle(listener, Code::AccessRequest, peer, &wire)
+        let line = line?;
+        let (line, listeners, offset, code) = match line.strip_prefix("acct") {
+            Some(rest) => (rest, acct, auth.len(), Code::AccountingRequest),
+            None => (line.as_str(), auth, 0, Code::AccessRequest),
+        };
+        let reply = request(line, listeners).and_then(|(listener, peer, wire)| {
+            handler.handle(offset + listener, code, peer, &wire)
         });
         if let Some((_, wire)) = reply {
             for byte in wire {
@@ -83,9 +94,10 @@ fn run() -> Result<(), &'static str> {
         return Err("packet driver requires loopback listeners");
     }
     let listeners = config.auth_bind.clone();
+    let acct = config.acct_bind.clone();
     let mut handler = service::Handler::new(config)?;
     eprintln!("{}", json!({"event": "ready", "auth": listeners}));
-    exchange(&mut handler, &listeners).map_err(|_| "packet driver I/O failure")?;
+    exchange(&mut handler, &listeners, &acct).map_err(|_| "packet driver I/O failure")?;
     eprintln!("{}", json!({"event": "stopped"}));
     Ok(())
 }

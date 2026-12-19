@@ -2,14 +2,49 @@
 use rusqlite::{Connection, Result, TransactionBehavior, params};
 use std::{net::IpAddr, path::Path, time::Duration};
 
+mod accounting;
+pub use accounting::Accounting;
 mod eap;
-pub use eap::{EapTrace, Identity};
+pub use eap::{EapTrace, Identity, PolicySnapshot};
 
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_eap.sql");
 
+const MIGRATION_004: &str = include_str!("../migrations/004_accounting.sql");
+
 pub struct Store(Connection);
+
+/// Observed NAS transport for this request, independent of any EAP exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport<'a> {
+    Udp,
+    RadSec {
+        version: &'a str,
+        group: &'a str,
+        mode: &'a str,
+    },
+}
+
+impl<'a> Transport<'a> {
+    fn columns(
+        self,
+    ) -> (
+        &'static str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    ) {
+        match self {
+            Self::Udp => ("udp", None, None, None),
+            Self::RadSec {
+                version,
+                group,
+                mode,
+            } => ("radsec", Some(version), Some(group), Some(mode)),
+        }
+    }
+}
 
 pub struct Nas {
     pub id: String,
@@ -95,8 +130,16 @@ fn migrate_v1(db: &mut Connection) -> Result<()> {
 }
 
 fn migrate_v2(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_003)
+}
+
+fn migrate_v3(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_004)
+}
+
+fn migrate_schema(db: &mut Connection, sql: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(MIGRATION_003)?;
+    tx.execute_batch(sql)?;
     if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -114,7 +157,7 @@ impl Store {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => db.execute_batch(MIGRATION_001)?,
-            1..=3 => {}
+            1..=4 => {}
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         if version < 2 {
@@ -123,13 +166,20 @@ impl Store {
         if version < 3 {
             migrate_v2(&mut db)?;
         }
+        if version < 4 {
+            migrate_v3(&mut db)?;
+        }
         let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if journal != "wal" || db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u8>(0))? != 1
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        db.prepare("SELECT id,mode,tls_version,tls_group FROM auth_traces LIMIT 0")?;
+        db.prepare(
+            "SELECT id,mode,tls_version,tls_group,transport,transport_tls_version,
+                    transport_tls_group,transport_mode FROM auth_traces LIMIT 0",
+        )?;
         db.prepare("SELECT * FROM eap_enrollments LIMIT 0")?;
+        db.prepare("SELECT * FROM accounting_bindings LIMIT 0")?;
         Ok(Self(db))
     }
 
@@ -158,8 +208,21 @@ impl Store {
     }
 
     pub fn record(&self, t: &Trace<'_>) -> Result<i64> {
-        self.0.execute("INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,acct_status,session_token,framed_count)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![t.nas_id,t.family,t.identifier,t.decision(),t.eap,t.status,t.session_token,t.framed_count])?;
+        self.record_over(t, Transport::Udp)
+    }
+
+    pub fn record_over(&self, t: &Trace<'_>, transport: Transport<'_>) -> Result<i64> {
+        let (kind, version, group, mode) = transport.columns();
+        let count = self.0.execute(
+            "INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,acct_status,
+                session_token,framed_count,transport,transport_tls_version,transport_tls_group,transport_mode)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![t.nas_id,t.family,t.identifier,t.decision(),t.eap,t.status,t.session_token,
+                t.framed_count,kind,version,group,mode],
+        )?;
+        if count != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         Ok(self.0.last_insert_rowid())
     }
 }

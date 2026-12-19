@@ -1,6 +1,6 @@
 # RouterOS hardware pilot
 
-**Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. [M1 handler checks](m1.md#evidence-and-gaps) cover certificate decisions with synthetic clients only. The remaining steps describe a future pilot. Keep production management and access ports unchanged.
+**Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. [M1](m1.md#evidence-and-gaps) and [M2](m2.md#evidence-and-gaps) cover certificate decisions, VLAN responses and session tracking in a lab. Verify these separately on the RB4011. Keep production management and access ports unchanged.
 
 ## Prepare an isolated lab
 

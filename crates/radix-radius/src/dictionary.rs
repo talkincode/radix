@@ -6,8 +6,11 @@ pub const STATE: u8 = 24;
 pub const CLASS: u8 = 25;
 pub const VENDOR_SPECIFIC: u8 = 26;
 pub const PROXY_STATE: u8 = 33;
+pub const TUNNEL_TYPE: u8 = 64;
+pub const TUNNEL_MEDIUM_TYPE: u8 = 65;
 pub const EAP_MESSAGE: u8 = 79;
 pub const MESSAGE_AUTHENTICATOR: u8 = 80;
+pub const TUNNEL_PRIVATE_GROUP_ID: u8 = 81;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field<'a> {

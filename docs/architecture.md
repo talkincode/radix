@@ -8,22 +8,22 @@ The first complete workflow starts with a new device requesting credentials and 
 | --- | --- | --- |
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants and traces | Live session correlation and background jobs |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP, NAS snapshot, retransmissions, EAP-TLS state and client validation | RadSec, enrollment and management UI |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings and address observations | Background jobs and retention |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state and client validation | Enrollment and management UI |
 
 ## Address families and identity
 
 The public core must work on IPv4 only, IPv6 only and dual stack. NAS transport, management, enrollment and endpoint traffic can each use different families. A single IP cannot identify a device or key a session. Apply the same policy to both families and collect separate evidence for isolation and disconnection.
 
-Migration 002 converts legacy single-address registrations. See the [IPv6 design](ipv6.md) for `nas_endpoints` and `session_addresses`. M2 begins live verification.
+Migration 002 converts legacy single-address registrations. See the [IPv6 design](ipv6.md) for `nas_endpoints` and `session_addresses`. Migration 004 adds per-transport evidence and [accounting bindings](m2.md#vlan-decisions-and-accounting). A closed binding prevents a late Start from reclaiming a session.
 
 ## TLS and credential lifecycle
 
-M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. RadSec, enrollment and administration will select policies independently. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
+M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. M2 applies it to RadSec independently. The NAS certificate pin selects the transport identity. An EAP State cannot cross between UDP and RadSec. Enrollment and administration will select policies separately. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
 
 ## Admission flow
 
-M1 implements steps 2–3 and stores the grant and trace. Enrollment, live session tracking and hardware evidence remain planned.
+M1 implements steps 2–3. M2 adds step 4 and records both TLS layers. Enrollment and hardware evidence remain open.
 
 1. **Enroll off the protected network.** Redeem a single-use invitation. Prefer device-held keys and a certificate signing request. Verify the person and device binding on the server. Separate the offline root from the online issuing intermediate CA. Clients verify server name and certificate purpose.
 2. **Validate each exchange.** Check NAS identity, integrity, lengths and EAP state before advancing. Replay a challenge only while its State is current. Recheck grant validity before replaying an acceptance. In-flight duplicates must never advance state twice. Bound fragment storage and expire incomplete exchanges.

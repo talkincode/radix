@@ -17,10 +17,11 @@ SERIAL_A = 1
 _pipe = None
 
 
-def pipe_request(family, data):
+def pipe_request(family, data, accounting=False):
     """Exchange one datagram with the test binary on hosts without UDP."""
     assert _pipe is not None and family in (4, 6)
-    _pipe.stdin.write(f"{family} {data.hex()}\n".encode("ascii"))
+    kind = "acct" if accounting else ""
+    _pipe.stdin.write(f"{kind}{family} {data.hex()}\n".encode("ascii"))
     _pipe.stdin.flush()
     if not select.select([_pipe.stdout], [], [], 5)[0]:
         raise TimeoutError("Test binary did not process datagram")
@@ -81,20 +82,21 @@ commonName=supplied
             "20010101000000Z", "-out", "expired.pem")
 
 
-def enroll(root, db):
-    """Register only A. B has a valid certificate and no enrollment."""
+def enroll(root, db, name="a", vlan=10):
+    """Register one synthetic client with an explicit policy."""
     def fingerprint(name):
         der = ssl.PEM_cert_to_DER_cert((root / f"{name}.pem").read_text())
         return hashlib.sha256(der).digest()
 
+    serial = {"a": SERIAL_A, "b": 2}[name]
     with db:
-        db.execute("INSERT INTO users VALUES ('a','test-a','active')")
-        db.execute("INSERT INTO devices VALUES ('a','a','active')")
+        db.execute("INSERT INTO users VALUES (?,?,'active')", (name, "test-" + name))
+        db.execute("INSERT INTO devices VALUES (?,?,'active')", (name, name))
         db.execute("""INSERT INTO certificates VALUES
-                      ('a',?,?,'a','a',unixepoch()-60,unixepoch()+3600)""",
-                   (fingerprint("ca").hex(), bytes([SERIAL_A])))
-        db.execute("INSERT INTO certificate_fingerprints VALUES ('a',?)", (fingerprint("a"),))
-        db.execute("INSERT INTO device_policies VALUES ('a',10,1)")
+                      (?,?,?,?,?,unixepoch()-60,unixepoch()+3600)""",
+                   (name, fingerprint("ca").hex(), bytes([serial]), name, name))
+        db.execute("INSERT INTO certificate_fingerprints VALUES (?,?)", (name, fingerprint(name)))
+        db.execute("INSERT INTO device_policies VALUES (?,?,1)", (name, vlan))
 
 
 @contextmanager
@@ -147,7 +149,7 @@ timeout_secs = {timeout_secs}
             time.sleep(0.02)
         with closing(sqlite3.connect(root / "test.db")) as db:
             db.execute("PRAGMA foreign_keys=ON")
-            assert db.execute("PRAGMA user_version").fetchone() == (3,)
+            assert db.execute("PRAGMA user_version").fetchone() == (4,)
             yield db
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         if pipe_mode:

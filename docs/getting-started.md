@@ -53,3 +53,17 @@ python3 tests/eapol.py target/debug/radix-server
 ```
 
 A must authenticate and B must be denied. If the linked OpenSSL lacks `X25519MLKEM768`, the first script reports a gap. Use `--require-hybrid` on a capable build to make this mandatory. See [M1 verification](m1.md) for the socket-free alternative and evidence limits.
+
+## Test VLAN assignment, accounting and RadSec
+
+Use the Linux dependencies above with IPv4 and IPv6 loopback available. Leave UDP ports 18120–18121 and TCP port 18208 free. Each script creates its own enrollment records.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/m2.py target/debug/radix-server
+python3 tests/radsec.py target/debug/radix-server
+```
+
+The UDP lab checks VLANs 10 and 20, address rotation, late reports and recovery after a failed write. In the RadSec lab, A is the pinned NAS and B is the enrolled device. A must fail device authentication. The lab checks server verification and accounting over the same TLS connection.
+
+For RadSec hybrid offers, use Python linked to OpenSSL 3.5 or later and add `--require-hybrid` to the last command. Older versions report a gap by default. See [M2 verification](m2.md) for evidence limits. RouterOS enforcement and endpoint traffic still require a hardware trial.

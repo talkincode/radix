@@ -1,10 +1,11 @@
 use crate::{
     config::Config,
     eap::{Engine, Replay},
+    radsec,
 };
 use hmac::{Hmac, Mac};
 use radix_radius::{Code, verify_request};
-use radix_store::{Store, Trace};
+use radix_store::{Accounting, Store, Trace, Transport};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -13,10 +14,16 @@ use std::{
     future::poll_fn,
     net::SocketAddr,
     path::Path,
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{io::ReadBuf, net::UdpSocket};
+use tokio::{
+    io::ReadBuf,
+    net::{TcpListener, UdpSocket},
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
 
 const TTL: Duration = Duration::from_secs(30);
 const CAPACITY: usize = 4096;
@@ -80,7 +87,7 @@ impl Handler {
         })
     }
 
-    // Single writer: no second datagram can advance state before commit.
+    // Single writer: no second request can advance state before commit.
     pub(crate) fn handle(
         &mut self,
         listener: usize,
@@ -88,21 +95,75 @@ impl Handler {
         peer: SocketAddr,
         wire: &[u8],
     ) -> Option<(i64, Vec<u8>)> {
+        self.process(listener, expected, peer, wire, None)
+    }
+
+    pub(crate) fn frame(&mut self, frame: radsec::Frame) {
+        if frame.reply.is_closed() || frame.validity.check().is_err() {
+            return;
+        }
+        let code = match frame.packet.first() {
+            Some(1) => Code::AccessRequest,
+            Some(4) => Code::AccountingRequest,
+            _ => return,
+        };
+        let result = self.process(
+            usize::MAX,
+            code,
+            frame.peer,
+            &frame.packet,
+            Some((&frame.nas, frame.version, frame.group)),
+        );
+        let _ = frame.reply.send(result.map(|(_, wire)| wire));
+    }
+
+    fn process(
+        &mut self,
+        listener: usize,
+        expected: Code,
+        peer: SocketAddr,
+        wire: &[u8],
+        tls: Option<(&str, &str, &str)>,
+    ) -> Option<(i64, Vec<u8>)> {
         let family = if peer.is_ipv4() { 4 } else { 6 };
-        let Some((nas, secret)) = self.config.lookup(peer.ip()) else {
-            eprintln!(
-                "{}",
-                json!({"event":"drop","reason":"unknown_source","family":family})
-            );
-            return None;
+        let mut hash = Sha256::new();
+        let (nas, secret, digest_key, transport) = if let Some((nas, version, group)) = tls {
+            let mode = &self.config.radsec.as_ref()?.post_quantum;
+            hash.update(version);
+            hash.update([0]);
+            hash.update(group);
+            hash.update([0]);
+            // RFC 6614's wire value is public. Keep using the private NAS
+            // key for persistent session tokens, including across transports.
+            (
+                nas,
+                b"radsec".as_slice(),
+                self.config.nas_secret(nas)?,
+                Transport::RadSec {
+                    version,
+                    group,
+                    mode,
+                },
+            )
+        } else {
+            let Some((nas, secret)) = self.config.lookup(peer.ip()) else {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"unknown_source","family":family})
+                );
+                return None;
+            };
+            let Some(secret) = secret else {
+                eprintln!(
+                    "{}",
+                    json!({"event":"drop","reason":"disabled","family":family,"nas":nas})
+                );
+                return None;
+            };
+            (nas, secret, secret, Transport::Udp)
         };
-        let Some(secret) = secret else {
-            eprintln!(
-                "{}",
-                json!({"event":"drop","reason":"disabled","family":family,"nas":nas})
-            );
-            return None;
-        };
+        hash.update(nas);
+        hash.update([0]);
         // Ignore padding exactly as the codec does. Only verified, committed
         // responses from this immutable startup snapshot ever enter the cache.
         let size = wire
@@ -112,7 +173,10 @@ impl Handler {
         let key = Key {
             listener,
             peer,
-            fingerprint: Sha256::digest(wire.get(..size).unwrap_or(wire)).into(),
+            fingerprint: hash
+                .chain_update(wire.get(..size).unwrap_or(wire))
+                .finalize()
+                .into(),
         };
         let now = Instant::now();
         self.cache.expire(now);
@@ -156,7 +220,14 @@ impl Handler {
         if req.has_eap()
             && let Some(engine) = &mut self.eap
         {
-            let response = match engine.handle(nas, family, wire[1], &req, secret, &mut self.db) {
+            let response = match engine.handle(
+                (nas, family),
+                transport,
+                wire[1],
+                &req,
+                secret,
+                &mut self.db,
+            ) {
                 Ok(reply) => reply,
                 Err(reason) => {
                     eprintln!(
@@ -187,7 +258,7 @@ impl Handler {
             }
         };
         let session_token = response.session_id.map(|session| {
-            let mut tag = Hmac::<Sha256>::new_from_slice(secret).expect("valid HMAC key");
+            let mut tag = Hmac::<Sha256>::new_from_slice(digest_key).expect("valid HMAC key");
             tag.update(b"radix/session/v1\0");
             tag.update(nas.as_bytes());
             tag.update(&[0]);
@@ -203,7 +274,19 @@ impl Handler {
             session_token,
             framed_count: response.framed_count,
         };
-        let Ok(id) = self.db.record(&trace) else {
+        let result = if expected == Code::AccountingRequest {
+            self.db.record_accounting_over(
+                &trace,
+                &Accounting {
+                    grant_id: req.grant_id,
+                    addresses: &req.addresses,
+                },
+                transport,
+            )
+        } else {
+            self.db.record_over(&trace, transport)
+        };
+        let Ok(id) = result else {
             eprintln!(
                 "{}",
                 json!({"event":"drop","reason":"storage","family":family,"nas":nas})
@@ -231,10 +314,66 @@ fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+pub(crate) fn radsec_transport(config: &Config) -> Result<Option<radsec::Transport>, &'static str> {
+    config
+        .radsec
+        .as_ref()
+        .map(|opts| radsec::Transport::new(opts, config.radsec_pins.clone()))
+        .transpose()
+}
+
+fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    TcpListener::from_std(sock.into())
+}
+
+async fn accept_radsec(
+    listener: TcpListener,
+    transport: Arc<radsec::Transport>,
+    slots: Arc<Semaphore>,
+    tx: mpsc::Sender<radsec::Frame>,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let transport = transport.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Err(reason) = transport.serve(stream, peer, tx).await {
+                eprintln!("{}", json!({"event":"radsec_closed","reason":reason}));
+            }
+        });
+    }
+}
+
 pub fn run(path: &Path) -> Result<(), &'static str> {
     let config = Config::load(path)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
         .map_err(|_| "runtime unavailable")?
         .block_on(serve(config))
@@ -267,10 +406,31 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             })?,code));
         }
     }
+    let mut listeners = JoinSet::new();
+    let (tx, mut frames) = mpsc::channel(64);
+    if let Some(transport) = radsec_transport(&config)? {
+        let transport = Arc::new(transport);
+        let slots = Arc::new(Semaphore::new(64));
+        for &addr in &config.radsec.as_ref().unwrap().bind {
+            let listener = listen(addr).map_err(|err| {
+                eprintln!(
+                    "{}",
+                    json!({"event":"bind_failed","listener":addr,"error":err.kind().to_string()})
+                );
+                "required listener unavailable"
+            })?;
+            listeners.spawn(accept_radsec(
+                listener,
+                transport.clone(),
+                slots.clone(),
+                tx.clone(),
+            ));
+        }
+    }
     let mut handler = Handler::new(config)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
+        json!({"event":"ready","radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
     let mut cursor = 0;
     let mut buf = [0; 65535];
@@ -287,8 +447,9 @@ async fn serve(config: Config) -> Result<(), &'static str> {
             Poll::Pending
         });
         let (i, peer, n) = tokio::select! {
-            biased;
             _=&mut shutdown=>break,
+            _=listeners.join_next(), if !listeners.is_empty()=>return Err("RadSec listener failed"),
+            Some(frame)=frames.recv()=>{handler.frame(frame);continue;},
             result=next=>result.map_err(|_|"UDP receive failed")?,
         };
         cursor = (i + 1) % sockets.len();

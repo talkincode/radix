@@ -37,3 +37,7 @@ jobs:
         run: python3 tests/m1.py target/debug/radix-server
       - name: M1 Linux supplicant and MPPE key agreement (IPv4)
         run: python3 tests/eapol.py target/debug/radix-server
+      - name: M2 VLAN and session ownership over UDP (IPv4, IPv6, dual stack)
+        run: python3 tests/m2.py target/debug/radix-server
+      - name: M2 RadSec over mutual TLS (IPv4, IPv6, dual stack)
+        run: python3 tests/radsec.py target/debug/radix-server

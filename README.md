@@ -4,14 +4,14 @@
 
 **Self-hosted network access control, built in Rust.** Radix aims to let network administrators enroll a device, grant it access to a VLAN through 802.1X, and revoke that access without interrupting other devices. The first hardware target is a wired MikroTik RouterOS v7 network.
 
-> **Isolated labs only.** The default configuration rejects authentication. With explicit EAP-TLS configuration and a registered test certificate, Radix can issue an `Access-Accept`. Linux supplicant and hardware validation are pending. Keep production ports on your existing service.
+> **Isolated labs only.** The default configuration rejects authentication. With explicit EAP-TLS configuration and a registered test certificate, Radix can issue an `Access-Accept`. RouterOS VLAN enforcement and endpoint connectivity remain unverified. Keep production ports on your existing service.
 
 ## What you can try today
 
-- Run one RADIUS/UDP server on IPv4, IPv6 or both. Register multiple source addresses for one network access server (NAS).
+- Run RADIUS/UDP, opt in to RadSec or use both over IPv4, IPv6 or dual stack. Register multiple UDP sources or pin a client certificate per network access server (NAS).
 - Verify packet integrity, replay a cached response on retransmission and inspect redacted decisions in SQLite.
 - [Test certificate authentication](docs/getting-started.md#test-eap-tls) with TLS 1.2, TLS 1.3 and optional hybrid key exchange. Compare two clients sharing an anonymous outer identity.
-- Receive an `Accounting-Response` after the server commits an observation. No live session is created.
+- Return a policy VLAN and an opaque grant reference in `Class`. Follow the session through accounting Start, Interim-Update and Stop when the NAS echoes that reference.
 
 ## Try it locally
 
@@ -33,6 +33,7 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Understand packet handling and reproduce the tests | [M0 behavior and verification](docs/m0.md) |
 | Review trust boundaries and identity | [Architecture](docs/architecture.md) · [IPv6 and dual stack](docs/ipv6.md) |
 | Check EAP-TLS behavior and limits | [M1 verification](docs/m1.md) · [Post-quantum migration](docs/post-quantum.md) |
+| Test RadSec, VLAN assignment and accounting | [M2 verification](docs/m2.md) |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 
@@ -40,7 +41,7 @@ English is the authoritative documentation language. The [Chinese guides](README
 
 ## Protocols and RouterOS manuals
 
-These references cover M0 and planned features. Check the [acceptance matrix](docs/roadmap.md#acceptance-matrix) for implementation and hardware test results.
+These references cover current and planned features. Check the [acceptance matrix](docs/roadmap.md#acceptance-matrix) for implementation and hardware test results.
 
 | Topic | Official references |
 | --- | --- |

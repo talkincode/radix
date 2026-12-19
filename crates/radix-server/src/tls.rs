@@ -1,4 +1,4 @@
-//! Mutual TLS for EAP. Each exchange gets a fresh rustls connection.
+//! Mutual TLS for EAP and RadSec. Each exchange gets a fresh rustls connection.
 use rustls::{
     CertificateError, Error, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     crypto::aws_lc_rs::{default_provider, kx_group},
@@ -46,7 +46,7 @@ pub(crate) struct Session {
 }
 
 #[derive(Clone, Copy)]
-struct Window {
+pub(crate) struct Window {
     start: u64,
     end: u64,
 }
@@ -59,6 +59,16 @@ impl Window {
         }
     }
 
+    /// Bound a reused connection by both chains after rustls authenticates the peer.
+    pub(crate) fn with_client(self, chain: &[CertificateDer<'_>]) -> Result<Self> {
+        let (leaf, rest) = chain.split_first().ok_or("radsec_missing_certificate")?;
+        let cert = parse(leaf)?;
+        check_leaf(&cert, true)?;
+        let validity = self.intersect(Self::from_cert(&cert)).with_chain(rest)?;
+        validity.check()?;
+        Ok(validity)
+    }
+
     fn intersect(self, other: Self) -> Self {
         Self {
             start: self.start.max(other.start),
@@ -66,7 +76,14 @@ impl Window {
         }
     }
 
-    fn check(self) -> Result<()> {
+    fn with_chain(mut self, chain: &[CertificateDer<'_>]) -> Result<Self> {
+        for der in chain {
+            self = self.intersect(Self::from_cert(&parse(der)?));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn check(self) -> Result<()> {
         let now = UnixTime::now().as_secs();
         if now < self.start {
             Err("reject_not_yet_valid")
@@ -116,6 +133,14 @@ fn check_leaf(cert: &TbsCertificate, client: bool) -> Result<()> {
 }
 
 impl Server {
+    pub(crate) fn config(&self) -> Arc<ServerConfig> {
+        self.config.clone()
+    }
+
+    pub(crate) fn validity(&self) -> Window {
+        self.issuer.validity
+    }
+
     pub fn load(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
         let mut provider = default_provider();
         // Pin the allowlist so provider default changes cannot broaden the policy.
@@ -147,7 +172,10 @@ impl Server {
         let leaf = parse(chain.first().ok_or("tls_server_certificate_missing")?)
             .map_err(|_| "tls_server_certificate_invalid")?;
         check_leaf(&leaf, false).map_err(|_| "tls_server_certificate_purpose")?;
-        let validity = Window::from_cert(&anchor).intersect(Window::from_cert(&leaf));
+        let validity = Window::from_cert(&anchor)
+            .intersect(Window::from_cert(&leaf))
+            .with_chain(&chain[1..])
+            .map_err(|_| "tls_server_certificate_invalid")?;
         validity.check().map_err(|_| "tls_certificate_validity")?;
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).map_err(|_| "tls_ca_invalid")?;

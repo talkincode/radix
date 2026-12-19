@@ -138,6 +138,7 @@ fn lab_store() -> Store {
     let mut db = setup();
     migrate_v1(&mut db).unwrap();
     migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
     db.execute_batch(
         "INSERT INTO certificates VALUES
            ('a','issuer-a',x'01','u','d',0,unixepoch()+3600),
@@ -166,6 +167,106 @@ fn eap_trace() -> EapTrace<'static> {
         tls_group: Some("X25519MLKEM768"),
         mode: "preferred",
     }
+}
+
+#[test]
+fn radsec_and_eap_evidence_stay_separate_and_commit_with_their_decisions() -> Result<()> {
+    let mut store = lab_store();
+    let eap = eap_trace();
+    let peer = identity();
+    let policy = store.policy_snapshot(&peer)?.unwrap();
+    let radsec = Transport::RadSec {
+        version: "TLS1.2",
+        group: "X25519",
+        mode: "disabled",
+    };
+    let missing_group = Transport::RadSec {
+        version: "TLS1.2",
+        group: "",
+        mode: "disabled",
+    };
+
+    let challenge = store.eap_trace_over(&eap, "challenge", radsec)?;
+    let reject = store.eap_trace_over(&eap, "reject_unregistered", radsec)?;
+    assert!(
+        store
+            .admit_checked_over(&eap, &peer, "fresh", policy, missing_group)
+            .is_err()
+    );
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM grants WHERE id='fresh'")?
+            .exists([])?
+    );
+    let accept = store
+        .admit_checked_over(&eap, &peer, "fresh", policy, radsec)?
+        .unwrap();
+    let trace = Trace {
+        nas_id: "n",
+        family: 6,
+        identifier: 7,
+        eap: false,
+        status: Some(1),
+        session_token: Some([7; 32]),
+        framed_count: 0,
+    };
+    let start = Accounting {
+        grant_id: Some("fresh"),
+        addresses: &[],
+    };
+    assert!(
+        store
+            .record_accounting_over(&trace, &start, missing_group)
+            .is_err()
+    );
+    assert!(
+        !store
+            .0
+            .prepare("SELECT 1 FROM online_sessions WHERE grant_id='fresh'")?
+            .exists([])?
+    );
+    let accounting = store.record_accounting_over(&trace, &start, radsec)?;
+    let unsupported = Trace {
+        status: None,
+        session_token: None,
+        ..trace
+    };
+    let baseline = store.record_over(&unsupported, radsec)?;
+    let udp = store.record(&unsupported)?;
+
+    for id in [challenge, reject, accept, accounting, baseline] {
+        assert!(
+            store
+                .0
+                .prepare(
+                    "SELECT 1 FROM auth_traces WHERE id=?1 AND transport='radsec'
+             AND transport_tls_version='TLS1.2' AND transport_tls_group='X25519'
+             AND transport_mode='disabled'
+             AND ((eap=1 AND tls_version='1.3' AND tls_group='X25519MLKEM768' AND mode='preferred')
+               OR (eap=0 AND tls_version IS NULL AND tls_group IS NULL AND mode IS NULL))",
+                )?
+                .exists([id])?
+        );
+    }
+    assert!(store.0.prepare(
+        "SELECT 1 FROM auth_traces WHERE id=?1 AND transport='udp'
+          AND transport_tls_version IS NULL AND transport_tls_group IS NULL AND transport_mode IS NULL",
+    )?.exists([udp])?);
+    assert_eq!(
+        store
+            .0
+            .query_row("SELECT count(*) FROM auth_traces", [], |row| row
+                .get::<_, usize>(0))?,
+        6
+    );
+    assert!(
+        store
+            .0
+            .prepare("SELECT 1 FROM online_sessions WHERE grant_id='fresh'")?
+            .exists([])?
+    );
+    Ok(())
 }
 
 #[test]

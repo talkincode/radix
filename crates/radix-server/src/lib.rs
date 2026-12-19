@@ -2,6 +2,7 @@
 mod config;
 mod eap;
 mod fragments;
+mod radsec;
 mod service;
 mod tls;
 use radix_policy::{Credential, Deny, Enrollment, authorize};

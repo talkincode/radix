@@ -53,3 +53,17 @@ python3 tests/eapol.py target/debug/radix-server
 ```
 
 设备 A 应通过认证，设备 B 应被拒绝。如果链接的 OpenSSL 不支持 `X25519MLKEM768`，第一项测试会报告缺口。在支持该组的环境中，可加 `--require-hybrid` 强制验证。无套接字测试和证据范围见 [M1 验证说明](../m1.md)。
+
+## 验证 VLAN 分配、计费和 RadSec
+
+使用上面的 Linux 实验依赖，确保 IPv4 和 IPv6 回环均可用，UDP 18120–18121 和 TCP 18208 端口空闲。每个脚本单独创建设备登记记录。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/m2.py target/debug/radix-server
+python3 tests/radsec.py target/debug/radix-server
+```
+
+UDP 实验检查 VLAN 10 和 20、地址轮换、迟到的计费报文和写入失败后的恢复。RadSec 实验中，A 是已绑定证书的 NAS，B 是已登记的终端。A 尝试以终端身份认证时必须被拒绝。实验还会检查服务器身份校验，以及同一 TLS 连接上的计费收发。
+
+验证 RadSec 混合密钥交换时，使用链接 OpenSSL 3.5 或更高版本的 Python，并在最后一条命令加上 `--require-hybrid`。旧版本默认报告验证缺口。证据范围见 [M2 验证说明](../m2.md)。RouterOS 实际执行效果和终端流量仍需实机验证。

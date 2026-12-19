@@ -74,6 +74,10 @@ fn verify(packet: &Packet<'_>, bytes: &[u8], secret: &[u8]) -> Result<(), DropRe
 pub struct VerifiedRequest<'a> {
     pub eap: Vec<u8>,
     pub state: Option<&'a [u8]>,
+    /// Exactly one canonical Radix Class value can refer to a grant. The
+    /// storage layer must still confirm the NAS and current session binding.
+    pub grant_id: Option<&'a str>,
+    pub addresses: Vec<(std::net::IpAddr, u8)>,
     identifier: u8,
     authenticator: [u8; 16],
     proxies: Vec<Attribute<'a>>,
@@ -83,7 +87,6 @@ pub struct VerifiedRequest<'a> {
     tls_response: bool,
     status: Option<u32>,
     session_id: Option<&'a [u8]>,
-    framed_count: usize,
 }
 
 /// Authenticate the request and join consecutive EAP-Message attributes.
@@ -111,7 +114,8 @@ pub fn verify_request<'a>(
     let mut status = None;
     let mut session_id = None;
     let mut nas = false;
-    let mut framed_count = 0;
+    let mut addresses = Vec::new();
+    let mut classes = Vec::new();
     let mut eap = vec![];
     let mut chunks = 0;
     let mut last_eap = false;
@@ -123,7 +127,11 @@ pub fn verify_request<'a>(
         for f in dictionary::parse(a).ok_or(Attributes)? {
             match f {
                 Field::NasAddress(_) | Field::NasIdentifier(_) => nas = true,
-                Field::FramedAddress(_) | Field::FramedPrefix(..) => framed_count += 1,
+                Field::FramedAddress(ip) => {
+                    addresses.push((ip, if ip.is_ipv4() { 32 } else { 128 }))
+                }
+                Field::FramedPrefix(ip, len) => addresses.push((ip.into(), len)),
+                Field::Class(value) if acct => classes.push(value),
                 Field::ProxyState(_) => proxies.push(a),
                 Field::UserName(v) => {
                     if username.replace(v).is_some() {
@@ -167,7 +175,20 @@ pub fn verify_request<'a>(
     if !eap.is_empty() && !valid_eap(&eap, 2) {
         return Err(Attributes);
     }
+    let grant_id = match classes.as_slice() {
+        [value]
+            if value.len() == 32
+                && value
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) =>
+        {
+            std::str::from_utf8(value).ok()
+        }
+        _ => None,
+    };
     Ok(VerifiedRequest {
+        grant_id,
+        addresses,
         identifier: packet.identifier,
         authenticator: packet.authenticator,
         proxies,
@@ -175,7 +196,6 @@ pub fn verify_request<'a>(
         username,
         status,
         session_id,
-        framed_count,
         has_eap: chunks > 0,
         response_id: eap.get(1).copied(),
         tls_response: eap.len() >= 6 && eap[4] == 13 && state.is_some(),
@@ -240,6 +260,35 @@ impl VerifiedRequest<'_> {
         msk: &[u8; 64],
         salt: [u8; 4],
     ) -> Result<Vec<u8>, DropReason> {
+        self.sign_accept(secret, eap_id, grant_id, msk, salt, None)
+    }
+
+    /// As [Self::accept], with the single VLAN authorized by the grant.
+    /// Supply the VLAN from the same policy snapshot as the committed grant.
+    pub fn accept_with_vlan(
+        &self,
+        secret: &[u8],
+        eap_id: u8,
+        grant_id: &str,
+        msk: &[u8; 64],
+        salt: [u8; 4],
+        vlan: u16,
+    ) -> Result<Vec<u8>, DropReason> {
+        if !(1..=4094).contains(&vlan) {
+            return Err(DropReason::Attributes);
+        }
+        self.sign_accept(secret, eap_id, grant_id, msk, salt, Some(vlan))
+    }
+
+    fn sign_accept(
+        &self,
+        secret: &[u8],
+        eap_id: u8,
+        grant_id: &str,
+        msk: &[u8; 64],
+        salt: [u8; 4],
+        vlan: Option<u16>,
+    ) -> Result<Vec<u8>, DropReason> {
         if !self.tls_response
             || self.response_id != Some(eap_id)
             || !(1..=253).contains(&grant_id.len())
@@ -263,6 +312,25 @@ impl VerifiedRequest<'_> {
         ];
         if let Some(value) = self.username {
             attrs.push(Attribute { kind: 1, value });
+        }
+        // RFC 3580 §3.31. A single tunnel uses Tag 0. The VLAN ID is a
+        // decimal string while the type and medium are 24-bit integers.
+        let group = vlan.map(|id| format!("\0{id}"));
+        if let Some(group) = &group {
+            attrs.extend([
+                Attribute {
+                    kind: dictionary::TUNNEL_TYPE,
+                    value: &[0, 0, 0, 13], // VLAN
+                },
+                Attribute {
+                    kind: dictionary::TUNNEL_MEDIUM_TYPE,
+                    value: &[0, 0, 0, 6], // IEEE 802
+                },
+                Attribute {
+                    kind: dictionary::TUNNEL_PRIVATE_GROUP_ID,
+                    value: group.as_bytes(),
+                },
+            ]);
         }
         self.sign(secret, Code::AccessAccept, &attrs, &[3, eap_id, 0, 4])
     }
@@ -326,7 +394,7 @@ pub fn process<'a>(
 impl<'a> VerifiedRequest<'a> {
     /// Sign the default rejection or accounting acknowledgment after verification.
     /// Callers still need to persist the observation before sending this reply.
-    pub fn baseline_response(self, secret: &[u8]) -> Result<Response<'a>, DropReason> {
+    pub fn baseline_response(&self, secret: &[u8]) -> Result<Response<'a>, DropReason> {
         let wire = if self.status.is_some() {
             self.sign(secret, Code::AccountingResponse, &[], &[])?
         } else {
@@ -336,7 +404,7 @@ impl<'a> VerifiedRequest<'a> {
             wire,
             status: self.status,
             session_id: self.session_id,
-            framed_count: self.framed_count,
+            framed_count: self.addresses.len(),
             eap: self.has_eap,
         })
     }

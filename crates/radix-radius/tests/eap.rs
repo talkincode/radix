@@ -81,6 +81,59 @@ fn signed_accept_carries_class_success_and_two_distinct_mppe_salts() {
 }
 
 #[test]
+fn signed_vlan_matches_untagged_tunnel_vectors() {
+    let wire = hex(ACK);
+    let req = verify_request(&wire, Code::AccessRequest, KEY).unwrap();
+    let msk = std::array::from_fn(|i| i as u8);
+    let baseline = req.accept(KEY, 8, "opaque", &msk, [0; 4]).unwrap();
+    for (vlan, header, tunnel) in [
+        (
+            1,
+            "022a00c6613aa98146ca840d8d47f8bd239d3ffe501260e56ee871b252f5adc8c54ba90420a2",
+            "40060000000d41060000000651040031",
+        ),
+        (
+            10,
+            "022a00c75fbdf98f9463fb4abb3d106049e6ec985012f737e2bc44ebe49bfa8459536ca941de",
+            "40060000000d4106000000065105003130",
+        ),
+        (
+            20,
+            "022a00c767c789cda6a20b437f786e62e81d442f5012f7230bcca8435c2ca2ba9b0240538d20",
+            "40060000000d4106000000065105003230",
+        ),
+        (
+            4094,
+            "022a00c971bdedf341e35e6d515455fb4a42bb8750125fccfa3d296f9b8b87643f8b32e12f85",
+            "40060000000d41060000000651070034303934",
+        ),
+    ] {
+        let accept = req
+            .accept_with_vlan(KEY, 8, "opaque", &msk, [0; 4], vlan)
+            .unwrap();
+        // Keep Class, MPPE, User-Name and EAP-Success unchanged. Both
+        // authenticators must cover the three added tunnel attributes.
+        let mut expected = hex(header);
+        expected.extend_from_slice(&baseline[38..baseline.len() - 6]);
+        expected.extend(hex(tunnel));
+        expected.extend_from_slice(&baseline[baseline.len() - 6..]);
+        assert_eq!(accept, expected);
+    }
+    for invalid in [0, 4095, u16::MAX] {
+        assert_eq!(
+            req.accept_with_vlan(KEY, 8, "opaque", &msk, [0; 4], invalid),
+            Err(DropReason::Attributes)
+        );
+    }
+    let wire = hex(IDENTITY);
+    let identity = verify_request(&wire, Code::AccessRequest, KEY).unwrap();
+    assert_eq!(
+        identity.accept_with_vlan(KEY, 7, "opaque", &msk, [0; 4], 10),
+        Err(DropReason::Attributes)
+    );
+}
+
+#[test]
 fn eap_message_chunks_obey_attribute_and_packet_limits() {
     let wire = hex(ACK);
     let req = verify_request(&wire, Code::AccessRequest, KEY).unwrap();
@@ -118,6 +171,42 @@ fn signed(extra: &[u8]) -> Vec<u8> {
     mac.update(&wire);
     wire[22..38].copy_from_slice(&mac.finalize().into_bytes());
     wire
+}
+
+#[test]
+fn requested_tunnel_never_overrides_the_grant_or_leaks_into_a_denial() {
+    let wire = signed(&hex(
+        "40060000000d4106000000065105003230180773746174654f08020800060d00",
+    ));
+    let req = verify_request(&wire, Code::AccessRequest, KEY).unwrap();
+    let accept = req
+        .accept_with_vlan(KEY, 8, "opaque", &[0; 64], [0; 4], 10)
+        .unwrap();
+    let reject = req.reject(KEY).unwrap();
+    let challenge = req
+        .challenge(KEY, b"new-state", &[1, 9, 0, 6, 13, 0])
+        .unwrap();
+    for wire in [&accept, &reject, &challenge] {
+        let packet = Packet::decode(wire).unwrap();
+        let tunnel: Vec<_> = packet
+            .attributes
+            .iter()
+            .filter(|a| matches!(a.kind, 64 | 65 | 81))
+            .map(|a| (a.kind, a.value))
+            .collect();
+        if packet.code == Code::AccessAccept {
+            assert_eq!(
+                tunnel,
+                [
+                    (64, &[0, 0, 0, 13][..]),
+                    (65, &[0, 0, 0, 6][..]),
+                    (81, &b"\x0010"[..])
+                ]
+            );
+        } else {
+            assert!(tunnel.is_empty());
+        }
+    }
 }
 
 #[test]

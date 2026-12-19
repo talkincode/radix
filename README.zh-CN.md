@@ -4,14 +4,14 @@
 
 Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设备凭证书接入有线或无线网络，按策略进入指定 VLAN，管理员可以单独撤销一台设备的访问权限。首个实机目标是 MikroTik RouterOS v7 有线接入。
 
-> **仅供隔离实验。** 默认配置拒绝认证。显式启用 EAP-TLS 并登记测试证书后，Radix 可签发 `Access-Accept`。Linux 终端和实机验证仍待完成。请保留现有生产认证服务。
+> **仅供隔离实验。** 默认配置拒绝认证。显式启用 EAP-TLS 并登记测试证书后，Radix 可签发 `Access-Accept`。RouterOS 实际 VLAN 分配与终端连通性尚未验证。请保留现有生产认证服务。
 
 ## 现在能验证什么
 
-- 在 IPv4、IPv6 或双栈上运行 RADIUS/UDP，为同一网络接入服务器（NAS）登记多个来源地址。
+- 在 IPv4、IPv6 或双栈上运行 RADIUS/UDP，也可单独或同时启用 RadSec。每台网络接入服务器（NAS）可登记多个 UDP 源地址或绑定客户端证书。
 - 校验报文完整性，重传时复用响应，在 SQLite 里查看脱敏决策记录。
 - 用两台外层匿名身份相同的客户端[验证证书认证](docs/zh-CN/getting-started.md#验证-eap-tls)，覆盖 TLS 1.2、TLS 1.3 和可选的混合密钥交换。
-- 计费观测落库后返回 `Accounting-Response`。此阶段不会据此建立在线会话。
+- 按策略返回 VLAN，并在 `Class` 中携带不透明的授权标识。NAS 原样回传该标识时，可通过计费报文 Start、Interim-Update 和 Stop 跟踪会话。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
 
@@ -30,11 +30,12 @@ cargo run --locked --bin radix-server -- --self-check
 - [M0 行为与验收](docs/m0.md) · [路线图与验收矩阵](docs/roadmap.md#acceptance-matrix)
 - [系统架构](docs/architecture.md) · [IPv6 与双栈](docs/ipv6.md) · [RouterOS 试点](docs/routeros.md)
 - [M1 验证与限制](docs/m1.md) · [后量子迁移计划](docs/post-quantum.md)
+- [M2 验证：RadSec、VLAN 分配与计费](docs/m2.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 协议规范与 RouterOS 手册
 
-以下资料涵盖 M0 和规划中的功能。实现进度和实机验证结果请查阅[验收矩阵](docs/roadmap.md#acceptance-matrix)。
+以下资料涵盖已实现和规划中的功能。实现进度和实机验证结果请查阅[验收矩阵](docs/roadmap.md#acceptance-matrix)。
 
 | 主题 | 官方资料 |
 | --- | --- |

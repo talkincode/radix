@@ -1,6 +1,6 @@
 """M1 loopback acceptance using independent RADIUS framing and an OpenSSL peer."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
 import os
@@ -125,7 +125,7 @@ def verify(request_packet, reply):
         assert code in (2, 3)
         assert eap == bytes([3 if code == 2 else 4, request_packet[1] ^ 128, 0, 4])
     if code != 2:
-        assert 25 not in attrs and 26 not in attrs
+        assert not {25, 26, 64, 65, 81}.intersection(attrs)
     return code, attrs, eap
 
 
@@ -205,15 +205,20 @@ class Fragments:
 
 def authenticate(root, db, ip, version, *, cert="a", outer=b"anonymous", groups=CLASSICAL,
                  expected="accept", mode="preferred", revoke=False, write_failure=False,
-                 disable_before_ack=False):
+                 disable_before_ack=False, expected_vlan=10, change_before_ack=False,
+                 invalidate_replay=False, send_fn=None):
     before = count(db)
-    with transport(ip) as send, peer(root, version, groups, cert) as tls:
+    channel = transport(ip) if send_fn is None else nullcontext(send_fn)
+    with channel as send, peer(root, version, groups, cert) as tls:
         packet = request(254, b"\x01" + outer, None, outer)
         fragments = Fragments(tls)
         for _ in range(100):
             if tls.msk and disable_before_ack:
                 with db:
                     db.execute("UPDATE users SET status='disabled' WHERE id='a'")
+            if tls.msk and change_before_ack:
+                with db:
+                    db.execute("UPDATE device_policies SET vlan_id=20, policy_version=2 WHERE device_id='a'")
             if tls.msk and write_failure:
                 with db:
                     db.execute("""CREATE TRIGGER inject_failure BEFORE INSERT ON grants
@@ -254,8 +259,17 @@ def authenticate(root, db, ip, version, *, cert="a", outer=b"anonymous", groups=
                             ON g.trace_id = CAST(t.id AS TEXT) WHERE g.id=?""",
                          (attrs[25][0].decode(),)).fetchone()
         group = tls.group.upper()
-        assert row == ("a", 10, 6 if ip == lab.V6 else 4, "accept", version, group, mode), row
+        assert attrs[64] == [struct.pack("!I", 13)]
+        assert attrs[65] == [struct.pack("!I", 6)]
+        assert attrs[81] == [bytes([0]) + str(expected_vlan).encode("ascii")]
+        assert row == (cert, expected_vlan, 6 if ip == lab.V6 else 4, "accept", version, group, mode), row
         assert group == (HYBRID if HYBRID in groups and mode != "disabled" else "X25519")
+        if invalidate_replay:
+            with db:
+                db.execute("UPDATE device_policies SET vlan_id=10, policy_version=3 WHERE device_id='a'")
+            stale = send(packet)
+            assert stale is None or verify(packet, stale)[0] == 3
+            assert count(db) == before + 1
         if revoke:
             with db:
                 db.execute("""INSERT INTO certificate_revocations
@@ -263,6 +277,7 @@ def authenticate(root, db, ip, version, *, cert="a", outer=b"anonymous", groups=
             stale = send(packet)
             assert stale is None or verify(packet, stale)[0] == 3
             assert count(db) == before + 1
+        return attrs[25][0]
 
 
 def timeout_case(root, db, ip, version):

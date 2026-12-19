@@ -1,6 +1,6 @@
 # IPv6 and dual-stack design
 
-The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 handler tests](m1.md#evidence-and-gaps) use synthetic source addresses. M1 UDP and full device acceptance are pending.
+The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. [M1 Linux CI](m1.md#evidence-and-gaps) passed EAP-TLS over UDP on all three stacks. [M2](m2.md#evidence-and-gaps) covers session ownership and RadSec using synthetic addresses. Full device acceptance remains open.
 
 Test authentication transport and endpoint access independently. A switch can forward EAP over IPv4 while the admitted device reaches services over IPv6. That verifies IPv6 application traffic. RADIUS over IPv6 still needs its own test.
 
@@ -35,7 +35,7 @@ Test authentication transport and endpoint access independently. A switch can fo
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.
 
 - Run each single-stack configuration. On dual stack, explicitly force both families. Automatic route selection proves only the path it chose.
-- During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Verify live ownership starting in M2.
+- During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Compare the [session tests](../tests/m2.py) with the actual NAS session.
 - Before revocation verify A and B can reach their authorized resources over both families. After commit, require A to fail full reauthentication. Independently check NAS state, existing connections and fresh requests over both families. B must remain usable.
 - Any forbidden access on either family fails isolation or enforcement. Mark missing observations unknown. An acknowledgment or a single timeout cannot establish loss of traffic.
 

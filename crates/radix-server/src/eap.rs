@@ -5,7 +5,7 @@ use crate::{
     tls,
 };
 use radix_radius::VerifiedRequest;
-use radix_store::{EapTrace, Identity, Store};
+use radix_store::{EapTrace, Identity, PolicySnapshot, Store, Transport};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -41,6 +41,7 @@ pub struct Engine {
 
 struct Exchange {
     nas: String,
+    radsec: bool,
     started: Instant,
     expected: u8,
     rounds: usize,
@@ -52,7 +53,7 @@ struct Exchange {
 enum Phase {
     Identity,
     Handshake,
-    FinalAck(tls::Peer),
+    FinalAck(tls::Peer, PolicySnapshot),
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -103,20 +104,21 @@ impl Exchange {
         let input = self.fragments.receive(&eap[5..])?;
         let payload = match input {
             Input::Ack if self.fragments.pending() => self.fragments.next()?,
-            Input::Ack if matches!(self.phase, Phase::FinalAck(_)) => return Ok(None),
-            _ if matches!(self.phase, Phase::FinalAck(_)) => return Err("reject_final_ack"),
+            Input::Ack if matches!(self.phase, Phase::FinalAck(..)) => return Ok(None),
+            _ if matches!(self.phase, Phase::FinalAck(..)) => return Err("reject_final_ack"),
             Input::Ack => return Err("reject_unexpected_ack"),
             Input::More => vec![0],
             Input::Complete(bytes) => {
                 let mut output = self.tls.receive(&bytes)?;
                 if self.tls.ready() {
                     let peer = self.tls.identity()?;
-                    db.check_identity(&identity(&peer))
+                    let policy = db
+                        .policy_snapshot(&identity(&peer))
                         .map_err(|_| "storage")??;
                     if self.tls.is_tls13() {
                         output.extend(self.tls.protected_success()?);
                     }
-                    self.phase = Phase::FinalAck(peer);
+                    self.phase = Phase::FinalAck(peer, policy);
                 }
                 self.fragments.send(output)?
             }
@@ -130,8 +132,9 @@ impl Exchange {
         secret: &[u8],
         db: &mut Store,
         t: &EapTrace<'_>,
+        transport: Transport<'_>,
     ) -> Result<Reply> {
-        let Phase::FinalAck(peer) = &self.phase else {
+        let Phase::FinalAck(peer, policy) = &self.phase else {
             return Err("reject_tls_state");
         };
         if !self.tls.valid_now() {
@@ -142,10 +145,10 @@ impl Exchange {
         // Sign before committing so a size error cannot leave a grant. On
         // commit failure the response must reach neither the wire nor cache.
         let wire = req
-            .accept(secret, self.expected, &grant, &msk, random()?)
+            .accept_with_vlan(secret, self.expected, &grant, &msk, random()?, policy.vlan)
             .map_err(|_| "response")?;
         let trace_id = db
-            .admit(t, &identity(peer), &grant)
+            .admit_checked_over(t, &identity(peer), &grant, *policy, transport)
             .map_err(|_| "storage")??;
         Ok(Reply {
             trace_id,
@@ -184,11 +187,14 @@ impl Engine {
         self.live.contains_key(state)
     }
 
-    fn take(&mut self, nas: &str, req: &VerifiedRequest<'_>) -> Result<Exchange> {
+    fn take(&mut self, nas: &str, radsec: bool, req: &VerifiedRequest<'_>) -> Result<Exchange> {
         if let Some(raw) = req.state {
             let state: &State = raw.try_into().map_err(|_| "reject_state")?;
             let current = self.live.get(state).ok_or("reject_state")?;
-            if current.nas != nas || req.eap.get(1) != Some(&current.expected) {
+            if current.nas != nas
+                || current.radsec != radsec
+                || req.eap.get(1) != Some(&current.expected)
+            {
                 return Err("reject_state");
             }
             return self.live.remove(state).ok_or("reject_state");
@@ -203,6 +209,7 @@ impl Engine {
         }
         Ok(Exchange {
             nas: nas.to_owned(),
+            radsec,
             started: Instant::now(),
             expected: req.eap.get(1).copied().unwrap_or(0),
             rounds: 0,
@@ -214,14 +221,14 @@ impl Engine {
 
     pub fn handle(
         &mut self,
-        nas: &str,
-        family: u8,
+        (nas, family): (&str, u8),
+        transport: Transport<'_>,
         identifier: u8,
         req: &VerifiedRequest<'_>,
         secret: &[u8],
         db: &mut Store,
     ) -> Result<Reply> {
-        let exchange = self.take(nas, req);
+        let exchange = self.take(nas, matches!(transport, Transport::RadSec { .. }), req);
         let mut t = EapTrace {
             nas_id: nas,
             family,
@@ -243,7 +250,9 @@ impl Engine {
                     let wire = req
                         .challenge(secret, &state, &challenge)
                         .map_err(|_| "response")?;
-                    let trace_id = db.eap_trace(&t, "challenge").map_err(|_| "storage")?;
+                    let trace_id = db
+                        .eap_trace_over(&t, "challenge", transport)
+                        .map_err(|_| "storage")?;
                     self.live.insert(state, ex);
                     Ok(Reply {
                         trace_id,
@@ -252,13 +261,15 @@ impl Engine {
                         replay: Replay::Challenge(state),
                     })
                 }
-                None => ex.finish(req, secret, db, &t),
+                None => ex.finish(req, secret, db, &t, transport),
             }
         });
         match result {
             Err(reason) if reason.starts_with("reject_") => {
                 let wire = req.reject(secret).map_err(|_| "response")?;
-                let trace_id = db.eap_trace(&t, reason).map_err(|_| "storage")?;
+                let trace_id = db
+                    .eap_trace_over(&t, reason, transport)
+                    .map_err(|_| "storage")?;
                 Ok(Reply {
                     trace_id,
                     decision: reason,
