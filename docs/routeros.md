@@ -1,37 +1,39 @@
-# RouterOS 试点手册
+# RouterOS hardware pilot
 
-**状态：待实机验收。** 当前程序仅离线自检。以下内容用于规划测试，禁止据此直接切换生产管理口或业务网。
+**Pending hardware validation.** M0 can exchange signed rejections and accounting packets on UDP. The remaining steps describe a future pilot. Keep production management and access ports unchanged.
 
-## 试验条件
+## Prepare an isolated lab
 
-- 记录型号、RouterOS 版本、交换芯片或 Wi-Fi 驱动、拓扑、上联、管理网络、VLAN 和 DHCP 范围。先备份配置并验证独立管理通道与本地管理员。
-- 外置 Linux 运行测试服务。选择两个隔离的有线接入口。先确认上联 tagged VLAN、管理端口和恢复路径，再在测试桥确认 VLAN filtering。首轮限制 service=dot1x 和 auth-types=dot1x，禁用 MAC 兜底，不混入路由器管理员登录。
-- 单独验证 RadSec 客户端证书、服务端名称和双向信任，按证书映射 NAS。RouterOS 的共享值固定为 radsec。UDP 断线请求端口以实际 NAS 配置为准。按服务、版本分别记录 RadSec 复用和断线结果。
-- 无线单列测试。检查 EAP 计费开关、无线 VLAN 属性与快速漫游缓存，只有服务端收到新认证时才计作完整重认证。
+- Record the model, RouterOS version, switch chip or Wi-Fi driver, topology, uplink, management network, VLANs and DHCP ranges. Back up the configuration and verify an independent management path and local administrator access.
+- Run the test server on a separate Linux host. Select two isolated wired access ports. Verify tagged uplinks, the management port and recovery before checking VLAN filtering on the test bridge. Limit the first trial to `service=dot1x` and `auth-types=dot1x`. Disable MAC fallback and keep router administrator login separate.
+- For the RadSec phase verify client certificates, server name and mutual trust independently. Map each NAS by certificate. RouterOS uses the fixed RadSec value `radsec`. Check the actual NAS port for UDP Disconnect. Record RadSec reuse and disconnect results by service and version.
+- Test wireless separately. Verify EAP accounting settings, wireless VLAN attributes and fast roaming caches. Count full reauthentication only when the server receives a fresh exchange.
 
-## IPv6 与双栈实机检查
+## Address family checks
 
-在隔离环境先跑纯 IPv4 基线，再按[地址族设计](ipv6.md)分别测纯 IPv6 和双栈。记录 NAS 到 Radix 的源地址族与传输、管理和领证入口的地址族、终端所在 VLAN 与业务地址族。确认 RA、SLAAC 或 DHCPv6 的提供方和路由，保证测试流量经过预期路径。
+Start with an IPv4-only baseline. Repeat on IPv6 only and dual stack following the [address family design](ipv6.md). Record the source family and transport from NAS to Radix, management and enrollment families, endpoint VLAN and application traffic family. Identify RA, SLAAC or DHCPv6 providers and check that traffic takes the intended route.
 
-| 场景 | 操作与判断 | 当前证据 |
+| Scenario | Procedure and expected result | Evidence |
 | --- | --- | --- |
-| A08 纯 IPv6 | 在无 IPv4 回退的测试路径上完成 DNS、管理登录和领证。分别使用 RADIUS/UDP 与 RadSec 完成认证、计费和断线测试，按设备能力单列 CoA、Disconnect 与连接复用结果。 | 待验 |
-| A09 双栈隔离 | 核对 A、B 的 VLAN 和地址。分别强制 IPv4、IPv6 访问获准资源与禁止跨网访问的测试资源。应当允许的请求必须成功，禁止的请求必须失败。 | 待验 |
-| A10 地址轮换 | 在同一授权会话下更换 IPv6 临时地址，核对旧地址失效、新地址出现与授权实例。模拟地址复用和迟到 Stop，确认其他会话不受影响。 | 待验 |
-| A11 双栈撤权 | 先建立两种地址族的持续业务流。仅吊销 A 并触发在线处置，分列 NAS 状态、回执、既有连接和新请求。A 的两种业务均须中断且完整重认证被拒，B 的两种业务持续正常。 | 待验 |
+| A08 IPv6 only | Eliminate IPv4 fallback. Exercise DNS, admin login and enrollment. Verify authentication, accounting and disconnection separately over UDP and RadSec. Record CoA, Disconnect and connection reuse by device capability. | Pending |
+| A09 Dual-stack isolation | Check A and B's VLANs and addresses. Force each family to reach authorized services and attempt a prohibited cross-VLAN test resource. Allowed requests succeed and prohibited requests fail. | Pending |
+| A10 Address rotation | Rotate a temporary IPv6 address under one grant. Compare old expiry, new address and grant ID. Replay address reuse and a delayed Stop in the lab. Other sessions remain intact. | Pending |
+| A11 Dual-stack revocation | Establish continuous traffic over both families. Revoke only A and trigger enforcement. Record NAS state, acknowledgment, existing flows and new requests separately. A loses both paths and fails full reauthentication. B keeps both paths. | Pending |
 
-任一地址族仍可越权访问即失败。设备缺少功能或观测记录时，明确标注限制和未覆盖项。保留脱敏证据，不能把未知记为成功。
+Unauthorized access through either family fails the test. Mark unsupported capabilities and missing observations explicitly. Store sanitized evidence and leave unknown results open.
 
-## 记录表
+## Pilot record
 
-每次试验记录构建提交、测试时间、脱敏后的设备代号、NAS 状态与终端探测结果。空白与未观测均保留为未知。
+Record commit, timestamp, anonymized device aliases, NAS state and endpoint observations for each run. Treat blank fields as unknown.
 
-| 步骤 | 核验标准 | 当前证据 |
+| Step | Passing result | Evidence |
 | --- | --- | --- |
-| 领证 | 无业务网权限仍能完成登记。过期邀请被拒 | 待验 |
-| 两端接入 | 相同外层匿名身份，不同证书。A 进入 VLAN 10，B 进入 VLAN 20。查桥端口、地址、授权资源和跨网隔离 | 待验 |
-| A 撤权 | 记录提交与发布版本。对照断线回执、NAS 会话及业务探测，B 始终可用 | 待验 |
-| 重启重认证 | A 被拒，B 可用。断电恢复单独演练 | 待验 |
-| 回退 | 通过独立管理通道恢复原配置，已撤销凭据保持阻断 | 待验 |
+| Enrollment | Registration succeeds without protected access. Expired invitation fails. | Pending |
+| Two devices | Same anonymous outer identity, different certificates. A enters VLAN 10 and B enters VLAN 20. Verify bridge ports, addresses, allowed resources and isolation. | Pending |
+| Revoke A | Record commit and published policy versions. Compare disconnect acknowledgment, NAS sessions and endpoint results. B stays connected. | Pending |
+| Restart | A fails reauthentication and B works. Exercise power loss separately. | Pending |
+| Rollback | Restore configuration through independent management. Revoked credentials remain denied. | Pending |
 
-错分 VLAN、误踢或重新放行已吊销凭据时立即隔离受影响端口。确认旧系统已同步撤权后再恢复业务。参考 [Dot1X](https://manual.mikrotik.com/docs/cli-reference/interface/dot1x/server/)、[RADIUS](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/) 和 [WiFi](https://manual.mikrotik.com/docs/cli-reference/interface/wifi/security/)。
+If a device enters the wrong VLAN, the wrong device disconnects or a revoked credential succeeds, isolate affected ports immediately. Verify that revocations have reached the previous system before restoring service.
+
+RouterOS manuals · [Dot1X](https://manual.mikrotik.com/docs/cli-reference/interface/dot1x/server/) · [RADIUS](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/) · [WiFi](https://manual.mikrotik.com/docs/cli-reference/interface/wifi/security/)

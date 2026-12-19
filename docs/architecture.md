@@ -1,43 +1,45 @@
-# 系统设计与决策
+# Architecture and design decisions
 
-以自托管企业准入为边界。第一条业务链从新设备领取凭据开始，到管理员能够验证撤权结果为止。下文区分现有代码和后续协议约定，交付状态以[路线图](roadmap.md)为准。
+The first complete workflow starts with a new device requesting credentials and ends when an administrator can verify that revocation took effect. The [roadmap](roadmap.md) tracks delivery and the [M0 guide](m0.md) describes the running service.
 
-## 已落地的工程边界
+## Current components
 
-| 模块 | 当前职责 | 未提供 |
+| Crate | Implements | Still planned |
 | --- | --- | --- |
-| [radix-radius](../crates/radix-radius/src/lib.rs) | 报文编解码、属性子集、完整性验证和响应签名 | 完整 EAP 状态机、传输 |
-| [radix-policy](../crates/radix-policy/src/lib.rs) | 对已验证的凭据和登记快照返回 VLAN 或拒绝原因 | 证书校验、策略发布 |
-| [radix-store](../crates/radix-store/migrations/001_initial.sql) | SQLite 连接、001→002 迁移、NAS 和追踪写入 | 会话关联、后台任务 |
-| [radix-server](../crates/radix-server/src/lib.rs) | 共用 CLI、自检、双栈 UDP、NAS 快照、重传和日志 | 证书准入、管理页面 |
+| [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, selected attributes, integrity checks and response signing | Full EAP state machine |
+| [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Certificate validation and policy publication |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite connection, schema upgrades, NAS registrations and trace writes | Live session correlation and background jobs |
+| [radix-server](../crates/radix-server/src/lib.rs) | Shared CLI, self-check, dual-stack UDP, NAS snapshot, retransmissions and logs | Certificate admission and management UI |
 
-## 地址族与设备身份
+## Address families and identity
 
-首版公开核心必须原生支持纯 IPv4、纯 IPv6 和双栈。NAS 到 Radix 的传输、管理和领证入口、终端业务网络分别选择地址族。任何单一 IP 均不能作为设备身份或会话主键。IPv4 与 IPv6 必须执行同一授权意图，隔离与断流按地址族分别取证。
+The public core must work on IPv4 only, IPv6 only and dual stack. NAS transport, management, enrollment and endpoint traffic can each use different families. A single IP cannot identify a device or key a session. Apply the same policy to both families and collect separate evidence for isolation and disconnection.
 
-M0 确定地址类型与多地址关系，M2 起分场景验证。002 迁移已转换旧库的单地址记录。 `nas_endpoints`、`session_addresses` 约束及协议范围见 [IPv6 与双栈设计](ipv6.md)。
+Migration 002 converts legacy single-address registrations. See the [IPv6 design](ipv6.md) for `nas_endpoints` and `session_addresses`. M2 begins live verification.
 
-## 首版数据流
+## Planned admission flow
 
-1. 用户在业务网外通过单次邀请登记设备。优先由设备保管密钥并提交 CSR，登记由服务端确认人员与设备归属。独立管理离线根与在线签发中间 CA，客户端校验服务端名称与用途。
-2. NAS 身份、报文完整性、长度和 EAP 状态均通过校验后才允许推进握手。有效重复请求收到原响应，仍在处理的重复请求不再次推进状态。以有界缓存和超时回收分片。
-3. EAP-TLS 完整验证证书链、用途、有效期和吊销状态。首轮关闭会话恢复。授权来源为经验证的签发机构、序列号与本地登记的对应关系。外层用户名与 MAC 只作观测字段。未登记、状态冲突、无匹配策略均拒绝。
-4. 产生不含个人信息的 grant ID，通过 Class 关联计费。记录 NAS、证书、策略版本、VLAN 和 trace ID。会话按 NAS 与会话号隔离，处理旧 Stop 时还要核实授权实例。证据不够时不向猜测的目标发送断线请求。
-5. 分列授权决定、NAS 回执、终端访问结果。每一项注明已观测、推断或未知。AuthTrace 可异步批量写入，原始密钥、口令和未脱敏报文不得进入日志。
+1. **Enroll off the protected network.** Redeem a single-use invitation. Prefer device-held keys and a certificate signing request. Verify the person and device binding on the server. Separate the offline root from the online issuing intermediate CA. Clients verify server name and certificate purpose.
+2. **Validate each exchange.** Check NAS identity, integrity, lengths and EAP state before advancing. Return the original response for completed duplicates. In-flight duplicates must never advance state twice. Bound fragment storage and expire incomplete exchanges.
+3. **Authenticate with EAP-TLS.** Validate the chain, purpose, validity period and revocation status. Initially disable session resumption. Look up the verified issuer and serial in local enrollment records. Treat outer usernames and MACs as observations only. Deny missing enrollment, conflicting state or unmatched policy.
+4. **Bind the session.** Return an opaque grant ID in `Class` for accounting correlation. Store the NAS, certificate, policy version, VLAN and trace ID. Scope session IDs by NAS. Verify the grant before applying a late Stop. Never guess a disconnect target.
+5. **Preserve evidence.** Distinguish the authorization decision, NAS acknowledgment and observed endpoint access. Label each observed, inferred or unknown. Future trace batching must keep raw secrets, passwords and unredacted packets out of logs.
 
-## 撤权与故障语义
+## Revocation and failure handling
 
-首版 SQLite 使用 WAL。每条写连接开启外键及 FULL 同步。证书吊销、审计和待处置事件须一并提交。发布内存授权版本后才显示撤权生效。若发布失败，阻断受影响的旧授权并重建快照。重启先恢复撤权，再接收请求。已在线设备通过独立的处置流程核实断流，任务失败可重试，禁止按用户名批量误踢。
+SQLite uses WAL, foreign keys and FULL synchronization on every writer. Commit revocation, audit and pending enforcement together. The planned service must publish the in-memory authorization version before reporting effective revocation. On publication failure, block affected stale grants and rebuild the snapshot. Restore revocations before accepting requests after a restart.
 
-一次加载的快照用于一次决定。远程目录、AI、运维平台和扩展故障均不得扩大准入权限。管理台计划用 Rust 服务端渲染、管理与领证角色隔离、受保护的会话和写请求防伪。AI 默认关闭，MCP 查询按角色脱敏，变更须显式审批。
+Verify loss of live access separately. Failed enforcement can be retried. Never disconnect users in bulk by username. Use one consistent snapshot per decision. Directory, AI, operations platform and extension failures must never broaden access.
 
-## 构建与兼容
+The planned management UI uses Rust server-side rendering, separate enrollment and administration roles, protected sessions and request forgery protection for writes. AI defaults to off. Redact MCP queries by role and require explicit approval for changes.
 
-单一工作区版本和工具链，公开构建不依赖任何私有仓。下游通过 radix-server 库组装入口，锁定具体 Git 提交并复核兼容性。正式发布使用与工作区版本一致的 vX.Y.Z 标签。协议、PKI、管理等模块在有可运行场景时增加，不发布空壳能力。
+## Builds and compatibility
 
-首个环境为外置 Linux 单节点。后续分别测量 amd64、arm64 镜像压缩大小、展开占用、空闲与认证峰值内存，记录机型与版本。记录从空目录到服务可用、从邀请到访问授权资源这两个时长，目标值不替代测试结果。
+Use a shared workspace version and toolchain. Public builds have no private dependencies. Downstream binaries call the `radix-server` library, pin a Git commit and verify compatibility. Release tags follow the workspace version as `vX.Y.Z`. Add protocol, PKI and management components when they have runnable use cases.
 
-## 互操作依据
+The first deployment targets a separate Linux host. For amd64 and arm64, measure compressed and unpacked image sizes, idle memory and peak memory during authentication. Record hardware, versions, time from an empty directory to readiness and time from invitation to authorized access. Keep targets separate from measurements.
 
-- [RFC 5080 §2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) 与 [RFC 9190 §5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
-- [ToughRADIUS 外部终端用例](https://github.com/talkincode/toughradius/blob/c883d64f537d9e60460ecedfb69cc942aac812e0/test/integration/eap_external_acceptance_test.go#L109-L141)作为测试场景对照，Radix 需要独立保存验收记录。
+## Interoperability references
+
+- [RFC 5080 `2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) and [RFC 9190 `5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
+- [ToughRADIUS external client tests](https://github.com/talkincode/toughradius/blob/c883d64f537d9e60460ecedfb69cc942aac812e0/test/integration/eap_external_acceptance_test.go#L109-L141) inform scenario selection. Record independent results for Radix.

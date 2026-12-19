@@ -1,44 +1,42 @@
-# IPv6 与双栈设计
+# IPv6 and dual-stack design
 
-**状态**　首版开源核心的设计要求，尚未完成实现和实机验收。纯 IPv4、纯 IPv6 和双栈必须能独立部署。M0 已提供双栈 UDP 入口与两张目标表。[本地回环测试](../tests/m0.py)只覆盖协议传输。
+The first public release must support IPv4-only, IPv6-only and dual-stack environments. M0 implements UDP listeners and the two address tables. [Loopback tests](../tests/m0.py) cover protocol transport. Full device acceptance is pending.
 
-认证链路与业务网络分别验收。例如，交换机可以通过 IPv4 把 EAP 请求转给 Radix，终端获准后仅通过 IPv6 访问业务。此时已验证终端 IPv6 业务，仍须另测 IPv6 上的 RADIUS 传输。
+Test authentication transport and endpoint access independently. A switch can forward EAP over IPv4 while the admitted device reaches services over IPv6. That verifies IPv6 application traffic. RADIUS over IPv6 still needs its own test.
 
-## 能力边界
+## Release requirements
 
-| 优先级 | 能力 | 最低要求 |
+| Priority | Area | Minimum behavior |
 | --- | --- | --- |
-| P0 | NAS 传输 | RADIUS/UDP 认证与计费、RadSec 分别支持 IPv4 和 IPv6。明确绑定地址和端口，验证每个已配置的监听端点。必需端点绑定失败时报告未就绪。 |
-| P0 | 动态授权 | 分别验证 IPv6 UDP 目标上的 CoA、Disconnect 和设备支持的 RadSec 连接复用。目标由已确认的 NAS 和授权实例决定。不能用终端地址猜测控制端点。 |
-| P0 | 领证与管理 | 无 IPv4 路由时，DNS、HTTPS、证书名称校验、邀请、领证、续期、管理和审计查询可用。IPv6 字面量带端口时使用方括号，如 `[2001:db8::10]:8443`。 |
-| P0 | 策略与隔离 | 支持 IPv4、IPv6 地址和 CIDR 前缀匹配。按来源区分 NAS 地址与终端地址。条件所需地址未知时不得放宽权限。两个地址族均须满足 VLAN 和访问边界。 |
-| P0 | Accounting 与 AuthTrace | 解析 NAS-IPv6-Address，按设备上报情况记录 Framed-IPv6-Address、Framed-IPv6-Prefix 等属性。支持多地址、前缀查询、按权限展示和脱敏。缺失字段标为未知。 |
-| P1 | 地址池和前缀委派 | 有明确场景后单独验证地址池、DHCPv6-PD 和相关厂商属性。首版 802.1X 试点由接入网络提供 RA、SLAAC 或 DHCPv6。 |
+| P0 | NAS transport | Authenticate and account over RADIUS/UDP and RadSec on both families. Bind explicit addresses and ports. Check every listener and withhold readiness if any required bind fails. |
+| P0 | Dynamic authorization | Test CoA and Disconnect against IPv6 UDP targets and RadSec connection reuse where supported. Select targets by confirmed NAS and grant. Never infer a control endpoint from a client IP. |
+| P0 | Enrollment and administration | Without an IPv4 route, verify DNS, HTTPS, certificate names, invitations, enrollment, renewal, management and audit queries. Bracket literals with ports, e.g. `[2001:db8::10]:8443`. |
+| P0 | Policy and isolation | Match both families and CIDR prefixes. Distinguish NAS and endpoint addresses. Missing required observations must never relax policy. Enforce VLAN and access boundaries in both families. |
+| P0 | Accounting and AuthTrace | Parse `NAS-IPv6-Address`. Record reported `Framed-IPv6-Address` and `Framed-IPv6-Prefix` values. Support multi-address and prefix queries, role-based display and redaction. Mark missing values unknown. |
+| P1 | Pools and prefix delegation | Test pools, DHCPv6-PD and vendor attributes separately when needed. The access network provides RA, SLAAC or DHCPv6 for the first 802.1X pilot. |
 
-[IEEE 802.1X 的 RADIUS 使用说明](https://www.rfc-editor.org/rfc/rfc3580.html#section-3.30)区分端口准入与地址分配。RouterOS 的 [RADIUS 手册](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/)将部分前缀属性列在 PPP 场景。不得据此推断有线 Dot1X 端口支持这些属性。
+[RFC 3580 `3.30](https://www.rfc-editor.org/rfc/rfc3580.html#section-3.30) distinguishes port access from address assignment. Some prefix attributes appear under PPP in the [RouterOS RADIUS manual](https://manual.mikrotik.com/docs/authentication-authorization-accounting/radius/). Verify wired Dot1X support separately.
 
-## M0 数据模型约定
+## M0 data model
 
-- Rust 接口用 `IpAddr` 表示主机地址、`SocketAddr` 表示通信端点。CIDR 单独携带网络地址与前缀长度，IPv4 范围为 0–32，IPv6 为 0–128。等价 IPv6 写法必须得到相同的匹配结果。链路本地地址必须有明确的接口作用域才可作为通信端点。
-- 人员、设备和已验证证书决定身份。授权记录使用 `grant_id` 关联，活跃会话按 `(nas_id, acct_session_id)` 定位。先核对授权实例，再处理更新、Stop 或断线。IP 可以变化、重用或尚未观测到。
-- 一个 NAS 可以同时拥有多个通信端点。UDP 来源必须校验，RadSec 连接必须校验对端证书。报文声称的 NAS 地址仅是属性，不能替代传输身份验证。
+- Use Rust `IpAddr` for hosts and `SocketAddr` for transport endpoints. Represent CIDR by a network address and a length of 0–32 for IPv4 or 0–128 for IPv6. Equivalent IPv6 spellings must match. Link-local communication requires an explicit interface scope. M0 excludes IPv6 link-local endpoints.
+- Bind identity to the person, device and verified certificate. Correlate authorization by `grant_id` and locate active sessions by `(nas_id, acct_session_id)`. Verify the grant before updates, Stop or disconnect. IPs may change, be reused or remain unknown.
+- One NAS may have multiple endpoints. Check the UDP source and packet integrity. RadSec must verify the peer certificate. Packet attributes alone cannot establish transport identity.
 
-下表描述 [002 迁移](../crates/radix-store/migrations/002_network.sql) 建立的关系。M0 移除旧的 `nas_devices.address`，拒绝未指定作用域的链路本地 IPv6 来源。会话归属与地址轮换实测留待 M2。
+[Migration 002](../crates/radix-store/migrations/002_network.sql) removes `nas_devices.address`. Preserve NAS IDs, sessions and revocations. Convert and validate each old address, rolling back on ambiguity or invalid input. Never authorize independently from both legacy and new sources.
 
-| 目标关系 | 存储与验证要求 |
+| Table | Invariants |
 | --- | --- |
-| `nas_endpoints` | 每行关联一个 `nas_id`，区分收包来源与动态授权目标。记录地址族、规范化地址、传输、作用域、适用的端口和启用状态。同一上下文中的歧义来源必须拒绝。 |
-| `session_addresses` | 按授权实例关联零到多个地址或前缀。记录地址族、地址、前缀长度、来源、首次及末次观测、失效时间。新旧 IPv6 临时地址允许并存。旧记录失效不结束会话，不将旧授权转给复用该地址的终端。 |
+| `nas_endpoints` | Each row references a NAS. Distinguish packet sources from control targets. Record family, normalized address, transport, scope, applicable port and enabled state. Reject ambiguous sources in the same context. |
+| `session_addresses` | Each grant can have zero or more addresses or prefixes. Record family, address, prefix length, source, first and last observation and expiry. Temporary addresses may overlap. Expiry must neither close a session nor transfer authorization to a new user of an address. |
 
-升级须保留 NAS 标识、会话和吊销记录。原单地址记录逐条转换并核对，歧义或非法地址使迁移安全中止。禁止把旧字段与新端点表同时作为独立授权依据。
+## Evidence
 
-## 验收与证据
+Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.
 
-以[路线图 A08–A11](roadmap.md#完成的样子)和[实机试点记录](routeros.md)为准。每次测试记录 NAS 传输地址族、终端业务地址族、服务类型、设备与版本、脱敏后的授权实例及探测结果。
+- Run each single-stack configuration. On dual stack, explicitly force both families. Automatic route selection proves only the path it chose.
+- During [temporary address rotation](https://www.rfc-editor.org/rfc/rfc8981.html), late reports about an old address must never overwrite a newer session. Verify live ownership starting in M2.
+- Before revocation verify A and B can reach their authorized resources over both families. After commit, require A to fail full reauthentication. Independently check NAS state, existing connections and fresh requests over both families. B must remain usable.
+- Any forbidden access on either family fails isolation or enforcement. Mark missing observations unknown. An acknowledgment or a single timeout cannot establish loss of traffic.
 
-- 单栈分别跑 IPv4 和 IPv6。双栈按地址族独立发起请求，不能凭一次自动选路成功判定两边都通。
-- 同一授权会话发生[临时地址轮换](https://www.rfc-editor.org/rfc/rfc8981.html)时，旧地址延迟上报不能覆盖新会话。
-- 对 A 撤权前，先证实 A、B 均能经两种地址族访问各自受保护的资源。撤权提交后验证 A 完整重认证被拒。在线处置另查 NAS 和终端，对两个地址族分别核对现有连接与新请求，B 必须持续可用。
-- 任一地址族仍可访问被禁止的资源，隔离或断线验收即失败。缺少观测时记录未知。不能用协议回执或单次超时证明实际断流。
-
-相关规范包括 [RFC 3162](https://www.rfc-editor.org/rfc/rfc3162.html) 和 [RFC 6911](https://www.rfc-editor.org/rfc/rfc6911.html)。
+See also [RFC 3162](https://www.rfc-editor.org/rfc/rfc3162.html) and [RFC 6911](https://www.rfc-editor.org/rfc/rfc6911.html).

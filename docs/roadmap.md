@@ -1,82 +1,82 @@
-# Radix 项目画像与路线图
+# Radix roadmap
 
-## 项目概述
+[Current behavior](m0.md) · [Milestones](#milestones) · [Acceptance scenarios](#acceptance-scenarios) · [Acceptance matrix](#acceptance-matrix)
 
-Radix 面向自托管企业网络。员工用设备证书接入有线或无线网络，管理员决定设备可以访问哪些资源，运维人员可查证准入、拒绝和断线结果。首个目标环境为 MikroTik RouterOS v7 有线接入口。
+Radix targets self-hosted enterprise networks. Employees should be able to use device certificates on wired and wireless networks. Administrators should be able to explain each decision and verify exactly which device lost access. The first pilot targets wired MikroTik RouterOS v7 ports.
 
-## 项目画像（目标状态）
+## Design goals
 
-单个 Rust 可执行文件与本地存储即可完成领证、认证、授权、撤权和排障。外部身份源、AI 和商业扩展不可用时，本地准入仍按已生效策略运行。发生冲突时依次保障授权正确与撤权持久、可恢复性、可解释性、接入体验和资源占用。
+One Rust binary and local storage should handle enrollment, authentication, authorization, revocation and diagnostics. Local policy must survive directory, AI and optional extension outages. Prioritize correct authorization and durable revocation, then recovery, explainability, user experience and resource use.
 
-首版开源核心以[纯 IPv4、纯 IPv6 和双栈](ipv6.md)为必验部署模式。M0 约定地址与身份模型，M2 起逐项实测。A08–A11 为首版验收条件，均待实机验证。
+The first public release requires independent [IPv4-only, IPv6-only and dual-stack deployments](ipv6.md). M0 establishes the data model. Hardware testing starts in M2. A08–A11 remain open.
 
-## 当前能力清单
+## Current capabilities
 
-[M0 服务](m0.md) 支持独立监听 IPv4、IPv6、双栈 UDP，登记 NAS，签名拒绝认证并记录计费事件。入口见 [Cargo.toml](../Cargo.toml)，运行 `cargo run --locked --bin radix-server -- --version` 核对工作区版本。另有[报文编解码](../crates/radix-radius/src/lib.rs)、[授权判断](../crates/radix-policy/src/lib.rs)、[SQLite 约束回归](../crates/radix-store/tests/schema.py)和离线自检。当前未完成真实网络准入或设备验收。
+[M0](m0.md) binds UDP listeners, registers NAS sources, signs rejections and records accounting observations. Check the [workspace](../Cargo.toml) version with `cargo run --locked --bin radix-server -- --version`. The [codec](../crates/radix-radius/src/lib.rs), [policy evaluator](../crates/radix-policy/src/lib.rs), [SQLite regression tests](../crates/radix-store/tests/schema.py) and offline self-check are available. Live admission and hardware acceptance are pending.
 
-## 非目标（铁律）
+## Boundaries
 
-- 禁止从外层用户名、MAC 或单个 IP 推断持证人。禁止把协议回执当成实际入网或断网证明。
-- 禁止外部模型、商业授权和远程目录实时决定单次认证的放行结果。
-- 不纳入运营商套餐、支付和宽带计费。Accounting 用于网络会话与审计。
-- 公开核心必须独立构建和运行，禁止依赖私有仓、商业密钥或付费服务。
+- Never infer certificate ownership from an outer username, MAC address or single IP. A protocol acknowledgment cannot prove connectivity or disconnection.
+- External models, commercial licenses and remote directories must never decide individual requests in real time.
+- Accounting supports session tracking and audit. Carrier plans, payments and broadband billing are out of scope.
+- The public core must build and run independently of private repositories, commercial keys and paid services.
 
-## 方向与意图
+## Milestones
 
-M0–M6 是能力里程碑。括号内的验收编号标明关联场景，完整验收需跨里程碑复测。
+Scenarios span milestones. Repeat relevant checks as new capabilities land.
 
-| 里程碑 | 用户能观察到的结果 | 验收关联 |
+| Milestone | Observable outcome | Checks |
 | --- | --- | --- |
-| M0 工程与协议基础 | 可重现构建并识别版本，正确区分有效、异常和重复报文。定义 NAS 多端点与会话多地址关系 | 版本自检，A02、A08、A10 基础 |
-| M1 证书认证 | 真实客户端通过 EAP-TLS 接入，授权以验证后的证书身份为准 | A01、A02 |
-| M2 网络与会话 | 分别验证两种地址族上的 RADIUS、RadSec 与计费。按策略分配 VLAN，地址轮换不改变会话归属 | A03、A05、A08–A10 |
-| M3 领证与撤权 | 纯 IPv6 环境可在业务网外领证。按设备撤权并分别核验双栈在线处置 | A01、A04、A06–A08、A11 |
-| M4 管理与诊断 | 管理端支持纯 IPv6，按地址或前缀检索脱敏 AuthTrace、核对证据并撤回错误策略 | A03、A04、A06、A08、A10 |
-| M5 部署与恢复 | 分别验证外置 Linux、目标路由器容器以及无线接入，记录设备、版本与地址族 | A05–A11 |
-| M6 可选运维扩展 | 受控提供 AI、MCP 和扩展接口，外部能力离线时本地决定不变 | A04、A06、A07，另验脱敏和审批 |
+| M0 Protocol foundation | Reproducible builds, version checks, valid, malformed and repeated packet handling, multiple NAS endpoints and session addresses | Self-check and foundations for A02, A08, A10 |
+| M1 Certificate authentication | A real EAP-TLS client authenticates using its verified certificate identity | A01, A02 |
+| M2 Networks and sessions | Verify RADIUS, RadSec and accounting over both families. Apply VLAN policy and retain ownership through address rotation | A03, A05, A08–A10 |
+| M3 Enrollment and revocation | Enroll outside the protected network over IPv6 only. Revoke one device and verify live enforcement over both families | A01, A04, A06–A08, A11 |
+| M4 Management and diagnostics | Administer over IPv6 only, search redacted AuthTrace by address or prefix, inspect evidence and roll back policy | A03, A04, A06, A08, A10 |
+| M5 Deployment and recovery | Test external Linux, the target router container and wireless separately. Record hardware, version and family | A05–A11 |
+| M6 Optional operations | Control AI, MCP and extension access. Local decisions remain stable during outages | A04, A06, A07, redaction and approval |
 
-## 完成的样子
+## Acceptance scenarios
 
-首个试点由两台终端完成。管理员只吊销 A，B 在整个过程中保持业务可用。需同时保留服务端决策、NAS 观测与终端结果。无线漫游须区分缓存命中和完整重认证。全量验收还须满足下方各一级功能的专项条件。
+The first pilot uses two devices. Revoke A while B remains connected throughout. Collect server decisions, NAS observations and endpoint results separately. Distinguish wireless roaming cache hits from full reauthentication.
 
-| 场景 | 最低通过条件 |
+| ID | Minimum passing result |
 | --- | --- |
-| A01 证书 | 有效且已登记的证书通过。非信任、过期、吊销、未登记或归属不符分别拒绝并给出原因。 |
-| A02 互操作 | TLS 1.2 和 1.3 分别通过分片、密钥与丢包重传测试。重复包不产生新授权，错误或超时后能安全重试。 |
-| A03 归属 | 相同匿名外层身份的两台终端按各自证书授权。两台 NAS 使用同一会话号互不干扰，重复 Start 或迟到 Stop 不误关新会话。 |
-| A04 撤权恢复 | 在提交、发布和处置之间中断再启动。已撤权的 A 重认证仍被拒，B 正常。写入失败不报成功，归属不明不误踢。 |
-| A05 实际入网 | 实机核对 A、B 分入 VLAN 10 和 20，核验端口、地址、允许访问的资源和相互隔离。 |
-| A06 在线处置 | 分列撤权、断线回执、NAS 会话消失和终端业务中断证据。缺证据标记未知。A 完整重认被拒，B 业务持续。 |
-| A07 引导与回退 | 新设备在业务网外可领证。认证服务故障时未授权设备不得进入业务网，管理员经独立通道恢复配置并保留已生效撤权。 |
-| A08 纯 IPv6 | 无 IPv4 回退时，管理、领证、续期、RADIUS/UDP 和 RadSec 认证及计费分别通过。IPv6 动态授权按传输记录结果。 |
-| A09 双栈隔离 | A、B 实际进入各自 VLAN。强制分别经 IPv4、IPv6 访问授权资源，两种地址族均无法跨越策略边界。 |
-| A10 地址轮换 | 同一终端的多个 IPv6 地址轮换时授权不变。地址复用和迟到计费事件不得合并会话或误踢其他设备。 |
-| A11 双栈撤权 | 吊销后 A 完整重认证被拒。在线处置后 A 经 IPv4、IPv6 的既有连接与新请求均无法访问受保护资源，B 保持可用。缺证据标为未知。 |
+| A01 Certificates | Admit a valid enrolled certificate. Give separate rejection reasons for untrusted, expired, revoked, unregistered and mismatched credentials. |
+| A02 Interoperability | Test fragmentation, key handling, packet loss and retransmission separately with TLS 1.2 and 1.3. Duplicates create no extra grants. Retries after errors and timeouts are safe. |
+| A03 Ownership | Two devices share an anonymous outer identity and receive distinct certificate-based decisions. Identical session IDs on two NAS devices stay separate. Duplicate Start and late Stop events leave newer sessions intact. |
+| A04 Revocation recovery | Interrupt execution between commit, publication and enforcement. After restart A remains denied and B works. Failed writes never report success. Ambiguous ownership never triggers a disconnect. |
+| A05 Connectivity | On hardware, verify A on VLAN 10 and B on VLAN 20. Check ports, addresses, access to authorized resources and isolation. |
+| A06 Live enforcement | Record revocation, disconnect acknowledgment, removal of the NAS session and loss of endpoint traffic separately. Mark missing evidence unknown. A fails full reauthentication and B stays connected. |
+| A07 Bootstrap and rollback | Enroll off the protected network. During an outage keep unauthorized devices out. Recover via independent management while retaining effective revocations. |
+| A08 IPv6 only | Without IPv4 fallback, verify management, enrollment, renewal, authentication and accounting over both RADIUS/UDP and RadSec. Record IPv6 dynamic authorization per transport. |
+| A09 Dual-stack isolation | Verify both VLAN assignments. Force IPv4 and IPv6 separately. Each device reaches authorized resources and neither can cross policy boundaries. |
+| A10 Address rotation | Multiple changing IPv6 addresses retain one device's grant. Reuse and late accounting events never merge sessions or disconnect another device. |
+| A11 Dual-stack revocation | A fails full reauthentication. After enforcement both existing and new IPv4 and IPv6 traffic lose protected access. B retains both. Missing evidence means unknown. |
 
-## 验收矩阵（业务能力覆盖矩阵）
+## Acceptance matrix
 
-### 覆盖底线（MUST，硬性规定）
+All five requirements are mandatory.
 
-1. 每个一级功能至少有一条 Happy Path 的 E2E 验证。
-2. 每个高风险功能至少覆盖一条失败路径。
-3. 每个涉及权限的功能至少验证两种角色（有权/无权或等价区分）。
-4. 每个会修改系统状态的操作至少验证一次失败后的恢复或回滚。
-5. 每次新增一级业务功能，必须同步新增对应的 E2E 并登记进本矩阵。
+1. Cover every top-level capability with at least one successful end-to-end test.
+2. Exercise at least one failure path for each high-risk capability.
+3. Test at least two roles for permission checks, such as authorized and unauthorized callers.
+4. Verify recovery or rollback after a failure for every state-changing operation.
+5. Add the corresponding end-to-end test and matrix entry in the same change as each new top-level capability.
 
-下表描述通过条件。标为“缺口”的行中，所有适用项均待验证。A 编号标识验收场景，不能代替运行记录。
+Each row defines the required behavior. A gap leaves all applicable checks outstanding. Scenario IDs identify requirements. Record the actual test, run or sanitized field evidence separately.
 
-| 一级功能 | 阶段 | 风险 | 权限 | 改状态 | Happy Path E2E | 失败路径 | 角色验证 | 失败恢复或回滚 | 证据 |
+| Capability | Stage | Risk | Permissions | Writes | Successful E2E | Failure path | Roles | Recovery or rollback | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 版本与离线自检 | 现有工程 | 低 | 否 | 否 | 输出版本且离线自检通过 | 错误参数不启动服务 | 不适用，无角色 | 不适用，只读 | [CLI 测试](../crates/radix-server/tests/cli.rs) ✅ |
-| 配置与 NAS 快照 | M0.1、.6 | 高 | 是 | 是 | 按配置启动、信号退出 | 端口冲突、歧义来源 | 登记、停用、未知 | 释放端口再启 | [进程测试](../tests/m0.py)、[配置](../crates/radix-server/tests/cli.rs) |
-| UDP 与完整性 | M0.2–.4 | 高 | 是 | 是 | 单栈与双栈签名拒绝、计费确认 | 错签、错端口、异常属性静默丢弃 | 合法密钥与错签 | 原响应重发、同号新包独立处理 | [进程测试与 radclient](../tests/m0.py) · A02、A08 部分 |
-| 存储与 AuthTrace | M0.5、.7 | 高 | 是 | 是 | 升级 v1、记录脱敏决定 | 写失败不回执 | 仅通过校验的 NAS 落库 | 迁移回滚、解除写故障重试 | [存储](../crates/radix-store/src/tests.rs)、[进程测试](../tests/m0.py) · A10 模型 |
-| 网络传输与管理入口 | 规划/未实现 | 高 | 是 | 是 | 单栈与双栈下认证、计费及管理独立可用 | 错误端点或证书不得放行 | 已登记与未知 NAS，管理员与员工 | 恢复端点后安全重试 | ❌ 缺口 A08、A09 |
-| 证书准入 | 规划/未实现 | 高 | 是 | 是 | 合法终端通过 | 非信任证书被拒 | 已登记与未登记 | 超时后重新认证 | ❌ 缺口 A01、A02、A08 |
-| 策略和动态 VLAN | 规划/未实现 | 高 | 是 | 是 | 实测目标网段可达 | 无匹配拒绝 | 不同授权组 | 错误策略回退，撤权保留 | ❌ 缺口 A03、A05、A09 |
-| 计费与会话归属 | 规划/未实现 | 高 | 是 | 是 | 计费关联到准确授权 | 冲突不误绑定 | 登记与未知 NAS | 重传不重复建会话 | ❌ 缺口 A03、A08、A10 |
-| 领证与续期 | 规划/未实现 | 高 | 是 | 是 | 从引导网络领证再续期 | 过期邀请无效 | 本人与他人 | 中断重试不重复签发 | ❌ 缺口 A01、A07、A08 |
-| 撤权与断线 | 规划/未实现 | 高 | 是 | 是 | 只处置指定终端 | NAS 超时显示未知 | 管理员与普通员工 | 重启重试不误踢 | ❌ 缺口 A04、A06、A11 |
-| 授权检索与审计 | 规划/未实现 | 高 | 是 | 否 | 由会话追到策略版本 | 无证据不推断成功 | 运维与无权用户 | 不适用，只读检索 | ❌ 缺口 A03、A06、A08、A10 |
-| 安装升级与恢复 | 规划/未实现 | 高 | 是 | 是 | 新装及升级保留绑定 | 存储异常拒绝放行 | 管理员与访客 | 回退后吊销仍有效 | ❌ 缺口 A04、A07、A08、A11 |
-| AI、MCP 与运维扩展 | 规划/未实现 | 高 | 是 | 是 | 脱敏查询，审批后处置 | 拒绝越权调用 | 只读与审批者 | 外部离线不影响本地认证 | ❌ 缺口 A04、A06、A07 |
+| Version and offline check | M0 | Low | No | No | Report version and pass self-check | Invalid flags never start listeners | N/A | Read only | [CLI](../crates/radix-server/tests/cli.rs) |
+| Configuration and NAS snapshot | M0.1, M0.6 | High | Yes | Yes | Start and stop on signal | Port conflict or ambiguous source | Registered, disabled, unknown | Free port and restart | [Process](../tests/m0.py), [CLI](../crates/radix-server/tests/cli.rs) |
+| UDP and integrity | M0.2–M0.4 | High | Yes | Yes | Signed rejection and accounting acknowledgment on each stack | Drop bad signatures, wrong ports and malformed attributes | Valid vs invalid sender | Replay response and distinguish fresh requests with reused IDs | [Process and radclient](../tests/m0.py), partial A02, A08 |
+| Storage and AuthTrace | M0.5, M0.7 | High | Yes | Yes | Upgrade v1 and record redacted decisions | No acknowledgment on write failure | Only verified NAS requests persist | Roll back migration and retry writes | [Storage](../crates/radix-store/src/tests.rs), [process](../tests/m0.py), A10 model |
+| Transport and administration | Planned | High | Yes | Yes | Authenticate, account and administer on all three stacks | Block invalid endpoints or certificates | Known vs unknown NAS, admin vs employee | Restore endpoint and retry | Gap A08, A09 |
+| Certificate admission | Planned | High | Yes | Yes | Admit enrolled client | Reject untrusted certificate | Enrolled vs unknown | Retry after timeout | Gap A01, A02, A08 |
+| Policy and dynamic VLAN | Planned | High | Yes | Yes | Reach assigned network | Deny unmatched policy | Different groups | Roll back policy and retain revocations | Gap A03, A05, A09 |
+| Accounting and ownership | Planned | High | Yes | Yes | Match accounting to a grant | Avoid conflicting bindings | Registered vs unknown NAS | Retransmit without duplicate sessions | Gap A03, A08, A10 |
+| Enrollment and renewal | Planned | High | Yes | Yes | Enroll from bootstrap network and renew | Reject expired invitation | Owner vs other user | Retry without duplicate issuance | Gap A01, A07, A08 |
+| Revocation and disconnect | Planned | High | Yes | Yes | Act on selected device only | Mark NAS timeout unknown | Admin vs employee | Restart and retry without collateral disconnects | Gap A04, A06, A11 |
+| Authorization and audit search | Planned | High | Yes | No | Trace session to policy version | Leave missing evidence unknown | Operator vs unauthorized user | Read only | Gap A03, A06, A08, A10 |
+| Installation and recovery | Planned | High | Yes | Yes | Preserve bindings across installation and upgrade | Deny on storage failure | Admin vs visitor | Retain revocation on rollback | Gap A04, A07, A08, A11 |
+| AI, MCP and operations | Planned | High | Yes | Yes | Redacted queries and approved changes | Deny excessive privileges | Reader vs approver | Local authentication survives outage | Gap A04, A06, A07 |

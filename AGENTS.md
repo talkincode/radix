@@ -1,25 +1,31 @@
-# Radix 开发约定
+# Radix development guidelines
 
-- 先读[路线图](docs/roadmap.md)。公开工作区须能单独构建。仅提交可公开的代码、样例和合成测试数据，禁止上传客户资料、真实凭据、私有实现或内部链接。
-- 核心定义公共接口。接口变更需说明兼容性，供下游在私有侧验证。两个版本共用 Rust 工具链与同号发布标签，禁止从公开 CI 反向拉取私有仓。
-- 区分授权决定、协议回执与实际网络证据。涉及准入的变更不能以模拟响应替代实机验证。
+Read the [roadmap](docs/roadmap.md) first. Keep the public workspace independently buildable. Commit only public code, examples and synthetic fixtures. Exclude customer data, credentials, private implementations and internal links.
 
-## IPv6 与双栈（硬性规定）
+The core defines the public API. Document compatibility changes so downstream users can verify them privately. Keep the Rust toolchain and release tags in sync across editions. Public CI must never fetch private repositories.
 
-- [地址族要求](docs/ipv6.md)适用于公开核心。新增网络功能必须考虑纯 IPv4、纯 IPv6 和双栈。不得依赖 IPv4 回退或商业扩展。
-- 端点、地址与前缀使用有类型的表示。一个 NAS 可以有多个端点，一个会话可以没有已知地址或同时持有多个地址。禁止用单个 IP 识别设备、归并会话或选择断线目标。
-- 涉及网络的改动须更新相关 A08–A11 验收证据。分别核对 NAS 到服务端的传输和终端业务流量。双栈隔离或撤权若缺任一地址族的证据，结果保留为未知，不得标为通过。
+## Language
 
-## 验收矩阵（硬性规定）
+English is authoritative for specifications, architecture, roadmaps, acceptance evidence and developer guidance. Write code comments, API documentation, CLI output, logs, error messages, commits, issues and pull requests in English. Default future management interfaces to English and keep display strings localizable.
 
-以下五项均为 MUST。由[路线图验收矩阵](docs/roadmap.md#验收矩阵业务能力覆盖矩阵)记录功能范围与验收证据。
+Maintain `README.zh-CN.md` and the onboarding and deployment guides in `docs/zh-CN/` alongside their English versions. Update both languages when instructions or limitations change. Keep commands, identifiers and expected output identical. Maintain technical specifications in English only.
 
-1. 每个一级功能至少有一条 Happy Path 的 E2E 验证。
-2. 每个高风险功能至少覆盖一条失败路径。
-3. 每个涉及权限的功能至少验证两种角色（有权/无权或等价区分）。
-4. 每个会修改系统状态的操作至少验证一次失败后的恢复或回滚。
-5. 每次新增一级业务功能，必须同步新增对应的 E2E 并登记进本矩阵。
+## Network requirements
 
-新增一级功能未同时提交 E2E 和矩阵更新时，变更不完整。签收时写明可复核的测试路径、用例或脱敏实机记录。未执行的项目保留缺口标记。
+- Apply the [address family requirements](docs/ipv6.md) to every network feature. Support IPv4-only, IPv6-only and dual-stack environments independently of commercial extensions or IPv4 fallback.
+- Use typed endpoints, addresses and prefixes. Allow multiple endpoints per NAS and zero or more addresses per session. Never use a single IP to identify a device, merge sessions or select a disconnect target.
+- Update A08–A11 evidence where affected. Test NAS transport separately from endpoint traffic. Record authorization decisions, protocol acknowledgments and observed connectivity separately. Admission requires hardware evidence. Mark dual-stack isolation or revocation as unknown if evidence for either family is missing.
 
-验收以 E2E/集成测试为主。单元测试只用于核心逻辑（密集纯逻辑、安全/数据完整性判定、回归钉、组合边界）。不设覆盖率指标，不为覆盖率补写单元测试。
+## Acceptance requirements
+
+Follow the [acceptance matrix](docs/roadmap.md#acceptance-matrix). All five requirements are mandatory.
+
+1. Cover every top-level capability with at least one successful end-to-end test.
+2. Exercise at least one failure path for each high-risk capability.
+3. Test at least two roles for permission checks, such as authorized and unauthorized callers.
+4. Verify recovery or rollback after a failure for every state-changing operation.
+5. Add the corresponding end-to-end test and matrix entry in the same change as each new top-level capability.
+
+A new capability without both the test and the matrix update is incomplete. Cite reproducible test paths, cases or sanitized hardware records. Leave unexecuted checks marked as gaps.
+
+Prefer end-to-end and integration tests. Reserve unit tests for dense pure logic, security or data integrity decisions, regression cases and boundary combinations. There is no coverage quota.
