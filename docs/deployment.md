@@ -185,7 +185,7 @@ An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or 
 target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
 ```
 
-The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity.
+The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity. After a crash, `revoked=true` and `closed=false` can coexist even after peer removal. Recheck the current NAS binding before any retry. A newer Start can close the old accounting binding without a Stop.
 
 For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
 

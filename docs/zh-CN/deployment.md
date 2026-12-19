@@ -185,7 +185,7 @@ RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-
 target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
 ```
 
-命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。
+命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。崩溃恢复后，即使对端已移除会话，记录也可能同时显示 `revoked=true` 和 `closed=false`。重试前应重新核对 NAS 的当前会话归属。即使未收到 Stop，新授权的 Start 也可能关闭旧计费绑定。
 
 如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
 

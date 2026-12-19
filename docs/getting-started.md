@@ -80,6 +80,8 @@ python3 tests/enforcement.py target/debug/radix-server
 
 Look for `Duplicate Disconnect and delayed ACK preserved B after session reuse`. The synthetic NAS gives B the old session ID before B’s accounting Start arrives. The test delivers A’s original request twice and checks that the delayed ACK cannot complete a different attempt.
 
+The same test also kills the driver and server after the peer removes A. Expect `Post-removal crash preserved B and separated revocation from closure`. After restart, a fresh observation must stop a retry before B’s Start reaches accounting.
+
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
