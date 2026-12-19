@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS before retiring the old trust. After a lost response, use the same invitation, exact CSR, current credential and issuer before the invitation expires to recover the same certificate. An expired or revoked credential cannot renew. See [failure recovery and issuer rotation](enrollment.md#recovery-and-trust-changes).
 
+In the [isolated rotation test](ipv6.md#isolated-system-resolver), only the device signer and EAP trust change. Keep the same database. Leave management and RadSec trust settings unchanged. If you restore the previous EAP trust bundle, verify both revoked credentials still fail full authentication. Check B’s VLAN and accounting binding separately. Verify endpoint connectivity independently.
+
 ## Revoke one device
 
 Start the service once to initialize or upgrade `radix.db`. Radix has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.

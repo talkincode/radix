@@ -182,7 +182,9 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，每种单栈环境约多用 16 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，每种单栈环境约多用 18 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+
+第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 
 为 OpenSSL 测试客户端准备可执行程序的私有临时目录。第二个脚本还会在隔离链路上通过 UDP 执行 EAP-TLS 认证和计费，按撤权发生的 UTC 分钟筛选审计记录，在会话号复用后按主机地址和前缀核对 A、B 的历史。预期输出 `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.`。浏览器选证和终端连通性需要单独观察。
 

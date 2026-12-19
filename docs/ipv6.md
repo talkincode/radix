@@ -54,6 +54,8 @@ For enrollment, renewal, VLAN change, rollback and console revocation, inject an
 
 In `radsec_history`, the synthetic NAS checks the service name while Radix checks the NAS certificate pin. A fresh stream must reject both revoked credentials and accept B on VLAN 20. Report a separate B session with an IPv6 endpoint address over IPv4 RadSec and an IPv4 address over IPv6 RadSec. Neither address creates a route. Check the NAS family, both TLS layers and the open grant through management HTTPS. After closing TCP, force three failed lookups before sending Stop on a newly authenticated stream. The original UDP binding must remain open. This exercises accounting recovery only. It does not transfer Disconnect eligibility to a replacement stream.
 
+In `rotate_issuer`, keep the DNS peer and database across five server starts. Enroll A under the first CA, switch signers while trusting both device CAs, then restart with the second signer to repeat the renewal. The retry must return identical DER with only two issuance receipts. Compare issuer fingerprints, owner and prior certificate reference. After console revocation and session reuse, restart with the first CA removed and once more with it restored. A’s first credential must change from `reject_untrusted` to `reject_revoked`. The replacement stays revoked. Verify B’s VLAN 20, UDP binding and address history after both restarts. This test uses a shared lab directory and does not exercise field trust distribution.
+
 The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
 
 

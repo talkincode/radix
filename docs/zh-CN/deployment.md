@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
 
+[隔离轮换实验](../ipv6.md#isolated-system-resolver)只更换设备签发 CA 和 EAP 信任配置。保留原数据库、管理端和 RadSec 的信任配置。恢复旧 EAP 信任包后，用两张已撤销的证书分别执行完整认证，确认都被拒绝。另行核对 B 的 VLAN 和计费绑定，并独立观测终端连通性。
+
 ## 撤销单台设备的访问权限
 
 先启动一次服务，初始化或升级 `radix.db`。Radix 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
