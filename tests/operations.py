@@ -216,8 +216,8 @@ def rotate_viewer(isolated, credential, running, event, denial):
         with file_session(isolated, credential) as early:
             assert early.search(denied=True) == denial
         assert running.search() == [event]
-        stale = isolated.root / "before-rotation.db"
-        recovery.backup(db, stale)
+        prior_backup = isolated.root / "before-rotation.db"
+        recovery.backup(db, prior_backup)
         with db:
             changed = db.execute(update, digests)
             assert changed.rowcount == 1
@@ -230,7 +230,7 @@ def rotate_viewer(isolated, credential, running, event, denial):
         with file_session(isolated, credential) as restarted:
             for address in (m2.FIRST, m2.V4_HOST):
                 assert restarted.search(address) == [event]
-        restore_reader(isolated, db, stale, credential, event, denial)
+        restore_reader(isolated, db, prior_backup, credential, event, denial)
         assert management.snapshot(db) == before
     print("Recovered MCP viewer rotation, rollback and restart passed")
 
