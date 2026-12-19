@@ -1,11 +1,12 @@
 """M5. Measure a native Linux server through enrollment and EAP-TLS authorization."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import m1_lab as lab
 
 
 EXTRA_EXCHANGES = 16
+OVERLAP = 8
 
 
 class MeasuredLab(enrollment.Lab):
@@ -69,6 +71,60 @@ def first_accept(test, db, request):
     return cert, round(1000 * elapsed, 2)
 
 
+def overlapping_accepts(test, db, cert):
+    # Advance one fragment per peer per round. This keeps independent sessions
+    # live together without sharing a socket, racing trace reads or timing sleeps.
+    before = m1.count(db)
+    outer = b"anonymous"
+    with ExitStack() as stack:
+        active, waiting = [], {}
+        for i in range(OVERLAP):
+            ip = test.ips[i % len(test.ips)]
+            send = stack.enter_context(m1.transport(ip))
+            tls = stack.enter_context(m1.peer(test.root, "TLS1.3", m1.CLASSICAL, cert))
+            packet = m1.request(254, b"\x01" + outer, None, outer)
+            active.append((ip, send, m1.Fragments(tls), packet))
+        for _ in range(100):
+            next_round = []
+            for ip, send, fragments, packet in active:
+                code, attrs, eap = m1.verify(packet, send(packet))
+                assert code == 11
+                state, = attrs[24]
+                packet = m1.request(eap[1], fragments.respond(eap), state, outer)
+                if fragments.tls.msk:
+                    assert fragments.fragmented_in and fragments.fragmented_out
+                    assert state not in waiting and fragments.tls.group.upper() == "X25519"
+                    waiting[state] = ip, send, fragments.tls.msk, packet
+                else:
+                    next_round.append((ip, send, fragments, packet))
+            active = next_round
+            if not active:
+                break
+
+        # Every peer verified protected success. Hold all final ACKs until
+        # the daemon has been sampled with all eight exchanges outstanding.
+        assert len(waiting) == OVERLAP and m1.count(db) == before
+        held = None if m1.PIPE else test.memory()
+        grants = set()
+        for ip, send, msk, packet in waiting.values():
+            reply = send(packet)
+            code, attrs, _ = m1.verify(packet, reply)
+            assert code == 2 and send(packet) == reply
+            m1.verify_keys(attrs[26], packet[4:20], msk)
+            assert attrs[64] == [struct.pack("!I", 13)] and attrs[65] == [struct.pack("!I", 6)]
+            assert attrs[81] == [b"\x0010"]
+            grant, = attrs[25]
+            assert grant not in grants
+            grants.add(grant)
+            row = db.execute("""SELECT g.cert_id, g.vlan_id, t.family, t.decision, t.tls_version,
+                                       t.tls_group FROM grants g JOIN auth_traces t
+                                ON g.trace_id=CAST(t.id AS TEXT) WHERE g.id=?""",
+                             (grant.decode(),)).fetchone()
+            assert row == (cert, 10, 6 if ip == lab.V6 else 4, "accept", "TLS1.3", "X25519")
+            assert m1.count(db) == before + len(grants)
+        return held
+
+
 def exercise(binary, root, ips):
     lab.fixtures(root)
     m1.build_peer(root)
@@ -89,8 +145,14 @@ def exercise(binary, root, ips):
             results = dict(stack=ips, launch_to_ready_ms=test.ready_ms,
                            invitation_to_first_accept_ms=elapsed,
                            accepts=EXTRA_EXCHANGES + 1, idle_kib=idle, after_kib=after)
+        held = overlapping_accepts(test, db, cert)
+        if not m1.PIPE:
+            completed = test.memory()
+            assert completed["VmHWM"] >= held["VmHWM"] >= after["VmHWM"]
+            results.update(overlap_accepts=OVERLAP, pending_ack_kib=held, completed_kib=completed)
     if m1.PIPE:
         print("Synthetic enrollment and repeated authorization passed", ips)
+        print("Overlapping EAP-TLS exchanges passed", OVERLAP, ips)
     else:
         print("M5 server measurements", json.dumps(results, sort_keys=True))
 
@@ -109,7 +171,7 @@ if __name__ == "__main__":
         version = subprocess.check_output([args.binary, "--version"], text=True, timeout=5)
         print("Linux", platform.release(), platform.machine(), "CPUs", os.cpu_count(),
               version.strip(), ssl.OPENSSL_VERSION)
-        print("UDP loopback, TLS1.3 X25519 EAP, sequential full exchanges with fragment retries")
+        print("UDP loopback, TLS1.3 X25519 EAP, serial retries then overlapping exchanges")
     for stack in m1.STACKS:
         with tempfile.TemporaryDirectory() as directory:
             exercise(args.binary.resolve(), Path(directory), stack)

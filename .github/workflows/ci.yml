@@ -55,6 +55,8 @@ jobs:
         run: python3 tests/management.py target/debug/radix-server
       - name: M5 binary relocation, migration and backup recovery
         run: python3 tests/recovery.py target/debug/radix-server
+      - name: M5 independent local operator during HTTPS outages
+        run: python3 tests/independent_recovery.py target/debug/radix-server
       - name: M6 read-only MCP, separate approval and outage recovery
         run: python3 tests/operations.py target/debug/radix-server
 

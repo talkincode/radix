@@ -24,6 +24,7 @@ import radsec
 PORT = 19443
 HYBRID = ssl.OPENSSL_VERSION_INFO >= (3, 5)
 SEARCH = "/v1/audit/search"
+GET = "/v1/policy/get"
 SET = "/v1/policy/set"
 ROLLBACK = "/v1/policy/rollback"
 
@@ -224,16 +225,21 @@ def snapshot(db):
 
 def fail_then_retry(test, db, ip, route, data, vlan, version):
     before = snapshot(db)
+    key = dict(device=data["device"])
+    original = test.post(ip, GET, key, token=m3.VIEWER)
+    assert original["policy_version"] == data["expected_version"]
     with db:
         db.execute("""CREATE TRIGGER fail_policy_audit BEFORE INSERT ON audit_logs
                       BEGIN SELECT RAISE(ABORT,'injected'); END""")
     try:
         test.post(ip, route, data, expected=503)
+        assert test.post(ip, GET, key) == original
         assert snapshot(db) == before
     finally:
         with db:
             db.execute("DROP TRIGGER fail_policy_audit")
     assert test.post(ip, route, data) == dict(vlan=vlan, policy_version=version)
+    assert test.post(ip, GET, key, token=m3.VIEWER) == dict(vlan=vlan, policy_version=version)
     action = "policy_set" if route == SET else "policy_rolled_back"
     assert db.execute("""SELECT actor,target_id,action FROM audit_logs
                          ORDER BY id DESC LIMIT 1""").fetchone() == ("owner", m3.DEVICE, action)
@@ -241,6 +247,30 @@ def fail_then_retry(test, db, ip, route, data, vlan, version):
     committed = snapshot(db)
     test.post(ip, route, data, expected=409)
     assert snapshot(db) == committed
+
+
+def policy_without_history(test, db, ip):
+    key = dict(device=m3.DEVICE)
+    before = snapshot(db)
+    version = db.execute("PRAGMA data_version").fetchone()
+    assert not m1.count(db, "grants")
+    for token in (m3.ADMIN, m3.VIEWER):
+        assert test.post(ip, GET, key, token=token) == dict(vlan=10, policy_version=1)
+        assert test.post(ip, GET, dict(device="b"), token=token) == dict(vlan=20, policy_version=2)
+        test.post(ip, GET, dict(device="missing"), token=token, expected=409)
+    for token in (test.unknown, m3.DISABLED):
+        for query in (key, dict(device="missing")):
+            test.post(ip, GET, query, token=token, expected=403)
+    for cert in (None, "a"):
+        test.post(ip, GET, key, cert=cert, expected=None)
+    for invalid in ({}, [m3.DEVICE], dict(device=""), dict(device="b\n"),
+                    dict(key, vlan=30), b'{"device":"b","device":"b"}'):
+        test.post(ip, GET, invalid, expected=400)
+    # The pipe driver boots a new server and refreshes NAS configuration for
+    # each request. A persistent HTTPS server must make no database commits.
+    if not m1.PIPE:
+        assert db.execute("PRAGMA data_version").fetchone() == version
+    assert snapshot(db) == before
 
 
 def exercise(binary, root, ips, *, resolve=None):
@@ -259,6 +289,7 @@ def exercise(binary, root, ips, *, resolve=None):
     change = dict(device=m3.DEVICE, expected_version=1, vlan=20)
     restore = dict(device=m3.DEVICE, expected_version=2, restore_version=1)
     with test.service() as db, m2.accounting(ip) as send:
+        policy_without_history(test, db, ip)
         grant = m1.authenticate(root, db, ip, "TLS1.3")
         test.private.append(grant)
         initial = diagnostics.event(db, grant, "lab", family, 10, "TLS1.3")
@@ -304,11 +335,25 @@ def exercise(binary, root, ips, *, resolve=None):
     ip = ips[-1]
     with test.service() as db:
         before = snapshot(db)
+        # Simulate conflicting direct provisioning of an existing revision.
+        # Neither readers nor writers may proceed until the original is restored.
+        with db:
+            db.execute("UPDATE device_policies SET vlan_id=40 WHERE device_id=?", (m3.DEVICE,))
+        try:
+            test.post(ip, GET, dict(device=m3.DEVICE), token=m3.VIEWER, expected=409)
+            test.post(ip, ROLLBACK, restore, expected=409)
+        finally:
+            with db:
+                db.execute("UPDATE device_policies SET vlan_id=20 WHERE device_id=?", (m3.DEVICE,))
+        assert snapshot(db) == before
         test.post(ip, ROLLBACK, restore, token=m3.VIEWER, expected=403)
         test.post(ip, ROLLBACK, dict(restore, restore_version=2), expected=400)
         test.post(ip, ROLLBACK, dict(restore, device="b"), expected=409)
         assert snapshot(db) == before
         fail_then_retry(test, db, ip, ROLLBACK, restore, 10, 3)
+        # Historical decisions still show version 2. A live read sees the rollback.
+        assert test.post(ip, SEARCH, query) == history
+        assert test.post(ip, GET, dict(device=m3.DEVICE)) == dict(vlan=10, policy_version=3)
         assert db.execute("""SELECT policy_version,vlan_id FROM policy_history
                              WHERE device_id=? ORDER BY policy_version""", (m3.DEVICE,)).fetchall() == [
             (1, 10), (2, 20), (3, 10)]
@@ -316,6 +361,8 @@ def exercise(binary, root, ips, *, resolve=None):
         m3.revoke(binary, test.path, expected=2)
         initial["revoked"] = current["revoked"] = True
         revoked = snapshot(db)
+        test.post(ip, GET, dict(device=m3.DEVICE), token=m3.VIEWER, expected=409)
+        assert test.post(ip, GET, dict(device="b")) == dict(vlan=20, policy_version=2)
         test.post(ip, SET, dict(change, expected_version=3), expected=409)
         test.post(ip, ROLLBACK, dict(restore, expected_version=3), expected=409)
         assert snapshot(db) == revoked
@@ -332,12 +379,15 @@ def exercise(binary, root, ips, *, resolve=None):
                     assert test.post(address, SEARCH, query, tls12=True) == history
                 if HYBRID:
                     assert test.post(address, SEARCH, query, groups=m1.BOTH) == history
+                    assert test.post(address, GET, dict(device="b"), groups=m1.BOTH) == dict(
+                        vlan=20, policy_version=2)
                 if mode == "disabled" and (c_hybrid or HYBRID and hasattr(ssl.SSLContext, "set_groups")):
                     test.post(address, SEARCH, query, groups=m1.HYBRID, expected=None)
                 if mode == "preferred":
                     m1.authenticate(root, db, address, "TLS1.3", expected="reject_revoked")
                     m1.authenticate(root, db, address, "TLS1.3", cert="b", expected_vlan=20)
             assert snapshot(db) == revoked
+    print("Current policy lookup without grants and after rollback passed", ips)
     print("Management search, role checks, policy retry, rollback and revocation passed", ips)
 
 

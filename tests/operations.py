@@ -1,6 +1,7 @@
 """M6. Verify least-privilege MCP access and local decisions during an outage."""
 import argparse
 from contextlib import contextmanager
+from copy import copy
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import m1_lab as lab
 import m2
 import m3
 import management
+import recovery
 
 
 VERSION = "2025-11-25"
@@ -147,6 +149,9 @@ def check_access(test, db, reader, event, change):
         assert reader.receive(None)["error"]["code"] == -32700
     reader.request("policy/set", change, error=-32601)
     reader.request("tools/call", dict(name="policy_set", arguments=change), error=-32602)
+    reader.request("tools/call", dict(name="policy_get", arguments=dict(device=m3.DEVICE)),
+                   error=-32602)
+    reader.request("tools/call", dict(name="policy_get", arguments=QUERY), error=-32602)
     for invalid in (dict(QUERY, limit=101), dict(QUERY, limit=0), dict(QUERY, role="admin"),
                     dict(QUERY, address="2001:db8::1/64"), dict(address=m2.FIRST)):
         reader.request("tools/call", dict(name="audit_search", arguments=invalid), error=-32602)
@@ -164,6 +169,26 @@ def check_access(test, db, reader, event, change):
         else:
             assert reader.search(denied=True) in denials
     assert management.snapshot(db) == before
+
+
+@contextmanager
+def storage_outage(test, db, event):
+    # Only the optional reader sees the disposable copy. Never move the live database.
+    isolated = copy(test)
+    isolated.path = test.root / "reader-only" / "snapshot.db"
+    with session(isolated) as reader:
+        error = reader.search(denied=True)
+        assert not isolated.path.exists()
+        with session(test, test.unknown) as other:
+            assert error == other.search(denied=True)
+        isolated.path.parent.mkdir()
+        recovery.backup(db, isolated.path)
+        assert reader.search() == [event]
+        # Remove access to the entire closed snapshot, including WAL sidecars.
+        isolated.path.parent.rename(test.root / "offline")
+        assert reader.search(denied=True) == error
+        assert not isolated.path.exists()
+        yield reader, isolated.path
 
 
 def exercise(binary, root, ips):
@@ -188,19 +213,26 @@ def exercise(binary, root, ips):
             # Kill only our MCP child between protected success and the final EAP ACK.
             m1.authenticate(root, db, last, "TLS1.3", before_ack=reader.interrupt)
 
-        # The local administrator applies the same change through a separate
-        # authenticated listener while the optional process is unavailable.
-        test.post(last, management.SET, change, token=m3.VIEWER, expected=403)
-        assert test.post(last, management.SET, change) == dict(vlan=30, policy_version=2)
-        assert db.execute("""SELECT actor,action,target_id FROM audit_logs
-                             ORDER BY id DESC LIMIT 1""").fetchone() == (
-            "owner", "policy_set", m3.DEVICE)
-        m1.authenticate(root, db, first, "TLS1.3", expected_vlan=30)
-        m3.revoke(binary, test.path, expected=2)
-        for ip in ips:
-            m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
-            m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
-        event["revoked"] = True
+        # Keep the primary adapter stopped and give a second reader no storage.
+        with storage_outage(test, db, event) as (isolated, path):
+            key = dict(device=m3.DEVICE)
+            assert test.post(last, management.GET, key) == dict(vlan=10, policy_version=1)
+            test.post(last, management.SET, change, token=m3.VIEWER, expected=403)
+            assert test.post(last, management.SET, change) == dict(vlan=30, policy_version=2)
+            assert test.post(last, management.GET, key) == dict(vlan=30, policy_version=2)
+            assert db.execute("""SELECT actor,action,target_id FROM audit_logs
+                                 ORDER BY id DESC LIMIT 1""").fetchone() == (
+                "owner", "policy_set", m3.DEVICE)
+            m1.authenticate(root, db, first, "TLS1.3", expected_vlan=30)
+            m3.revoke(binary, test.path, expected=2)
+            for ip in ips:
+                m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+                m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+            event["revoked"] = True
+            isolated.search(denied=True)
+            path.parent.mkdir()
+            recovery.backup(db, path)
+            assert isolated.search() == [event]
         with session(test) as reader:
             assert reader.search() == [event]
         m2.owners(db, ("lab", grant))

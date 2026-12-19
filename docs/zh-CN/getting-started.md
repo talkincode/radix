@@ -104,18 +104,19 @@ python3 tests/diagnostics.py target/debug/radix-server
 python3 tests/management.py target/debug/radix-server
 ```
 
-第一项测试检查地址复用，并区分 NAS 传输与终端地址。第二项检查 HTTPS 客户端认证、操作员权限以及修改和回滚策略后的 VLAN 分配。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在管理测试命令末尾加上 `--require-hybrid`。详见[实验部署](deployment.md#审计查询与策略管理)与 [M4 验证说明](../m4.md)。
+第一项测试检查地址复用，并区分 NAS 传输与终端地址。第二项先在没有授权记录时按设备查询当前策略，再检查 HTTPS 客户端认证、操作员权限、版本冲突和回滚后的 VLAN。预期看到 `Current policy lookup without grants and after rollback passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在管理测试命令末尾加上 `--require-hybrid`。详见[实验部署](deployment.md#审计查询与策略管理)与 [M4 验证说明](../m4.md)。
 
 ## 演练升级和恢复
 
-沿用 EAP-TLS 实验依赖，确保两种地址族的回环可用，UDP 18120–18121 端口空闲。脚本仅使用临时目录和合成凭据。
+沿用 EAP-TLS 实验依赖，确保两种地址族的回环可用，UDP 18120–18121、TCP 18443 和 19443 端口空闲。脚本仅使用临时目录和合成凭据。
 
 ```sh
 cargo build --locked --bin radix-server
 python3 tests/recovery.py target/debug/radix-server
+python3 tests/independent_recovery.py target/debug/radix-server
 ```
 
-在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。本测试验证服务端决策，终端连通性仍需实机验证。详见 [M5](../m5.md)。
+在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。第二项在两个 HTTPS 接口均不可用时使用本地管理员撤权。预期看到 `Offline revocation, stale restore refusal and authenticated policy rollback passed`。脚本通过独立记录识别过期备份。服务端决策和实机连通性需分别验证。详见 [M5](../m5.md)。
 
 ## 验证只读 MCP 与故障恢复
 
@@ -126,7 +127,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，验证本地认证、独立的管理员变更和吊销仍然有效。
+检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
 
 ## 验证单栈无回退
 

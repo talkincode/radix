@@ -74,6 +74,18 @@ pub struct AuditEvent {
     pub transport_tls_group: Option<String>,
 }
 
+pub(crate) fn can_read(
+    tx: &Transaction<'_>,
+    token: &[u8; 32],
+    allow_admin: bool,
+) -> rusqlite::Result<bool> {
+    tx.prepare(
+        "SELECT 1 FROM local_operators
+         WHERE token_hash=?1 AND enabled=1 AND (role='viewer' OR (?2 AND role='admin'))",
+    )?
+    .exists(rusqlite::params![&Sha256::digest(token)[..], allow_admin])
+}
+
 impl Store {
     /// Search address observations, including expired ones, in newest acceptance order.
     /// Authorization and diagnostics share one SQLite snapshot.
@@ -104,13 +116,7 @@ impl Store {
         allow_admin: bool,
     ) -> Result<Vec<AuditEvent>, AuditError> {
         let tx = self.0.unchecked_transaction()?;
-        if !tx
-            .prepare(
-                "SELECT 1 FROM local_operators
-                 WHERE token_hash=?1 AND enabled=1 AND (role='viewer' OR (?2 AND role='admin'))",
-            )?
-            .exists(rusqlite::params![&Sha256::digest(token)[..], allow_admin])?
-        {
+        if !can_read(&tx, token, allow_admin)? {
             return Err(AuditError::Forbidden);
         }
         if !(1..=100).contains(&limit) {

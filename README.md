@@ -14,9 +14,9 @@
 - Return a policy VLAN and an opaque grant reference in `Class`. Follow the session through accounting Start, Interim-Update and Stop when the NAS echoes that reference.
 - [Enroll and renew a device](docs/deployment.md#enroll-and-renew-a-device) using an administrator-approved signing request over HTTPS. Test a replacement issuer while the previous CA is still trusted.
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected. [Rehearse session checks](docs/m3.md#recheck-a-revoked-session) with a synthetic peer and [test DNS without fallback](docs/ipv6.md#isolated-loopback) in a disposable lab.
-- [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Administrators can change or roll back a device's VLAN for the next full authentication.
-- [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, then test a non-root Linux container on an isolated runner.
-- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Keep policy changes on the administrator channel.
+- [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Check current VLAN and revision by exact device ID over management HTTPS. Administrators can change or roll back a device's VLAN for the next full authentication.
+- [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner.
+- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running.
 
 ## Try it locally
 

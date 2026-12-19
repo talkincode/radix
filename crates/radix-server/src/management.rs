@@ -1,6 +1,8 @@
 //! The CLI, HTTPS and optional tools share a single allowlist of public diagnostic fields.
 use crate::https::{Response, Route};
-use radix_store::{AuditError, AuditEvent, AuditFilter, PolicyAction, PolicyError, Store};
+use radix_store::{
+    AuditError, AuditEvent, AuditFilter, PolicyAction, PolicyError, PolicySnapshot, Store,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -47,6 +49,12 @@ struct Search {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GetPolicy {
+    device: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Set {
     device: String,
     expected_version: i64,
@@ -84,6 +92,16 @@ pub(crate) fn audit(database: &Path, token: &[u8; 32], body: &[u8]) -> Response 
     }
 }
 
+pub(crate) fn get_policy(database: &Path, token: &[u8; 32], body: &[u8]) -> Response {
+    let Some(query) = object::<GetPolicy>(body) else {
+        return Response::Malformed;
+    };
+    let Ok(db) = Store::open_readonly(database) else {
+        return Response::Unavailable;
+    };
+    policy_response(db.current_policy(token, &query.device))
+}
+
 pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]) -> Response {
     let (device, expected, action) = match route {
         Route::Set => {
@@ -107,7 +125,11 @@ pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]
     if device.is_empty() || device.chars().any(char::is_control) {
         return Response::Malformed;
     }
-    match db.change_policy(token, &device, expected, action) {
+    policy_response(db.change_policy(token, &device, expected, action))
+}
+
+fn policy_response(result: Result<PolicySnapshot, PolicyError>) -> Response {
+    match result {
         Ok(policy) => Response::Json(json!({"vlan":policy.vlan, "policy_version":policy.version})),
         Err(PolicyError::Forbidden) => Response::Denied,
         Err(PolicyError::Invalid) => Response::Malformed,

@@ -184,11 +184,15 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
     https://radix.test:19443/v1/audit/search
 ```
 
+To read one device’s current configuration, keep the same TLS settings, token and headers. Change the path to `/v1/policy/get` and the body to `{"device":"lab-a"}`. An enabled `viewer` or `admin` can read a result such as `{"vlan":10,"policy_version":1}` before the first grant. Unavailable devices or inconsistent revisions return 409.
+
 Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Verify the device ID and current policy version before writing. If the version conflicts, check the current policy before retrying. Rollback restores a previous VLAN under a new version and preserves revocations. Changes apply at the next full authentication. Existing NAS sessions may remain connected.
 
 ## Upgrade and recover
 
 The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Only server startup upgrades the database to v7. Local operator commands require the current schema. Back up and restrict access to these records.
+
+Keep a separately protected local administrator credential. If both HTTPS listeners are down, use the local revocation command on the host. Follow the [outage rehearsal](m5.md#independent-local-operator) to recover management and verify revocations and policy versions before restoring enrollment. Check backup freshness against independent records.
 
 If reverting the binary, restore a compatible database snapshot and reconcile all later revocations and policy changes before restoring access. Never point an old writer at the upgraded schema.
 
@@ -211,7 +215,7 @@ python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. Leave UDP 18120–18121 and TCP 18443 free.
+The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and process lifetime peak while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
 
 The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
 
@@ -225,4 +229,4 @@ This feature is off by default. On a trusted Unix host, [provision a dedicated v
 target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
 ```
 
-Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Restart the MCP child after token rotation. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running.
+Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Restart the MCP child after token rotation. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read current policy.

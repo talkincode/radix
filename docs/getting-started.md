@@ -104,18 +104,19 @@ python3 tests/diagnostics.py target/debug/radix-server
 python3 tests/management.py target/debug/radix-server
 ```
 
-The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second checks HTTPS client authentication, operator permissions and VLAN selection after a change and rollback. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
+The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second reads current policy without prior grants, then checks HTTPS credentials, permissions, revision conflicts and VLANs after rollback. Expect `Current policy lookup without grants and after rollback passed`. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
 
 ## Rehearse an upgrade and restore
 
-Use the EAP-TLS lab dependencies and both loopback families with UDP ports 18120–18121 free. The exercise uses temporary directories and synthetic credentials.
+Use the EAP-TLS lab dependencies and both loopback families with UDP ports 18120–18121 and TCP ports 18443 and 19443 free. The exercise uses temporary directories and synthetic credentials.
 
 ```sh
 cargo build --locked --bin radix-server
 python3 tests/recovery.py target/debug/radix-server
+python3 tests/independent_recovery.py target/debug/radix-server
 ```
 
-Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The exercise verifies server decisions. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
+Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The second exercise revokes through a local administrator while both HTTPS services are down. Expect `Offline revocation, stale restore refusal and authenticated policy rollback passed`. The test checks freshness against an independent record. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
 
 ## Test read-only MCP and outage recovery
 
@@ -126,7 +127,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and verifies local authentication, separate administrator changes and revocation.
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
 
 ## Verify each stack without fallback
 

@@ -35,7 +35,61 @@ fn remember(tx: &Transaction<'_>, device: &str, policy: PolicySnapshot) -> Resul
     Ok(())
 }
 
+// Direct provisioning can precede the first managed change. Reads and writes
+// must agree on whether this version identifies a single, current VLAN.
+fn checked_policy(
+    tx: &Transaction<'_>,
+    device: &str,
+) -> Result<(PolicySnapshot, bool), PolicyError> {
+    tx.query_row(
+        "SELECT p.vlan_id,p.policy_version,h.device_id IS NOT NULL
+         FROM device_policies p
+         JOIN devices d ON d.id=p.device_id
+         JOIN users u ON u.id=d.user_id
+         LEFT JOIN policy_history h USING(device_id,policy_version)
+         WHERE p.device_id=?1 AND d.status='active' AND u.status='active'
+           AND (h.device_id IS NULL OR h.vlan_id=p.vlan_id)
+           AND NOT EXISTS (SELECT 1 FROM policy_history newer
+                           WHERE newer.device_id=p.device_id AND newer.policy_version>p.policy_version)
+           AND NOT EXISTS (
+               SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
+               WHERE c.device_id=p.device_id AND (g.policy_version>p.policy_version
+                  OR (g.policy_version=p.policy_version AND g.vlan_id<>p.vlan_id)))",
+        [device],
+        |row| {
+            Ok((
+                PolicySnapshot {
+                    vlan: row.get(0)?,
+                    version: row.get(1)?,
+                },
+                row.get(2)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or(PolicyError::Conflict)
+}
+
 impl Store {
+    /// Read the configured policy by exact device ID in the same snapshot as
+    /// the operator check. Neither a grant nor an address observation is needed.
+    pub fn current_policy(
+        &self,
+        token: &[u8; 32],
+        device: &str,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        if !crate::diagnostics::can_read(&tx, token, true)? {
+            return Err(PolicyError::Forbidden);
+        }
+        if device.is_empty() || device.chars().any(char::is_control) {
+            return Err(PolicyError::Invalid);
+        }
+        let (policy, _) = checked_policy(&tx, device)?;
+        tx.commit()?;
+        Ok(policy)
+    }
+
     /// Change an active device's policy only if the administrator's version
     /// is still current. Even rollback issues a fresh version so that old
     /// grants and pending signed replies cannot become valid again.
@@ -57,29 +111,10 @@ impl Store {
             .checked_add(1)
             .ok_or(PolicyError::Conflict)?;
 
-        // Direct provisioning can precede the first managed change. Never
-        // reuse a revision or assign two VLANs to the same revision.
-        let (current, recorded): (u16, bool) = tx
-            .query_row(
-                "SELECT p.vlan_id, h.device_id IS NOT NULL
-                 FROM device_policies p
-                 JOIN devices d ON d.id=p.device_id
-                 JOIN users u ON u.id=d.user_id
-                 LEFT JOIN policy_history h USING(device_id,policy_version)
-                 WHERE p.device_id=?1 AND p.policy_version=?2
-                   AND d.status='active' AND u.status='active'
-                   AND (h.device_id IS NULL OR h.vlan_id=p.vlan_id)
-                   AND NOT EXISTS (SELECT 1 FROM policy_history
-                                   WHERE device_id=?1 AND policy_version>?2)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM certificates c JOIN grants g ON g.cert_id=c.id
-                       WHERE c.device_id=?1 AND (g.policy_version>?2
-                          OR (g.policy_version=?2 AND g.vlan_id<>p.vlan_id)))",
-                params![device, expected_version],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(PolicyError::Conflict)?;
+        let (current, recorded) = checked_policy(&tx, device)?;
+        if current.version != expected_version {
+            return Err(PolicyError::Conflict);
+        }
 
         let (vlan, event, reason) = match action {
             PolicyAction::Set(vlan @ 1..=4094) => {
@@ -106,14 +141,7 @@ impl Store {
             _ => return Err(PolicyError::Invalid),
         };
         if !recorded {
-            remember(
-                &tx,
-                device,
-                PolicySnapshot {
-                    vlan: current,
-                    version: expected_version,
-                },
-            )?;
+            remember(&tx, device, current)?;
         }
         let next = PolicySnapshot { vlan, version };
         remember(&tx, device, next)?;
@@ -180,6 +208,37 @@ mod tests {
     }
 
     #[test]
+    fn policy_read_checks_roles_and_owner_without_requiring_a_grant() -> rusqlite::Result<()> {
+        let store = fixture()?;
+        let before = store.0.total_changes();
+        for token in [ADMIN, [2; 32]] {
+            assert_eq!(
+                store.current_policy(&token, "a"),
+                Ok(PolicySnapshot {
+                    vlan: 10,
+                    version: 3
+                })
+            );
+            for device in ["A", "disabled", "inactive", "empty", "missing"] {
+                assert_eq!(
+                    store.current_policy(&token, device),
+                    Err(PolicyError::Conflict)
+                );
+            }
+        }
+        for token in [[3; 32], [4; 32]] {
+            for device in ["a", "missing"] {
+                assert_eq!(
+                    store.current_policy(&token, device),
+                    Err(PolicyError::Forbidden)
+                );
+            }
+        }
+        assert_eq!(store.0.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
     fn only_an_enabled_admin_can_change_an_active_current_policy() -> rusqlite::Result<()> {
         let mut store = fixture()?;
         let before = store.0.total_changes();
@@ -230,6 +289,10 @@ mod tests {
         )?;
         // The live policy and the upgrade snapshot agree, but a legacy grant
         // would assign a different VLAN to that same revision.
+        assert_eq!(
+            store.current_policy(&ADMIN, "a"),
+            Err(PolicyError::Conflict)
+        );
         assert_eq!(
             store.change_policy(&ADMIN, "a", 3, Set(30)),
             Err(PolicyError::Conflict)

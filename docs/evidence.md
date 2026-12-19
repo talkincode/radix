@@ -1,0 +1,23 @@
+# A01–A13 verification record
+
+[Acceptance criteria](roadmap.md#acceptance-scenarios) · [Capability matrix](roadmap.md#acceptance-matrix) · [Hardware pilot](routeros.md)
+
+The [Linux run](https://github.com/talkincode/radix/actions/runs/50493838038) for [af6503f](https://github.com/talkincode/radix/commit/af6503f938d2fe53d67413da1e3ad7108790479d) passed all four jobs. The [protocol job](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155191) used loopback clients. The [hybrid job](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155429) also exercised disposable single-stack namespaces. The two native container jobs covered amd64 and arm64. This checkpoint predates current policy reads, independent HTTPS recovery, the MCP storage outage and the eight overlapping authentications. Those additions have separate test paths below.
+
+Run the commands in [getting started](getting-started.md) or the [workflow](../.github/workflows/ci.yml) on a disposable Linux runner. Use temporary synthetic identities only. Pipe mode exercises application handlers and does not establish socket behavior. All hardware checks remain open. Authorization, protocol replies, observed NAS state and endpoint traffic are independent results.
+
+| ID | Reproducible software evidence | Remaining evidence |
+| --- | --- | --- |
+| A01 | [EAP-TLS](../tests/m1.py) verifies the enrolled credential and distinguishes rejection reasons. [HTTPS](../tests/enrollment.py) installs the issued leaf before authentication. | Physical admission |
+| A02 | [Supplicant](../tests/eapol.py) and [peer](../tests/m1.py) verify TLS 1.2 and 1.3, keys, fragmentation, timeout and replay. [Measurements](../tests/measure.py) also hold eight TLS 1.3 final acknowledgments. | Device interoperability and loss on the pilot network |
+| A03 | [Ownership](../tests/m2.py) and [reassignment](../tests/enforcement.py) preserve a newer grant through late events and distinguish two NAS devices with identical session IDs. [Current policy](../tests/management.py) is independent of grant history. | NAS Class echo and port mapping |
+| A04 | [Revocation](../tests/m3.py) rolls back failed writes and denies A after restart. [Independent inventory](../tests/enforcement.py) discards a pre-crash observation and checks current ownership and privileges again. | Power loss and real enforcement recovery |
+| A05 | [VLAN decisions](../tests/m2.py) verify signed VLAN 10 and 20 attributes. | Both ports, assigned addresses, permitted resources and isolation on hardware |
+| A06 | [Synthetic control](../tests/enforcement.py) separates a matching reply, a lost reply, peer removal, accounting Stop and reauthentication. A is rejected and B retains its binding. | Real control exchange, NAS removal and endpoint traffic remain unknown |
+| A07 | [Restore](../tests/recovery.py), [independent operator](../tests/independent_recovery.py) and [MCP outage](../tests/operations.py) exercise stale backup refusal by the harness, local revocation and management recovery before enrollment. | Off-network bootstrap and independent management over a separate network |
+| A08 | [Namespace runner](../tests/isolated-loopback.sh) checks both missing fallback routes. [DNS](../tests/lab_dns.py) drives enrollment, renewal and management. [Single-stack suites](../tests/single_stack.py) exercise EAP and accounting over UDP and RadSec. | Host and external DNS, off-host paths, IPv6 dynamic authorization per transport and hardware |
+| A09 | [Dual-stack sessions](../tests/m2.py) retain their policy assignments. | Force both traffic families for both VLANs. Isolation is unknown |
+| A10 | [Address history](../tests/diagnostics.py) and [owner changes](../tests/enforcement.py) exercise rotation, overlap, grant replacement and delayed Start and Stop. | Real address rotation and independent observation of the target |
+| A11 | [Reauthentication](../tests/enforcement.py) denies A while B succeeds. The simulated peer preserves B before and after reuse. | Existing and fresh IPv4 and IPv6 traffic for both devices remain unknown |
+| A12 | [EAP](../tests/m1.py), [RadSec](../tests/radsec.py), [enrollment](../tests/enrollment.py) and [management](../tests/management.py) verify negotiated groups under preferred, disabled and required modes. Run each with the hybrid requirement enabled. | Pilot client and NAS interoperability, including reuse |
+| A13 | [Issuer rotation](../tests/m3.py) and [renewal](../tests/enrollment.py) distinguish equal serials, retire and restore trust, and keep revoked credentials denied. | Trust administration roles and field rotation |

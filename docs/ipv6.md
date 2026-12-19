@@ -36,6 +36,8 @@ Test authentication transport and endpoint access independently. A switch can fo
 
 HTTPS enrollment, renewal and management use a [single-name DNS fixture](../tests/lab_dns.py) on a temporary UDP loopback port. The clients request only A on IPv4 and only AAAA on IPv6. Missing data and a wrong-family response each fail after one query. Restoring the record allows the tests to connect to the returned address and verify `radix.test`. The fixture bypasses the host resolver and leaves its configuration unchanged. Pipe mode tests only the DNS frames.
 
+[Linux CI](https://github.com/talkincode/radix/actions/runs/50493838038/job/155802155429) verified enrollment and management with UDP DNS in each namespace. Before and after the suites, the IPv4-only run reported `EADDRNOTAVAIL` for the IPv6 probe. The IPv6-only run reported `ENETUNREACH` for the IPv4 probe.
+
 EAP and accounting over UDP and RadSec use explicit loopback addresses. The [revocation exercise](m3.md#recheck-a-revoked-session) uses a synthetic control peer on stdio. This suite cannot validate external DNS or routing, a physical NAS, dynamic authorization, or endpoint traffic. A08 stays open pending those checks. A09 and A11 need separate hardware evidence for both endpoint families.
 
 ## Evidence

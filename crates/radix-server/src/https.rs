@@ -41,13 +41,17 @@ pub(crate) enum Route {
     Enroll,
     Renew,
     Audit,
+    GetPolicy,
     Set,
     Rollback,
 }
 
 impl Route {
     fn management(self) -> bool {
-        matches!(self, Self::Audit | Self::Set | Self::Rollback)
+        matches!(
+            self,
+            Self::Audit | Self::GetPolicy | Self::Set | Self::Rollback
+        )
     }
 }
 
@@ -117,6 +121,7 @@ fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, 
         "/v1/enroll" => Route::Enroll,
         "/v1/renew" => Route::Renew,
         "/v1/audit/search" => Route::Audit,
+        "/v1/policy/get" => Route::GetPolicy,
         "/v1/policy/set" => Route::Set,
         "/v1/policy/rollback" => Route::Rollback,
         _ => return None,
@@ -320,7 +325,7 @@ impl Transport {
         request: Request,
         sender: mpsc::Sender<Job>,
     ) -> Response {
-        if request.route == Route::Audit {
+        if matches!(request.route, Route::Audit | Route::GetPolicy) {
             let Endpoint::Management { database, readers } = &self.endpoint else {
                 return Response::Denied;
             };
@@ -336,7 +341,11 @@ impl Transport {
                 {
                     return Response::Denied;
                 }
-                management::audit(&path, &request.token, &request.body)
+                if request.route == Route::GetPolicy {
+                    management::get_policy(&path, &request.token, &request.body)
+                } else {
+                    management::audit(&path, &request.token, &request.body)
+                }
             });
             return timeout(LIMIT, task)
                 .await
@@ -390,9 +399,10 @@ impl Transport {
         let response = if let Some(request) = request {
             let current = match (request.route, session.peer_certificates()) {
                 (Route::Enroll, None | Some([])) => Ok(None),
-                (Route::Renew | Route::Audit | Route::Set | Route::Rollback, Some(chain)) => {
-                    self.server.client(chain).map(Some)
-                }
+                (
+                    Route::Renew | Route::Audit | Route::GetPolicy | Route::Set | Route::Rollback,
+                    Some(chain),
+                ) => self.server.client(chain).map(Some),
                 _ => Err("https_invalid_client"),
             };
             if let Ok(current) = current {

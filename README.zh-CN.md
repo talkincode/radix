@@ -14,9 +14,9 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 按策略返回 VLAN，并在 `Class` 中携带不透明的授权标识。NAS 原样回传该标识时，可通过计费报文 Start、Interim-Update 和 Stop 跟踪会话。
 - 使用管理员批准的签名请求，通过 HTTPS [登记和续期设备证书](docs/zh-CN/deployment.md#登记和续期设备证书)。保留对旧 CA 的信任时，可先验证新 CA 签发的凭据。
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。可在一次性实验环境中用合成对端[复查会话归属](docs/m3.md#recheck-a-revoked-session)，并[验证单栈 DNS 无回退](docs/ipv6.md#isolated-loopback)。
-- 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
-- 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，并在隔离的 Linux 测试机上验证非 root 容器。
-- 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。策略变更仍由管理员通过独立的管理接口执行。
+- 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。通过管理 HTTPS 接口按设备 ID 核对当前 VLAN 和版本。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
+- 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，模拟 HTTPS 故障期间由本地操作员恢复服务，并在隔离的 Linux 测试机上验证非 root 容器。
+- 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。查询当前策略和修改策略均通过独立的管理接口执行。读取进程不可用时仍能认证。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
 
