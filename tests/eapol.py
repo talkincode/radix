@@ -16,7 +16,9 @@ def attempt(root, db, name, version):
     # Both peers present the same outer identity. Force the target version and
     # check Radix's observation, since supplicant builds vary in TLS support.
     v13 = version == "TLS1.3"
-    phase = f"tls_disable_tlsv1_2={int(v13)} tls_disable_tlsv1_3={int(not v13)}"
+    # Keep the enabled versions contiguous for OpenSSL's ClientHello.
+    phase = ("tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 "
+             f"tls_disable_tlsv1_2={int(v13)} tls_disable_tlsv1_3={int(not v13)}")
     config = root / "supplicant.conf"
     config.write_text(f"""network={{
     ssid="radix-lab"
