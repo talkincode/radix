@@ -17,16 +17,17 @@ class LabDNS:
         self.pipe = pipe
         self.queries = 0
 
-    def answer(self, request):
+    def answer(self, request, *, addresses=LOOPBACK, recursion_desired=False):
         # Accept only one IN question of the selected type, even during failures.
-        assert request[2:] == (struct.pack("!5H", 0, 1, 0, 0, 0) + QNAME
+        flags = 0x0100 if recursion_desired else 0
+        assert request[2:] == (struct.pack("!5H", flags, 1, 0, 0, 0) + QNAME
                                + struct.pack("!HH", QTYPE[self.family], 1))
         self.queries += 1
         count = int(self.record is not None)
-        response = request[:2] + struct.pack("!5H", 0x8400, 1, count, 0, 0) + request[12:]
+        response = request[:2] + struct.pack("!5H", 0x8400 | flags, 1, count, 0, 0) + request[12:]
         if not count:
             return response
-        data = socket.inet_pton(*LOOPBACK[self.record])
+        data = socket.inet_pton(*addresses[self.record])
         # Owner points to the question at byte 12. Use a zero TTL for recovery.
         return response + struct.pack("!HHHIH", 0xc00c, QTYPE[self.record], 1, 0, len(data)) + data
 

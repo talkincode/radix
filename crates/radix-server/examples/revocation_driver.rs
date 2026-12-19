@@ -113,7 +113,7 @@ fn check(store: &Store, token: &[u8; 32], claim: &SessionClaim<'_>) -> Result<()
     }
 }
 
-fn attempt(path: &Path, frames: &Frames) -> Result<&'static str, &'static str> {
+fn attempt(path: &Path, frames: &Frames, radsec: bool) -> Result<&'static str, &'static str> {
     let request: Attempt = receive(frames).ok_or("unknown")?;
     let token = decode(&Zeroizing::new(request.token)).ok_or("denied")?;
     let token = token.as_slice().try_into().map_err(|_| "denied")?;
@@ -159,7 +159,14 @@ fn attempt(path: &Path, frames: &Frames) -> Result<&'static str, &'static str> {
     };
     let sent = decode(&Zeroizing::new(reply.request)).ok_or("unknown")?;
     let received = decode(&Zeroizing::new(reply.response)).ok_or("unknown")?;
-    match evidence.verify(secret.as_bytes(), &sent, &received) {
+    // Select the expected profile at launch, never from a peer's reply.
+    // The session token above always uses the private NAS key.
+    let reply = if radsec {
+        evidence.verify_radsec(&sent, &received)
+    } else {
+        evidence.verify(secret.as_bytes(), &sent, &received)
+    };
+    match reply {
         Ok(DisconnectReply::Ack) => Ok("ack"),
         Ok(DisconnectReply::Nak) => Ok("nak"),
         Err(_) => Err("unknown"),
@@ -168,13 +175,13 @@ fn attempt(path: &Path, frames: &Frames) -> Result<&'static str, &'static str> {
 
 fn main() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [flag, path] = args.as_slice() else {
-        return Err("expected --database PATH");
+    let [flag, path, options @ ..] = args.as_slice() else {
+        return Err("expected --database PATH [--radsec]");
     };
-    if flag != "--database" || path.is_empty() {
-        return Err("expected --database PATH");
+    if flag != "--database" || path.is_empty() || !(options.is_empty() || options == ["--radsec"]) {
+        return Err("expected --database PATH [--radsec]");
     }
-    let outcome = attempt(Path::new(path), &input()).unwrap_or_else(|e| e);
+    let outcome = attempt(Path::new(path), &input(), !options.is_empty()).unwrap_or_else(|e| e);
     let result = json!({"event":"result","outcome":outcome,"enforcement":"unknown"});
     writeln!(io::stdout().lock(), "{result}").map_err(|_| "result output failed")
 }

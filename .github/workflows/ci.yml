@@ -82,6 +82,8 @@ jobs:
         run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
       - name: A08 isolated loopback, DNS and session rechecks without fallback
         run: bash tests/isolated-loopback.sh target/debug/radix-server
+      - name: A08 system resolver and HTTPS across isolated single-stack links
+        run: bash tests/isolated-resolver.sh target/debug/radix-server
 
   container:
     strategy:

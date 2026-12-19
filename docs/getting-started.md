@@ -78,7 +78,7 @@ python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 ```
 
-The second test binds two UDP sockets on temporary loopback ports. A synthetic peer exchanges Disconnect frames and the Rust driver verifies them over stdio. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Expect `Synthetic Disconnect: paired loopback UDP` and `Hardware removal and endpoint traffic remain unknown.`
+The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
@@ -131,11 +131,12 @@ Check for `Read-only MCP, role changes, independent policy approval and outage r
 
 ## Verify each stack without fallback
 
-Run as an unprivileged user on a disposable Linux runner with sudo, iproute2, util-linux, GCC, OpenSSL development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The script configures loopback in two new network namespaces and drops privileges before running the tests.
+Use a disposable Linux runner as a non-root user with sudo. Install iproute2, util-linux, procps, GCC, OpenSSL 3.5 or later with development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The resolver test expects glibc, `/var/run` pointing to `/run`, veth support and permission to create network, mount and PID namespaces. Both scripts drop privileges before running Radix and its clients.
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
+bash tests/isolated-resolver.sh target/debug/radix-server
 ```
 
-The test fails if the other loopback address is reachable. Enrollment and management clients query A or AAAA over UDP loopback. Missing or wrong-family records must stop the request. Restoring the record allows certificate validation and normal requests. See [the test scope](ipv6.md#isolated-loopback) for host resolver, external DNS, routing and endpoint gaps.
+The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.

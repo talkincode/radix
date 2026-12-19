@@ -78,7 +78,7 @@ python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 ```
 
-第二项测试在回环地址上绑定两个临时 UDP 端口，合成对端交换 Disconnect 报文，Rust 驱动通过标准输入输出接收并校验报文。测试检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP` 和 `Hardware removal and endpoint traffic remain unknown.`
+第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
@@ -131,11 +131,12 @@ python3 tests/operations.py target/debug/radix-server
 
 ## 验证单栈无回退
 
-仅在一次性 Linux 测试机上，以普通用户运行。需要 sudo、iproute2、util-linux、GCC、OpenSSL 开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。脚本在两个新建的网络命名空间内分别配置回环地址，然后降低权限运行测试。
+仅在一次性 Linux 测试机上，以有 sudo 权限的普通用户运行。需要 iproute2、util-linux、procps、GCC、OpenSSL 3.5 或更高版本及其开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。系统解析器测试要求使用 glibc，`/var/run` 指向 `/run`，内核支持 veth，并允许创建网络、挂载和 PID 命名空间。两个脚本均在降低权限后运行 Radix 与客户端。
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
+bash tests/isolated-resolver.sh target/debug/radix-server
 ```
 
-如果另一种地址族的回环地址仍可达，测试会失败。注册与管理客户端向回环 UDP 测试服务查询 A 或 AAAA。无记录或地址族错误时必须停止，恢复记录后重新校验证书并完成请求。此检查未覆盖系统解析器、外部 DNS、实际路由和终端连通性。详见[单栈验证范围](../ipv6.md#isolated-loopback)。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。无记录或应答地址族错误时必须阻止写入。恢复记录后，两种单栈环境均应输出 `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.`。外部 DNS、实际路由与终端连通性仍需现场验证。

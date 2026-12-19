@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing, contextmanager
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -237,7 +238,7 @@ post_quantum = "{mode}"
         events = [json.loads(line) for line in self.log.read_bytes()[offset:].splitlines()
                   if line.startswith(b"{")]
         [event] = [e for e in events if e["event"] == "enrollment" and e["status"] == 200]
-        assert event["family"] == (6 if ip == lab.V6 else 4) and event["mode"] == self.mode
+        assert event["family"] == ipaddress.ip_address(ip).version and event["mode"] == self.mode
         assert event["tls_version"] == "TLS1.3"
         if groups == m1.BOTH and self.mode != "disabled":
             assert event["tls_group"] == m1.HYBRID

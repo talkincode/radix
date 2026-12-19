@@ -1,6 +1,7 @@
 """A03, A04, A06, A08, A10 and A12. Manage live EAP policy over mutual TLS."""
 import argparse
 from contextlib import closing, contextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -199,7 +200,7 @@ post_quantum = "{mode}"
         events = [json.loads(line) for line in self.log.read_bytes()[offset:].splitlines()
                   if line.startswith(b"{")]
         [event] = [e for e in events if e["event"] == "management"]
-        assert event["family"] == (6 if ip == lab.V6 else 4) and event["mode"] == self.mode
+        assert event["family"] == ipaddress.ip_address(ip).version and event["mode"] == self.mode
         assert event["status"] == expected
         assert event["tls_version"] == ("TLS1.2" if tls.get("tls12") else "TLS1.3")
         if tls.get("tls12"):

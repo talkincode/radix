@@ -1,6 +1,6 @@
-"""A04, A06, A10 and A11. Rehearse revocation with a synthetic NAS and a stdio verifier."""
+"""A04, A06, A08, A10 and A11. Rehearse revocation with synthetic UDP and RadSec peers."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 import lab_disconnect
+import lab_radsec
 import m1
 import m1_lab as lab
 import m2
@@ -44,11 +45,14 @@ def receive(proc):
 
 
 @contextmanager
-def attempt(binary, root, key, grant, *, device=m3.DEVICE, token=m3.ADMIN):
+def attempt(binary, root, key, grant, *, device=m3.DEVICE, token=m3.ADMIN, radsec=False):
     # Keep stdin open until the driver exits. EOF must not substitute for a timeout.
     driver = binary.parent / "examples/revocation_driver"
     env = dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode())
-    with subprocess.Popen([driver, "--database", root / "test.db"], env=env,
+    args = [driver, "--database", root / "test.db"]
+    if radsec:
+        args.append("--radsec")
+    with subprocess.Popen(args, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
@@ -73,6 +77,7 @@ class Peer:
     def __init__(self, slots):
         self.slots = slots.copy()
         self.ids = set()
+        self.channel = None
 
     def phase(self, proc, event):
         message = receive(proc)
@@ -88,7 +93,7 @@ class Peer:
 
     def challenge(self, proc, observation):
         nonce = self.phase(proc, "compare_remove")
-        return lab_disconnect.LabDisconnect(observation, nonce)
+        return lab_disconnect.LabDisconnect(observation, nonce, self.channel)
 
 
 def record(ip, key, status, *grants):
@@ -110,6 +115,16 @@ def check_log(root, grants):
 
 
 def exercise(binary, root, ips):
+    scenario(binary, root, ips, radsec=False)
+    # Use independent state for each control transport. Never retry one
+    # removal over a different connection or address family.
+    for ip in ips:
+        directory = root / ("radsec6" if ip == lab.V6 else "radsec4")
+        directory.mkdir()
+        scenario(binary, directory, [ip], radsec=True)
+
+
+def scenario(binary, root, ips, *, radsec):
     m1.build_peer(root)
     lab.fixtures(root)
     driver = binary.parent / "examples/packet_driver" if m1.PIPE else binary
@@ -133,7 +148,7 @@ def exercise(binary, root, ips):
         peer = Peer(slots)
 
         def start(key=PRIMARY, **opts):
-            return attempt(binary, root, key, slots[key], **opts)
+            return attempt(binary, root, key, slots[key], radsec=radsec, **opts)
 
         with start() as proc:
             result(proc, "ineligible")
@@ -146,7 +161,11 @@ def exercise(binary, root, ips):
 
     grants = [*slots.values(), *replacements.values()]
     check_log(root, grants)
-    with lab.server(driver, root, **config) as db:
+    stream = lab_radsec.paired(root, ips[0]) if radsec else nullcontext()
+    with lab.server(driver, root, **config) as db, stream as channel:
+        peer.channel = channel
+        if channel:
+            channel.interim(PRIMARY, slots[PRIMARY])
         assert m3.snapshot(db) == committed
         for token in (m3.VIEWER, m3.DISABLED, secrets.token_bytes(32)):
             with start(token=token) as proc:
@@ -156,7 +175,7 @@ def exercise(binary, root, ips):
         with start(sibling, device="b") as proc:
             result(proc, "ineligible")
         for wrong in (sibling, LOST):
-            with attempt(binary, root, wrong, slots[PRIMARY]) as proc:
+            with attempt(binary, root, wrong, slots[PRIMARY], radsec=radsec) as proc:
                 result(proc, "ineligible")
         # A reply with just one mismatched field must fail, even with a fresh ID.
         for field, value in (("nas", "other"), ("session", LOST[1].hex()),
@@ -266,12 +285,18 @@ def exercise(binary, root, ips):
                 m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
             grants.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20))
         assert peer.slots[sibling] == slots[sibling]
+        if channel:
+            channel.interim(sibling, slots[sibling])
         owners(db, peer.slots)
         m2.addresses(db, slots[sibling], *SHARED)
         assert m3.snapshot(db)[:4] == committed[:4]
     check_log(root, grants)
     print("Reassignment, delayed events, ambiguous Start, A denial and B reauthentication passed")
-    print("Synthetic Disconnect:", "in-memory frames" if m1.PIPE else "paired loopback UDP")
+    if radsec:
+        medium = "memory BIOs" if m1.PIPE else "loopback TCP"
+        print("Synthetic Disconnect: reused RadSec over", medium, ips[0])
+    else:
+        print("Synthetic Disconnect:", "in-memory frames" if m1.PIPE else "paired loopback UDP")
     print("Hardware removal and endpoint traffic remain unknown.")
 
 

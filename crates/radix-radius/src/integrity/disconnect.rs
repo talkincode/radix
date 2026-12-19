@@ -34,6 +34,26 @@ impl DisconnectEvidence<'_> {
         if secret.len() < 16 {
             return Err(DropReason::Integrity);
         }
+        self.verify_pair(secret, request, response)
+    }
+
+    /// Check the wire format inside the lab's authenticated RadSec channel.
+    /// The RFC 6614 value is public. A matching pair does not authenticate the
+    /// sender or prove that TLS was used. Never use this method for UDP.
+    pub fn verify_radsec(
+        &self,
+        request: &[u8],
+        response: &[u8],
+    ) -> Result<DisconnectReply, DropReason> {
+        self.verify_pair(b"radsec", request, response)
+    }
+
+    fn verify_pair(
+        &self,
+        secret: &[u8],
+        request: &[u8],
+        response: &[u8],
+    ) -> Result<DisconnectReply, DropReason> {
         let reply = match response.first() {
             Some(41) => DisconnectReply::Ack,
             Some(42) => DisconnectReply::Nak,
