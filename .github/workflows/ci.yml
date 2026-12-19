@@ -51,6 +51,8 @@ jobs:
         run: python3 tests/management.py target/debug/radix-server
       - name: M5 binary relocation, migration and backup recovery
         run: python3 tests/recovery.py target/debug/radix-server
+      - name: M6 read-only MCP, separate approval and outage recovery
+        run: python3 tests/operations.py target/debug/radix-server
 
   hybrid:
     runs-on: ubuntu-26.04
@@ -93,11 +95,15 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools gcc openssl libssl-dev pkg-config
           rustup target add "$TARGET"
           export "CC_${TARGET//-/_}=musl-gcc"
           cargo build --release --locked --target "$TARGET" --bin radix-server
           file "target/$TARGET/release/radix-server"
+      - name: M5 native enrollment and EAP memory measurements
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 tests/measure.py "target/$TARGET/release/radix-server"
       - name: M5 isolated non-root image and volume recovery
         env:
           TARGET: ${{ matrix.target }}

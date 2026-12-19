@@ -112,3 +112,14 @@ python3 tests/recovery.py target/debug/radix-server
 ```
 
 在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。本测试验证服务端决策，终端连通性仍需实机验证。详见 [M5](../m5.md)。
+
+## 验证只读 MCP 与故障恢复
+
+在 Unix 实验主机上沿用管理接口测试依赖，保持 TCP 19443、UDP 18120–18121 及两种回环地址可用。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/operations.py target/debug/radix-server
+```
+
+检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，验证本地认证、独立的管理员变更和吊销仍然有效。

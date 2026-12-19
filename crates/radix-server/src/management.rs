@@ -1,6 +1,6 @@
-//! The CLI and HTTPS share a single allowlist of public diagnostic fields.
+//! The CLI, HTTPS and optional tools share a single allowlist of public diagnostic fields.
 use crate::https::{Response, Route};
-use radix_store::{AuditError, AuditFilter, PolicyAction, PolicyError, Store};
+use radix_store::{AuditError, AuditEvent, AuditFilter, PolicyAction, PolicyError, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -13,21 +13,29 @@ pub(crate) fn search(
 ) -> Result<Value, AuditError> {
     let store = Store::open_readonly(database)?;
     let events = store.audit_search(token, address, limit)?;
-    Ok(Value::Array(
+    Ok(project(events, true))
+}
+
+pub(crate) fn project(events: Vec<AuditEvent>, include_nas: bool) -> Value {
+    Value::Array(
         events
             .into_iter()
             .map(|e| {
-                json!({
-                    "trace_id": e.trace_id, "nas_id": e.nas_id, "family": e.family,
+                let mut row = json!({
+                    "trace_id": e.trace_id, "family": e.family,
                     "transport": e.transport, "vlan": e.vlan, "policy_version": e.policy_version,
                     "closed": e.closed, "revoked": e.revoked,
                     "tls_version": e.tls_version, "tls_group": e.tls_group,
                     "transport_tls_version": e.transport_tls_version,
                     "transport_tls_group": e.transport_tls_group,
-                })
+                });
+                if include_nas {
+                    row["nas_id"] = Value::String(e.nas_id);
+                }
+                row
             })
             .collect(),
-    ))
+    )
 }
 
 #[derive(Deserialize)]

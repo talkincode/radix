@@ -112,3 +112,14 @@ python3 tests/recovery.py target/debug/radix-server
 ```
 
 Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The exercise verifies server decisions. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
+
+## Test read-only MCP and outage recovery
+
+Use a Unix lab host with the management test prerequisites. Keep TCP 19443 and UDP 18120–18121 available on both loopback families.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/operations.py target/debug/radix-server
+```
+
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and verifies local authentication, separate administrator changes and revocation.

@@ -1,0 +1,221 @@
+"""M6. Verify least-privilege MCP access and local decisions during an outage."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import tempfile
+
+import diagnostics
+import m1
+import m1_lab as lab
+import m2
+import m3
+import management
+
+
+VERSION = "2025-11-25"
+QUERY = dict(address=m2.FIRST, limit=10)
+
+
+class Client:
+    def __init__(self, proc, private):
+        self.proc = proc
+        self.private = private
+        self.next_id = 1
+
+    def send(self, line):
+        self.proc.stdin.write(line + b"\n")
+        self.proc.stdin.flush()
+
+    def receive(self, expected_id):
+        # Avoid indefinite waits on missing notification or framing boundaries.
+        frame = bytearray()
+        while not frame.endswith(b"\n"):
+            if not select.select([self.proc.stdout], [], [], 5)[0]:
+                raise TimeoutError("Missing MCP reply")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            assert chunk, "Unexpected EOF from MCP"
+            frame.extend(chunk)
+            assert len(frame) <= 65536
+        assert frame.count(b"\n") == 1 and all(item not in frame for item in self.private)
+        reply = json.loads(frame)
+        assert reply["jsonrpc"] == "2.0" and reply["id"] == expected_id
+        assert ("result" in reply) != ("error" in reply)
+        return reply
+
+    def request(self, method, params, *, error=None):
+        ident = self.next_id
+        self.next_id += 1
+        self.send(json.dumps(dict(jsonrpc="2.0", id=ident, method=method, params=params)).encode())
+        reply = self.receive(ident)
+        if error is not None:
+            assert reply["error"]["code"] == error
+            return
+        return reply["result"]
+
+    def initialize(self):
+        info = self.request("initialize", dict(protocolVersion=VERSION, capabilities={},
+                                               clientInfo=dict(name="radix-lab", version="1")))
+        assert info["protocolVersion"] == VERSION and set(info["capabilities"]) == {"tools"}
+        self.request("tools/call", dict(name="audit_search", arguments=QUERY), error=-32002)
+        self.send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        tool, = self.request("tools/list", {})["tools"]
+        assert tool["name"] == "audit_search" and tool["annotations"]["readOnlyHint"] is True
+        assert set(tool["inputSchema"]["required"]) == {"address", "limit"}
+
+    def search(self, address=m2.FIRST, *, denied=False, limit=10):
+        args = dict(address=address, limit=limit)
+        result = self.request("tools/call", dict(name="audit_search", arguments=args))
+        assert set(result) == {"content", "isError"} and result["isError"] is denied
+        item, = result["content"]
+        assert set(item) == {"type", "text"} and item["type"] == "text"
+        if denied:
+            assert "trace_id" not in json.dumps(result)
+            return item["text"]
+        rows = json.loads(item["text"])
+        assert isinstance(rows, list)
+        assert all(type(row[k]) is bool for row in rows for k in ("closed", "revoked"))
+        return rows
+
+    def interrupt(self):
+        self.proc.kill()
+        assert self.proc.wait(timeout=5) == -signal.SIGKILL
+
+
+def command(test, path):
+    return [test.binary, "mcp-stdio", "--database", test.path, "--token-file", path]
+
+
+def token_file(test, token):
+    with tempfile.NamedTemporaryFile(dir=test.root, suffix=".token", delete=False) as out:
+        out.write(token.hex().encode() + b"\n")
+        return Path(out.name)
+
+
+def private_credentials(test):
+    path = token_file(test, m3.VIEWER)
+    link = test.root / "linked.token"
+    link.symlink_to(path)
+    for source, mode in ((path, 0o644), (link, 0o600)):
+        path.chmod(mode)
+        out = subprocess.run(command(test, source), input=b"", capture_output=True, timeout=5)
+        assert out.returncode == 1 and not out.stdout
+        assert all(item not in out.stderr for item in test.private)
+
+
+@contextmanager
+def session(test, token=m3.VIEWER):
+    args = command(test, token_file(test, token))
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            client = Client(proc, test.private)
+            client.initialize()
+            yield client
+            if proc.returncode is None:
+                proc.stdin.close()
+                assert proc.wait(timeout=5) == 0
+            assert not proc.stdout.read()
+            errors = proc.stderr.read()
+            assert all(item not in errors for item in test.private)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def check_access(test, db, reader, event, change):
+    before = management.snapshot(db)
+    version = db.execute("PRAGMA data_version").fetchone()
+    for address in (m2.FIRST, m2.V4_HOST, m2.PREFIX):
+        assert reader.search(address) == [event]
+    assert reader.search("198.51.100.1") == []
+    denials = set()
+    for token in (m3.ADMIN, m3.DISABLED, test.unknown):
+        with session(test, token) as other:
+            denials.add(other.search(denied=True))
+            denials.add(other.search("198.51.100.1", denied=True))
+    assert len(denials) == 1
+
+    # Oversized input must discard the whole line, including any valid suffix.
+    valid = b'{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}}'
+    for bad in (b'{"jsonrpc":', b" " * 17000 + valid):
+        reader.send(bad)
+        assert reader.receive(None)["error"]["code"] == -32700
+    reader.request("policy/set", change, error=-32601)
+    reader.request("tools/call", dict(name="policy_set", arguments=change), error=-32602)
+    for invalid in (dict(QUERY, limit=101), dict(QUERY, limit=0), dict(QUERY, role="admin"),
+                    dict(QUERY, address="2001:db8::1/64"), dict(address=m2.FIRST)):
+        reader.request("tools/call", dict(name="audit_search", arguments=invalid), error=-32602)
+    assert reader.search(limit=1) == [event]
+    assert db.execute("PRAGMA data_version").fetchone() == version
+    assert management.snapshot(db) == before
+
+    # The same MCP process must recheck its role on every call.
+    for enabled, role in ((0, "viewer"), (1, "admin"), (1, "viewer")):
+        with db:
+            db.execute("UPDATE local_operators SET enabled=?,role=? WHERE id='reader'",
+                       (enabled, role))
+        if enabled and role == "viewer":
+            assert reader.search() == [event]
+        else:
+            assert reader.search(denied=True) in denials
+    assert management.snapshot(db) == before
+
+
+def exercise(binary, root, ips):
+    management.fixtures(root)
+    m1.build_peer(root)
+    test = management.Management(binary, root, ips)
+    with lab.server(test.driver, root, ips, fragment_size=300) as db:
+        m3.enroll(root, db)
+
+    first, last = ips[0], ips[-1]
+    with test.service() as db, m2.accounting(first) as send:
+        grant = m1.authenticate(root, db, first, "TLS1.3")
+        test.private.extend((grant, b"198.51.100.1", b"2001:db8::1/64"))
+        m2.acknowledge(send, m2.request(m2.START, grant, addresses=(m2.FIRST, m2.V4_HOST)))
+        family = 6 if first == lab.V6 else 4
+        event = diagnostics.event(db, grant, "lab", family, 10, "TLS1.3")
+        del event["nas_id"]
+        change = dict(device=m3.DEVICE, expected_version=1, vlan=30)
+        private_credentials(test)
+        with session(test) as reader:
+            check_access(test, db, reader, event, change)
+            # Kill only our MCP child between protected success and the final EAP ACK.
+            m1.authenticate(root, db, last, "TLS1.3", before_ack=reader.interrupt)
+
+        # The local administrator applies the same change through a separate
+        # authenticated listener while the optional process is unavailable.
+        test.post(last, management.SET, change, token=m3.VIEWER, expected=403)
+        assert test.post(last, management.SET, change) == dict(vlan=30, policy_version=2)
+        assert db.execute("""SELECT actor,action,target_id FROM audit_logs
+                             ORDER BY id DESC LIMIT 1""").fetchone() == (
+            "owner", "policy_set", m3.DEVICE)
+        m1.authenticate(root, db, first, "TLS1.3", expected_vlan=30)
+        m3.revoke(binary, test.path, expected=2)
+        for ip in ips:
+            m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+            m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+        event["revoked"] = True
+        with session(test) as reader:
+            assert reader.search() == [event]
+        m2.owners(db, ("lab", grant))
+    print("Read-only MCP, role changes, independent policy approval and outage recovery passed", ips)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    if not __debug__:
+        raise SystemExit("Assertions required")
+    print("Test transport:", "stdio plus TLS and EAP pipes (no socket evidence)" if m1.PIPE
+          else "stdio plus HTTPS and UDP loopback")
+    for stack in m1.STACKS:
+        with tempfile.TemporaryDirectory() as directory:
+            exercise(args.binary.resolve(), Path(directory), stack)
+    print("NAS enforcement and endpoint access remain unknown")

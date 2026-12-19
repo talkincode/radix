@@ -6,6 +6,7 @@ mod fragments;
 mod https;
 mod issuer;
 mod management;
+mod operations;
 mod radsec;
 mod service;
 mod tls;
@@ -52,6 +53,9 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     }
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
+    if flag.as_deref().is_some_and(|v| v == "mcp-stdio") {
+        return admin::mcp(&args.collect::<Vec<_>>());
+    }
     if flag.as_deref().is_some_and(|v| v == "audit-search") {
         return admin::audit(&args.collect::<Vec<_>>());
     }
@@ -64,10 +68,11 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\nRead the local operator token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
+                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nMCP requires a private viewer token file on Unix. Other operator commands read the token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
                 admin::REVOKE,
                 admin::INVITE,
-                admin::AUDIT
+                admin::AUDIT,
+                admin::MCP
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
@@ -87,10 +92,11 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {}",
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {} | {}",
                 admin::REVOKE,
                 admin::INVITE,
-                admin::AUDIT
+                admin::AUDIT,
+                admin::MCP
             );
             return ExitCode::from(2);
         }

@@ -16,6 +16,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
 - 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
 - 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，并在隔离的 Linux 测试机上验证非 root 容器。
+- 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。策略变更仍由管理员通过独立的管理接口执行。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
 
@@ -39,6 +40,7 @@ cargo run --locked --bin radix-server -- --self-check
 - [M3 本地撤权、权限检查与故障恢复](docs/m3.md)
 - [M4 审计查询与 VLAN 策略管理](docs/m4.md)
 - [M5 部署与恢复](docs/m5.md)
+- [M6 可选运维接口](docs/m6.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 协议规范与 RouterOS 手册

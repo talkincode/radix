@@ -205,9 +205,22 @@ Use a disposable Linux runner with access to its local Docker Engine. Install th
 TARGET="$(uname -m)-unknown-linux-musl"
 rustup target add "$TARGET"
 env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-The test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
+The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. Leave UDP 18120–18121 and TCP 18443 free.
+
+The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
 
 Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. The test harness detects its deliberately stale copy. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
+
+## Optional read-only MCP access
+
+This feature is off by default. On a trusted Unix host, [provision a dedicated viewer token](m6.md#provision-a-dedicated-viewer) in a regular file with mode `0400` or `0600`. Symbolic links are rejected. Have a trusted launcher run the following command from the lab working directory and expose only its standard streams to the client.
+
+```sh
+target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
+```
+
+Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Restart the MCP child after token rotation. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running.

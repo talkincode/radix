@@ -83,13 +83,33 @@ impl Store {
         filter: AuditFilter,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
+        self.search_as(token, filter, limit, true)
+    }
+
+    /// Optional read-only integrations must never receive an administrator credential.
+    pub fn viewer_audit_search(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        limit: u16,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        self.search_as(token, filter, limit, false)
+    }
+
+    fn search_as(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        limit: u16,
+        allow_admin: bool,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
         let tx = self.0.unchecked_transaction()?;
         if !tx
             .prepare(
                 "SELECT 1 FROM local_operators
-                 WHERE token_hash=?1 AND enabled=1 AND role IN ('admin','viewer')",
+                 WHERE token_hash=?1 AND enabled=1 AND (role='viewer' OR (?2 AND role='admin'))",
             )?
-            .exists([&Sha256::digest(token)[..]])?
+            .exists(rusqlite::params![&Sha256::digest(token)[..], allow_admin])?
         {
             return Err(AuditError::Forbidden);
         }

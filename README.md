@@ -16,6 +16,7 @@
 - [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 - [Search redacted grants by IP address or prefix](docs/deployment.md#audit-and-policy-management) locally or over mutual TLS. Administrators can change or roll back a device's VLAN for the next full authentication.
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, then test a non-root Linux container on an isolated runner.
+- [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Keep policy changes on the administrator channel.
 
 ## Try it locally
 
@@ -42,6 +43,7 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Verify revocation, permissions and recovery | [M3 local revocation](docs/m3.md) |
 | Inspect authorization history and manage VLAN policy | [M4 management and diagnostics](docs/m4.md) |
 | Rehearse upgrades, backup recovery and container startup | [M5 deployment](docs/m5.md) |
+| Limit MCP access and test an outage | [M6 optional operations](docs/m6.md) |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 

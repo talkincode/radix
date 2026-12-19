@@ -9,7 +9,7 @@ The first complete workflow starts with a new device requesting credentials and 
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
 | [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI and management HTTPS | Management UI |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI and management HTTPS, optional read-only MCP process | Management UI |
 
 ## Address families and identity
 
@@ -37,7 +37,7 @@ SQLite uses WAL, foreign keys and FULL synchronization on every writer. [Local d
 
 Verify loss of live access separately. Failed enforcement can be retried. Never disconnect users in bulk by username. Use one consistent snapshot per decision. Directory, AI, operations platform and extension failures must never broaden access.
 
-The planned management UI uses Rust server-side rendering, separate enrollment and administration roles, protected sessions and request forgery protection for writes. AI defaults to off. Redact MCP queries by role and require explicit approval for changes.
+The planned management UI uses Rust server-side rendering, separate enrollment and administration roles, protected sessions and request forgery protection for writes. AI defaults to off. The [MCP adapter](m6.md) runs as a separate process on Unix. It uses `Store::viewer_audit_search` for each call. Only viewer credentials work here. The MCP client cannot submit policy writes. A trusted administrator reviews changes independently and applies them through management HTTPS.
 
 ## Builds and compatibility
 

@@ -10,6 +10,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub const MCP: &str = "mcp-stdio --database PATH --token-file PATH";
 pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N";
 pub const INVITE: &str =
     "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS";
@@ -39,6 +40,61 @@ fn operator_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
         return Err("provide the operator token through redirected standard input");
     }
     read_token(stdin.lock()).ok_or("invalid operator token format")
+}
+
+#[cfg(unix)]
+fn viewer_token(path: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Validate the actual descriptor and avoid waiting on a named pipe.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !matches!(meta.permissions().mode() & 0o7777, 0o400 | 0o600) {
+        return None;
+    }
+    read_token(file)
+}
+
+#[cfg(not(unix))]
+fn viewer_token(_: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    None
+}
+
+pub fn mcp(args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {MCP}");
+        ExitCode::from(2)
+    };
+    let [database, path, token_file, credential] = args else {
+        return usage();
+    };
+    if database != "--database"
+        || path.is_empty()
+        || token_file != "--token-file"
+        || credential.is_empty()
+    {
+        return usage();
+    }
+    let Some(token) = viewer_token(Path::new(credential)) else {
+        eprintln!("MCP requires a private viewer token file on Unix");
+        return ExitCode::FAILURE;
+    };
+    // Do not hold a SQLite snapshot or writer lock between calls.
+    let search = |filter, limit| {
+        let store = Store::open_readonly(Path::new(path)).ok()?;
+        let events = store.viewer_audit_search(&token, filter, limit).ok()?;
+        Some(crate::management::project(events, false))
+    };
+    match crate::operations::serve(io::stdin().lock(), io::stdout().lock(), search) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("MCP stream failed");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 pub fn audit(args: &[OsString]) -> ExitCode {

@@ -205,9 +205,22 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 TARGET="$(uname -m)-unknown-linux-musl"
 rustup target add "$TARGET"
 env "CC_$(printf %s "$TARGET" | tr - _)=musl-gcc" cargo build --release --locked --target "$TARGET" --bin radix-server
+python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
+第一次测试使用 GCC、OpenSSL 开发库和 pkg-config，在容器外测量服务启动时间、从邀请到首次签名授权应答的时间，以及 17 次顺序认证期间的进程内存。需要释放 UDP 18120–18121 和 TCP 18443 端口。
+
+容器测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
 
 恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。演练脚本能识别预先准备的过期副本，服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
+
+## 可选的只读 MCP 接口
+
+默认关闭。在可信 Unix 主机上[单独创建 viewer 令牌](../m6.md#provision-a-dedicated-viewer)，使用权限为 `0400` 或 `0600` 的普通文件，禁止使用符号链接。让可信启动器从实验工作目录运行以下命令，仅向客户端提供标准输入输出。
+
+```sh
+target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
+```
+
+仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。轮换令牌后重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。
