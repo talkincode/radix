@@ -19,6 +19,7 @@ struct File {
     radsec: Option<RadSecConfig>,
     enrollment: Option<EnrollmentConfig>,
     management: Option<MutualTlsConfig>,
+    console: Option<ConsoleConfig>,
     udp_disconnect: Option<UdpDisconnectConfig>,
 }
 
@@ -47,6 +48,12 @@ pub struct EnrollmentConfig {
 }
 
 pub type RadSecConfig = MutualTlsConfig;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleConfig {
+    pub origins: Vec<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +153,7 @@ pub struct Config {
     pub radsec: Option<RadSecConfig>,
     pub enrollment: Option<EnrollmentConfig>,
     pub management: Option<MutualTlsConfig>,
+    pub console: Option<ConsoleConfig>,
     pub radsec_pins: HashMap<[u8; 32], String>,
     sources: HashMap<IpAddr, usize>,
     secrets: HashMap<String, String>,
@@ -240,6 +248,20 @@ impl Config {
                 .flat_map(|r| &r.bind)
                 .chain(file.enrollment.iter().flat_map(|e| &e.bind)),
         )?;
+        if let Some(console) = &file.console {
+            if file.management.is_none() {
+                return Err("console requires management HTTPS");
+            }
+            if !(1..=16).contains(&console.origins.len())
+                || console.origins.iter().collect::<HashSet<_>>().len() != console.origins.len()
+                || !console
+                    .origins
+                    .iter()
+                    .all(|origin| crate::console::valid_origin(origin))
+            {
+                return Err("invalid console origins");
+            }
+        }
         if let Some(opts) = &mut file.eap_tls {
             if !(256..=1200).contains(&opts.fragment_size)
                 || !(1..=300).contains(&opts.timeout_secs)
@@ -339,6 +361,7 @@ impl Config {
             radsec: file.radsec,
             enrollment: file.enrollment,
             management: file.management,
+            console: file.console,
             radsec_pins,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,

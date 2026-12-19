@@ -11,6 +11,13 @@ mod tls_approval;
 pub use tls_approval::{TlsApproval, TlsApprovalError};
 mod diagnostics;
 pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
+mod console;
+pub use console::{
+    ConsoleAddress, ConsoleAudit, ConsoleCertificate, ConsoleDecision, ConsoleDevice,
+    ConsoleEndpoint, ConsoleEnforcement, ConsoleEnrollment, ConsoleError, ConsoleInvitation,
+    ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview, ConsolePolicy,
+    ConsoleRevocation, ConsoleRole, ConsoleSession, ConsoleSessionFilter,
+};
 mod accounting;
 pub use accounting::Accounting;
 mod enforcement;

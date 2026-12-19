@@ -191,7 +191,7 @@ target/debug/radix-server audit-search --database radix.db --address 2001:db8:10
 
 命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。
 
-如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
+如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次 `/v1` 请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
 
 ```toml
 [management]
@@ -217,6 +217,21 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 按设备 ID 查询时，保留上述请求的 TLS、令牌和请求头设置。将路径改为 `/v1/policy/get`，请求体改为 `{"device":"lab-a"}`。启用的 `viewer` 或 `admin` 均可读取当前配置，例如 `{"vlan":10,"policy_version":1}`。查询无需历史授权记录。设备不可用或记录矛盾时返回 409。
 
 只有已启用的 `admin` 才能通过 HTTPS [修改或回滚 VLAN 策略](../m4.md)。写入前核对设备 ID 和当前策略版本。遇到版本冲突，先确认当前策略再重试。回滚会用新的版本号恢复历史 VLAN，保留已有撤权记录。新策略在下次完整认证时生效，NAS 上的现有会话可能仍然在线。
+
+## 启用浏览器管理台
+
+保留 `[management]` 并添加 `[console]`。管理台使用相同的管理 HTTPS 监听器和操作员 CA。以下示例与上文的 `radix.test` 监听器匹配。列出操作员会访问的每个 HTTPS 源。主机名必须使用与浏览器一致的小写形式，IPv6 字面地址须加方括号，默认端口省略 `:443`。源中不填写路径或末尾斜线。
+
+```toml
+[console]
+origins = ["https://radix.test:19443"]
+```
+
+重启后检查 `ready.management`。确保浏览器能将 `radix.test` 解析到管理监听地址，并信任服务端 CA。在浏览器或系统证书存储中安装操作员客户端证书及其私钥，再打开 `https://radix.test:19443/console/`。缺少受信任的客户端证书时，登录页可能无法加载。在 **Sign in** 页面输入现有的本地操作员令牌。
+
+已启用的 `viewer` 可以查看记录并使用 **Diagnostics** 查询。已启用的 `admin` 还可以在 **Policies** 审核并确认 VLAN 修改和回滚，在 **Credentials** 创建绑定 CSR 的邀请，并在 **Enforcement** 执行本地设备撤权。证书签发和续期由登记监听器处理。写入报错或响应丢失后，先在 **Audit** 核对记录，再发起新的审核。审核确认有效期为五分钟，只可使用一次。请在创建成功的页面复制邀请令牌，通过私密渠道交给对应的设备持有人。
+
+会话空闲 15 分钟、总时长达到四小时或服务重启后，需要重新登录。删除 `[console]` 并重启可关闭浏览器访问。保留 `[management]` 时 `/v1` 管理 API 继续可用。请保留本地操作员恢复通道。撤权后分别核查真实 NAS 状态及各地址族的终端流量。Disconnect、TLS 审批和备份恢复沿用主机操作流程。详见[管理台工作流与范围](../m4.md#browser-console)。
 
 ## 升级与恢复
 

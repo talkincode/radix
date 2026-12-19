@@ -1,6 +1,7 @@
 //! Shared application entry point. Certificate authentication requires explicit configuration.
 mod admin;
 mod config;
+mod console;
 mod disconnect;
 mod eap;
 mod fragments;

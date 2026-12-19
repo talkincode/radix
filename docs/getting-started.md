@@ -109,6 +109,17 @@ python3 tests/management.py target/debug/radix-server
 
 The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second reads current policy without prior grants, then checks HTTPS credentials, permissions, revision conflicts and VLANs after rollback. Expect `Current policy lookup without grants and after rollback passed`. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).
 
+## Test the browser console
+
+Use the EAP-TLS lab dependencies and both loopback families. Keep UDP 18120–18121 and TCP 18443 and 19443 free. The test creates temporary credentials and databases for the console and related enrollment and authentication checks.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/console.py target/debug/radix-server
+```
+
+Expect `Console pages, roles, workflows and recovery passed` for each IPv4, IPv6 and dual-stack listener configuration. To open the console in a browser with your own lab credentials, follow [Enable the browser console](deployment.md#enable-the-browser-console).
+
 ## Test TLS approval
 
 Use the enrollment lab dependencies, both loopback families, Python linked to OpenSSL 3.5 or later and free UDP 18120–18121 and TCP 18208, 18443 and 19443 ports. The test uses temporary databases and credentials.

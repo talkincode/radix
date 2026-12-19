@@ -1,6 +1,7 @@
 //! Bounded HTTP/1.1 transport with disjoint enrollment and management routes.
 use crate::{
     config::{Config, hex32},
+    console,
     issuer::Issuer,
     management, tls,
 };
@@ -17,7 +18,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-const LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 const HEADER_LIMIT: usize = 8192;
 const BODY_LIMIT: usize = 8192;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -33,6 +34,7 @@ enum Endpoint {
     Management {
         database: PathBuf,
         readers: Arc<Semaphore>,
+        console: Option<Arc<console::Console>>,
     },
 }
 
@@ -58,7 +60,12 @@ impl Route {
 struct Request {
     route: Route,
     token: Zeroizing<[u8; 32]>,
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
+}
+
+enum Incoming {
+    Api(Request),
+    Console(console::Request),
 }
 
 pub(crate) enum Response {
@@ -68,6 +75,7 @@ pub(crate) enum Response {
     Malformed,
     Denied,
     Unavailable,
+    Console(console::Response),
 }
 
 impl Response {
@@ -78,10 +86,14 @@ impl Response {
             Self::Malformed => (400, "Bad Request"),
             Self::Denied => (403, "Forbidden"),
             Self::Unavailable => (503, "Service Unavailable"),
+            Self::Console(response) => (response.status, response.reason()),
         }
     }
 
     async fn write(&self, stream: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        if let Self::Console(response) = self {
+            return response.write(stream).await;
+        }
         let (code, reason) = self.status();
         let encoded;
         let (content_type, body) = match self {
@@ -176,7 +188,11 @@ fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, 
 }
 
 // Bound headers and body separately, including partial reads.
-async fn read_request(stream: &mut (impl AsyncRead + Unpin), management: bool) -> Option<Request> {
+async fn read_incoming(
+    stream: &mut (impl AsyncRead + Unpin),
+    management: bool,
+    browser: bool,
+) -> Option<Incoming> {
     let mut raw = Zeroizing::new(vec![0; HEADER_LIMIT]);
     let mut n: usize = 0;
     let end = loop {
@@ -193,26 +209,58 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin), management: bool) -
             break start + i + 4;
         }
     };
-    let (route, token, size) = headers(&raw[..end], management)?;
+    let head = &raw[..end];
+    let (mut incoming, size) = if browser && console::is_console(head) {
+        let (request, size) = console::Request::parse_head(head, BODY_LIMIT)?;
+        (Incoming::Console(request), size)
+    } else {
+        let (route, token, size) = headers(head, management)?;
+        (
+            Incoming::Api(Request {
+                route,
+                token,
+                body: Zeroizing::new(Vec::new()),
+            }),
+            size,
+        )
+    };
     if n - end > size {
         return None;
     }
-    let mut body = vec![0; size];
+    let mut body = Zeroizing::new(vec![0; size]);
     body[..n - end].copy_from_slice(&raw[end..n]);
     stream.read_exact(&mut body[n - end..]).await.ok()?;
-    Some(Request { route, token, body })
+    match &mut incoming {
+        Incoming::Api(request) => request.body = body,
+        Incoming::Console(request) => request.body = body,
+    }
+    Some(incoming)
 }
 
 /// Recheck live state in the same serialized writer that owns EAP and accounting.
-pub(crate) struct Job {
+pub(crate) enum Job {
+    Api(ApiJob),
+    Console(console::Job),
+}
+
+impl Job {
+    pub(crate) fn process(self, db: &mut Store) {
+        match self {
+            Self::Api(job) => job.process(db),
+            Self::Console(job) => job.process(db),
+        }
+    }
+}
+
+pub(crate) struct ApiJob {
     service: Arc<Transport>,
     current: Option<tls::Peer>,
     request: Request,
     reply: oneshot::Sender<Response>,
 }
 
-impl Job {
-    pub(crate) fn process(self, db: &mut Store) {
+impl ApiJob {
+    fn process(self, db: &mut Store) {
         if self.reply.is_closed() {
             return;
         }
@@ -283,7 +331,7 @@ impl Transport {
         }))
     }
 
-    pub(crate) fn management(config: &Config) -> Result<Arc<Self>> {
+    pub(crate) fn management(config: &Config, active_issuer: Option<&str>) -> Result<Arc<Self>> {
         let opts = config
             .management
             .as_ref()
@@ -299,6 +347,7 @@ impl Transport {
             endpoint: Endpoint::Management {
                 database: config.database.clone(),
                 readers: Arc::new(Semaphore::new(4)),
+                console: console::Console::from_config(config, active_issuer),
             },
             mode: opts.post_quantum.clone(),
         }))
@@ -327,7 +376,10 @@ impl Transport {
         sender: mpsc::Sender<Job>,
     ) -> Response {
         if matches!(request.route, Route::Audit | Route::GetPolicy) {
-            let Endpoint::Management { database, readers } = &self.endpoint else {
+            let Endpoint::Management {
+                database, readers, ..
+            } = &self.endpoint
+            else {
                 return Response::Denied;
             };
             let Ok(_permit) = readers.clone().try_acquire_owned() else {
@@ -355,12 +407,12 @@ impl Transport {
                 .unwrap_or(Response::Unavailable);
         }
         let (reply, receiver) = oneshot::channel();
-        let job = Job {
+        let job = Job::Api(ApiJob {
             service: self.clone(),
             current,
             request,
             reply,
-        };
+        });
         if sender.try_send(job).is_err() {
             return Response::Unavailable;
         }
@@ -384,9 +436,20 @@ impl Transport {
             .map_err(|_| "https_handshake_timeout")?
             .map_err(|_| "https_handshake_failed")?;
         let management = matches!(self.endpoint, Endpoint::Management { .. });
-        let request = timeout(LIMIT, read_request(&mut stream, management))
-            .await
-            .map_err(|_| "https_request_timeout")?;
+        let browser = match &self.endpoint {
+            Endpoint::Management {
+                readers,
+                console: Some(console),
+                ..
+            } => Some((readers, console)),
+            _ => None,
+        };
+        let request = timeout(
+            LIMIT,
+            read_incoming(&mut stream, management, browser.is_some()),
+        )
+        .await
+        .map_err(|_| "https_request_timeout")?;
         let (_, session) = stream.get_ref();
         let version = match session.protocol_version() {
             Some(ProtocolVersion::TLSv1_2) => "TLS1.2",
@@ -397,22 +460,42 @@ impl Transport {
             .negotiated_key_exchange_group()
             .and_then(|g| g.name().as_str())
             .ok_or("https_tls_group")?;
-        let response = if let Some(request) = request {
-            let current = match (request.route, session.peer_certificates()) {
-                (Route::Enroll, None | Some([])) => Ok(None),
-                (
-                    Route::Renew | Route::Audit | Route::GetPolicy | Route::Set | Route::Rollback,
-                    Some(chain),
-                ) => self.server.client(chain).map(Some),
-                _ => Err("https_invalid_client"),
-            };
-            if let Ok(current) = current {
-                self.dispatch(current, request, sender).await
-            } else {
-                Response::Denied
+        let response = match request {
+            Some(Incoming::Console(request)) => {
+                let current = session
+                    .peer_certificates()
+                    .and_then(|chain| self.server.client(chain).ok());
+                if let (Some((readers, console)), Some(current)) = (browser, current) {
+                    let resources = console::Resources {
+                        readers: readers.clone(),
+                        transport: self.clone(),
+                        writer: sender,
+                    };
+                    Response::Console(console.clone().serve(request, current, resources).await)
+                } else {
+                    Response::Denied
+                }
             }
-        } else {
-            Response::Malformed
+            Some(Incoming::Api(request)) => {
+                let current = match (request.route, session.peer_certificates()) {
+                    (Route::Enroll, None | Some([])) => Ok(None),
+                    (
+                        Route::Renew
+                        | Route::Audit
+                        | Route::GetPolicy
+                        | Route::Set
+                        | Route::Rollback,
+                        Some(chain),
+                    ) => self.server.client(chain).map(Some),
+                    _ => Err("https_invalid_client"),
+                };
+                if let Ok(current) = current {
+                    self.dispatch(current, request, sender).await
+                } else {
+                    Response::Denied
+                }
+            }
+            None => Response::Malformed,
         };
         eprintln!(
             "{}",
@@ -433,6 +516,16 @@ impl Transport {
 mod tests {
     use super::*;
 
+    async fn read_request(
+        stream: &mut (impl AsyncRead + Unpin),
+        management: bool,
+    ) -> Option<Request> {
+        match read_incoming(stream, management, false).await? {
+            Incoming::Api(request) => Some(request),
+            Incoming::Console(_) => None,
+        }
+    }
+
     #[tokio::test]
     async fn request_limits_and_ambiguous_framing() {
         let request = format!(
@@ -440,7 +533,7 @@ mod tests {
             "ab".repeat(32)
         );
         let parsed = read_request(&mut request.as_bytes(), false).await.unwrap();
-        assert_eq!(parsed.body, b"abc");
+        assert_eq!(parsed.body.as_slice(), b"abc");
         assert_eq!(*parsed.token, [0xab; 32]);
         assert!(parsed.route == Route::Enroll);
         assert!(read_request(&mut request.as_bytes(), true).await.is_none());

@@ -54,7 +54,12 @@ impl Services {
         let management = config
             .management
             .as_ref()
-            .map(|_| https::Transport::management(config))
+            .map(|_| {
+                https::Transport::management(
+                    config,
+                    enrollment.as_ref().and_then(|service| service.issuer_id()),
+                )
+            })
             .transpose()?;
 
         // Compare in-memory anchors. Reopening a path could check a different

@@ -191,7 +191,7 @@ target/debug/radix-server audit-search --database radix.db --address 2001:db8:10
 
 The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity.
 
-For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
+For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each `/v1` request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
 
 ```toml
 [management]
@@ -217,6 +217,21 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 To read one device’s current configuration, keep the same TLS settings, token and headers. Change the path to `/v1/policy/get` and the body to `{"device":"lab-a"}`. An enabled `viewer` or `admin` can read a result such as `{"vlan":10,"policy_version":1}` before the first grant. Unavailable devices or inconsistent revisions return 409.
 
 Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Verify the device ID and current policy version before writing. If the version conflicts, check the current policy before retrying. Rollback restores a previous VLAN under a new version and preserves revocations. Changes apply at the next full authentication. Existing NAS sessions may remain connected.
+
+## Enable the browser console
+
+Add `[console]` alongside `[management]`. The console uses the same management HTTPS listener and operator CA. The example matches the `radix.test` listener above. List each HTTPS origin that operators will open. Use the exact lowercase host, bracket an IPv6 literal and omit `:443` for the default port. Enter origins without a path or trailing slash.
+
+```toml
+[console]
+origins = ["https://radix.test:19443"]
+```
+
+Restart and check `ready.management`. Make the browser resolve `radix.test` to the management listener and trust the server CA. Install the operator client certificate and its private key in the browser or its platform certificate store, then open `https://radix.test:19443/console/`. A missing or untrusted client certificate can prevent the sign-in page from loading. At **Sign in**, enter the existing local operator token.
+
+An enabled `viewer` can inspect records and search **Diagnostics**. An enabled `admin` can also review and confirm VLAN changes and rollbacks under **Policies**, CSR-bound invitations under **Credentials**, and local device revocation under **Enforcement**. The enrollment listener handles certificate issuance and renewal. Use **Audit** to check a write after an error or a lost reply before starting a new review. Review confirmations expire after five minutes and are single-use. Copy a newly created invitation token from its result page and deliver it privately to the intended device owner.
+
+Sign in again after 15 minutes of inactivity, four hours of absolute session age, or a server restart. To disable browser access, remove `[console]` and restart. The `/v1` management API stays available when `[management]` remains configured. Keep the local operator recovery path for outages. Inspect live NAS state and each endpoint address family separately after a revocation. Use the host procedures for Disconnect, TLS approval and backup recovery. See [console workflows and limits](m4.md#browser-console).
 
 ## Upgrade and recover
 

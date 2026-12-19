@@ -2,6 +2,8 @@
 
 #[path = "../src/config.rs"]
 mod config;
+#[path = "../src/console/mod.rs"]
+mod console;
 #[path = "../src/eap.rs"]
 mod eap;
 #[path = "../src/fragments.rs"]
