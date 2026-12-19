@@ -182,9 +182,11 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、VLAN 变更、回滚、控制台撤权、审计日志筛选和地址查询时各丢弃一次应答，每种单栈环境约多用 14 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，每种单栈环境约多用 16 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
 
 为 OpenSSL 测试客户端准备可执行程序的私有临时目录。第二个脚本还会在隔离链路上通过 UDP 执行 EAP-TLS 认证和计费，按撤权发生的 UTC 分钟筛选审计记录，在会话号复用后按主机地址和前缀核对 A、B 的历史。预期输出 `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.`。浏览器选证和终端连通性需要单独观察。
+
+同一实验在每次建立 RadSec 连接时解析 `radix.test`。合成 NAS 先尝试错误的服务器名称和未固定的证书，再使用已固定的凭据。重连期间 DNS 失败，B 的两个计费绑定都应保持打开。预期输出 `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.`。审计结果中另一地址族的地址来自合成计费数据。
 
 第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 

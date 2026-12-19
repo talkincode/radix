@@ -1,14 +1,17 @@
-"""A03, A04, A06, A08 and A10. Run via isolated-resolver.sh in disposable namespaces."""
+"""A03, A04, A06, A08, A10 and A12. Run via isolated-resolver.sh in disposable namespaces."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
+import hashlib
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 import console
@@ -20,6 +23,7 @@ import m1_lab as lab
 import m2
 import m3
 import management
+import radsec
 
 
 ROOT = Path("/run/radix-lab")
@@ -49,6 +53,7 @@ def check_link(family, role):
 def configure(service, family):
     address = SERVER[family][1]
     host = f"[{address}]" if family == 6 else address
+    leaf = ssl.PEM_cert_to_DER_cert((service.root / "a.pem").read_text())
     service.config.write_text(f"""database = "test.db"
 auth_bind = ["{host}:{lab.PORT}"]
 acct_bind = ["{host}:{lab.PORT + 1}"]
@@ -57,6 +62,13 @@ id = "lab"
 enabled = true
 endpoints = ["{CLIENT[family]}"]
 secret_env = "RADIX_TEST_SECRET"
+radsec_fingerprint = "{hashlib.sha256(leaf).hexdigest()}"
+[radsec]
+bind = ["{host}:{radsec.PORT}"]
+ca_file = "ca.pem"
+cert_file = "server.pem"
+key_file = "server.key"
+post_quantum = "required"
 [eap_tls]
 ca_file = "ca.pem"
 cert_file = "server.pem"
@@ -215,6 +227,64 @@ def console_revocation(root, db, address, resolve):
                                      for v in (client.cookie.split("=", 1)[1], client.csrf))]
 
 
+@contextmanager
+def radsec_link(resolve):
+    # Resolve on every connection. Never use the UDP peer as a fallback.
+    host = resolve("radix.test")
+    with socket.create_connection((host, radsec.PORT), timeout=5) as wire, \
+            patch.object(lab, "KEY", b"radsec"):
+        assert wire.family == SERVER[resolve.family][0]
+        assert wire.getsockname()[0] == CLIENT[resolve.family]
+        wire.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        yield wire.sendall, lambda: wire.recv(65536)
+
+
+def radsec_history(root, peer_dir, db, resolve, certs, udp_grant, search, private):
+    family = resolve.family
+    host = SERVER[family][1]
+    # The opposite family exists only in accounting data, never as a route.
+    reported = m2.FIRST if family == 4 else m2.V4_HOST
+    session = m2.SESSION + b"-radsec"
+
+    def connect(stream):
+        nas = radsec.Nas(root, stream, groups=m1.BOTH)
+        nas.run(nas.tls.do_handshake)
+        assert nas.tls.version() == "TLSv1.3"
+        return nas
+
+    with radsec_link(resolve) as stream:
+        nas = connect(stream)
+        for cert in certs:
+            m1.authenticate(peer_dir, db, host, "TLS1.3", cert=cert, send_fn=nas.send,
+                            mode="required", groups=m1.BOTH, expected="reject_revoked")
+        grant = m1.authenticate(peer_dir, db, host, "TLS1.3", cert="b", send_fn=nas.send,
+                                mode="required", groups=m1.BOTH, expected_vlan=20)
+        private.extend((grant, session))
+        m2.acknowledge(nas.send, m2.request(m2.START, grant, session=session, addresses=(reported,)))
+        nas.close()
+    m2.owners(db, ("lab", udp_grant), ("lab", grant))
+    row = diagnostics.event(db, grant, "lab", family, 20, "TLS1.3")
+    row.update(transport="radsec", tls_group=m1.HYBRID,
+               transport_tls_version="TLS1.3", transport_tls_group=m1.HYBRID)
+    assert search(reported) == [row]
+
+    def stop():
+        with radsec_link(resolve) as stream:
+            nas = connect(stream)
+            m2.acknowledge(nas.send, m2.request(m2.STOP, grant, session=session))
+            nas.close()
+
+    resolve.interrupt(stop, lambda: db.execute("PRAGMA data_version").fetchone())
+    m2.owners(db, ("lab", udp_grant), ("lab", grant))
+    m2.addresses(db, grant, reported)
+    assert search(reported, m3.ADMIN) == [row]
+    stop()
+    m2.owners(db, ("lab", udp_grant))
+    m2.addresses(db, grant, reported, expired=True)
+    row["closed"] = True
+    assert search(reported) == [row]
+
+
 def session_history(root, db, resolve, post, certs, private):
     family = resolve.family
     address = SERVER[family][1]
@@ -239,6 +309,9 @@ def session_history(root, db, resolve, post, certs, private):
                 return m1.authenticate(peer_dir, db, address, "TLS1.3", cert=cert,
                                        mode="required", groups=m1.BOTH, send_fn=transmit, **options)
 
+        for invalid in (dict(name="wrong.test"), dict(cert="b")):
+            with radsec_link(resolve) as stream:
+                radsec.deny(root, stream, db, groups=m1.BOTH, **invalid)
         a = authenticate(certs[-1])
         private.append(a)
         old = diagnostics.event(db, a, "lab", family, 10, "TLS1.3")
@@ -272,6 +345,8 @@ def session_history(root, db, resolve, post, certs, private):
         for token in (m3.VIEWER, m3.ADMIN):
             assert search(shared, token) == search(prefix, token) == [current, old]
             assert search(rotated, token) == [old]
+        radsec_history(root, peer_dir, db, resolve, certs, b, search, private)
+        assert search(shared) == [current, old]
 
 
 def exercise(binary, root, family, resolve):
@@ -341,6 +416,7 @@ def client(binary, family):
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")
     print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
+    print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
 
 
 if __name__ == "__main__":
