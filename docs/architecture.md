@@ -8,8 +8,8 @@ The first complete workflow starts with a new device requesting credentials and 
 | --- | --- | --- |
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, invitations and issuance receipts | Background jobs and retention |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance and local administration CLI | Management UI |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI and management HTTPS | Management UI |
 
 ## Address families and identity
 
@@ -19,7 +19,7 @@ Migration 002 converts legacy single-address registrations. See the [IPv6 design
 
 ## TLS and credential lifecycle
 
-M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. M2 applies it to RadSec independently. The NAS certificate pin selects the transport identity. An EAP State cannot cross between UDP and RadSec. M3 selects the [enrollment HTTPS policy](enrollment.md) separately. Management HTTPS remains planned. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
+M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. M2 applies it to RadSec independently. The NAS certificate pin selects the transport identity. An EAP State cannot cross between UDP and RadSec. M3 selects the [enrollment HTTPS policy](enrollment.md) separately. M4 requires a separate operator CA and an enabled token for [management HTTPS](m4.md). Read-only searches use independent SQLite snapshots on bounded blocking workers. Policy changes and enrollment share the serialized writer with RADIUS. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
 
 ## Admission flow
 
@@ -41,7 +41,7 @@ The planned management UI uses Rust server-side rendering, separate enrollment a
 
 ## Builds and compatibility
 
-Use a shared workspace version and toolchain. Public builds have no private dependencies. Downstream binaries call the `radix-server` library, pin a Git commit and verify compatibility. Schema v6 adds invitation and receipt tables. Downstream callers can use `Store::invite` and `Store::issue` with a trusted signing callback. Existing single-CA EAP configurations remain valid. Enrollment listeners are opt-in. A downstream operator command requires the current schema and never upgrades a database. Release tags follow the workspace version as `vX.Y.Z`. Add protocol, PKI and management components when they have runnable use cases.
+Use a shared workspace version and toolchain. Public builds have no private dependencies. Downstream binaries call the `radix-server` library, pin a Git commit and verify compatibility. Schema v6 adds invitation and receipt tables. Downstream callers can use `Store::invite` and `Store::issue` with a trusted signing callback. Schema v7 adds policy history and a new upper bound for database readers. Downstream clients can call `Store::open_readonly` and `Store::audit_search` or use `Store::change_policy` for audited changes. Deploy the v7 reader before enabling management. Existing single-CA EAP configurations remain valid. Enrollment listeners are opt-in. A downstream operator command requires the current schema and never upgrades a database. Release tags follow the workspace version as `vX.Y.Z`. Add protocol, PKI and management components when they have runnable use cases.
 
 The first deployment targets a separate Linux host. For amd64 and arm64, measure compressed and unpacked image sizes, idle memory and peak memory during authentication. Record hardware, versions, time from an empty directory to readiness and time from invitation to authorized access. Keep targets separate from measurements.
 

@@ -16,6 +16,7 @@ struct File {
     eap_tls: Option<EapConfig>,
     radsec: Option<RadSecConfig>,
     enrollment: Option<EnrollmentConfig>,
+    management: Option<MutualTlsConfig>,
 }
 
 #[derive(Deserialize)]
@@ -30,9 +31,11 @@ pub struct EnrollmentConfig {
     pub post_quantum: String,
 }
 
+pub type RadSecConfig = MutualTlsConfig;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RadSecConfig {
+pub struct MutualTlsConfig {
     pub bind: Vec<SocketAddr>,
     pub ca_file: PathBuf,
     pub cert_file: PathBuf,
@@ -126,6 +129,7 @@ pub struct Config {
     pub eap_tls: Option<EapConfig>,
     pub radsec: Option<RadSecConfig>,
     pub enrollment: Option<EnrollmentConfig>,
+    pub management: Option<MutualTlsConfig>,
     pub radsec_pins: HashMap<[u8; 32], String>,
     sources: HashMap<IpAddr, usize>,
     secrets: HashMap<String, String>,
@@ -167,16 +171,28 @@ impl Config {
             return Err("missing listeners, database or NAS");
         }
         validate_binds(file.auth_bind.iter().chain(&file.acct_bind))?;
-        if let Some(opts) = &mut file.radsec {
+        // TCP and UDP can occupy the same numeric port independently.
+        for (settings, missing, invalid) in [
+            (
+                &mut file.radsec,
+                "missing RadSec listener",
+                "invalid RadSec settings",
+            ),
+            (
+                &mut file.management,
+                "missing management listener",
+                "invalid management settings",
+            ),
+        ] {
+            let Some(opts) = settings else { continue };
             if opts.bind.is_empty() {
-                return Err("missing RadSec listener");
+                return Err(missing);
             }
-            // TCP and UDP can occupy the same numeric port independently.
             resolve_tls(
                 base,
                 &opts.post_quantum,
                 [&mut opts.ca_file, &mut opts.cert_file, &mut opts.key_file],
-                "invalid RadSec settings",
+                invalid,
             )?;
         }
         if let Some(opts) = &mut file.enrollment {
@@ -198,6 +214,7 @@ impl Config {
         validate_binds(
             file.radsec
                 .iter()
+                .chain(&file.management)
                 .flat_map(|r| &r.bind)
                 .chain(file.enrollment.iter().flat_map(|e| &e.bind)),
         )?;
@@ -280,6 +297,7 @@ impl Config {
             eap_tls: file.eap_tls,
             radsec: file.radsec,
             enrollment: file.enrollment,
+            management: file.management,
             radsec_pins,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
@@ -311,6 +329,13 @@ enabled = true
 endpoints = []
 secret_env = "TEST_SECRET"
 radsec_fingerprint = "abababababababababababababababababababababababababababababababab"
+"#;
+    const MANAGEMENT: &str = r#"
+[management]
+bind = ["[::1]:9443"]
+ca_file = "operators.pem"
+cert_file = "web.pem"
+key_file = "web.key"
 "#;
 
     fn parse(text: &str) -> Result<Config, &'static str> {
@@ -370,6 +395,42 @@ radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
     }
 
     #[test]
+    fn management_has_independent_trust_and_requires_a_radius_transport() {
+        let text = format!("{RADSEC}{MANAGEMENT}");
+        let config = parse(&text).unwrap();
+        assert!(config.eap_tls.is_none());
+        let options = config.management.unwrap();
+        assert_eq!(options.post_quantum, "preferred");
+        assert_eq!(options.ca_file, Path::new("lab/operators.pem"));
+        assert_eq!(options.cert_file, Path::new("lab/web.pem"));
+        assert_eq!(options.key_file, Path::new("lab/web.key"));
+        let udp =
+            include_str!("../../../radix.example.toml").replace("RADIX_LAB_SECRET", "TEST_SECRET");
+        let dual = MANAGEMENT.replace(r#"["[::1]:9443"]"#, r#"["[::1]:1812", "127.0.0.1:1812"]"#);
+        let mixed = parse(&format!("{udp}{dual}post_quantum='required'")).unwrap();
+        assert_eq!(mixed.management.unwrap().post_quantum, "required");
+        let standalone = RADSEC.replace("[radsec]", "[management]");
+        assert_eq!(
+            parse(&standalone).err(),
+            Some("missing listeners, database or NAS")
+        );
+        for invalid in [
+            text.replace("9443", "2083"),
+            text.replace("9443", "0"),
+            text.replace("[::1]:9443", "[::]:9443"),
+            text.replace("[::1]:9443", "[::ffff:127.0.0.1]:9443"),
+            text.replace(r#"["[::1]:9443"]"#, "[]"),
+            text.replace("operators.pem", ""),
+            text.replace("web.pem", ""),
+            text.replace("web.key", ""),
+            format!("{text}post_quantum='invalid'"),
+            format!("{text}allow_anonymous=true"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn enrollment_needs_eap_trust_and_its_own_tcp_endpoints() {
         let settings = r#"
 [enrollment]
@@ -387,6 +448,8 @@ key_file = "eap.key"
 "#;
         assert!(parse(&format!("{RADSEC}{settings}")).is_err());
         let valid = format!("{RADSEC}{tls}{settings}");
+        assert!(parse(&format!("{valid}{MANAGEMENT}")).is_ok());
+        assert!(parse(&format!("{valid}{MANAGEMENT}").replace("9443", "8443")).is_err());
         let options = parse(&valid).unwrap().enrollment.unwrap();
         assert_eq!(options.post_quantum, "preferred");
         assert_eq!(options.issuer_file, Path::new("lab/issuer.pem"));

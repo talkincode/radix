@@ -14,6 +14,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 按策略返回 VLAN，并在 `Class` 中携带不透明的授权标识。NAS 原样回传该标识时，可通过计费报文 Start、Interim-Update 和 Stop 跟踪会话。
 - 使用管理员批准的签名请求，通过 HTTPS [登记和续期设备证书](docs/zh-CN/deployment.md#登记和续期设备证书)。保留对旧 CA 的信任时，可先验证新 CA 签发的凭据。
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
+- 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
 
@@ -35,6 +36,7 @@ cargo run --locked --bin radix-server -- --self-check
 - [M2 验证：RadSec、VLAN 分配与计费](docs/m2.md)
 - [M3 证书登记、续期与 CA 轮换](docs/enrollment.md)
 - [M3 本地撤权、权限检查与故障恢复](docs/m3.md)
+- [M4 审计查询与 VLAN 策略管理](docs/m4.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 协议规范与 RouterOS 手册

@@ -5,6 +5,10 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, path::Path, time::Duration};
 
+mod policy;
+pub use policy::{PolicyAction, PolicyError};
+mod diagnostics;
+pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
 mod accounting;
 pub use accounting::Accounting;
 mod revocation;
@@ -20,7 +24,8 @@ const MIGRATION_003: &str = include_str!("../migrations/003_eap.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_accounting.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_local_operators.sql");
 const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
-const SCHEMA_VERSION: i64 = 6;
+const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql");
+const SCHEMA_VERSION: i64 = 7;
 
 pub struct Store(Connection);
 
@@ -154,6 +159,10 @@ fn migrate_v5(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_006)
 }
 
+fn migrate_v6(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_007)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     tx.query_row(
@@ -188,6 +197,14 @@ impl Store {
         )
     }
 
+    /// Audit tools must never create or migrate the database.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        Self::initialize(
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            false,
+        )
+    }
+
     fn initialize(mut db: Connection, upgrade: bool) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
         // REPLACE must not bypass the immutable enrollment and revocation triggers.
@@ -218,6 +235,9 @@ impl Store {
         if version < 6 {
             migrate_v5(&mut db)?;
         }
+        if version < 7 {
+            migrate_v6(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -237,6 +257,7 @@ impl Store {
         db.prepare("SELECT id,token_hash,role,enabled FROM local_operators LIMIT 0")?;
         db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
         db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
+        db.prepare("SELECT device_id,policy_version,vlan_id FROM policy_history LIMIT 0")?;
         Ok(Self(db))
     }
 

@@ -2,9 +2,10 @@
 mod admin;
 mod config;
 mod eap;
-mod enrollment;
 mod fragments;
+mod https;
 mod issuer;
+mod management;
 mod radsec;
 mod service;
 mod tls;
@@ -51,6 +52,9 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     }
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
+    if flag.as_deref().is_some_and(|v| v == "audit-search") {
+        return admin::audit(&args.collect::<Vec<_>>());
+    }
     if let Some(command @ ("revoke-device" | "invite-device")) =
         flag.as_deref().and_then(|v| v.to_str())
     {
@@ -60,9 +64,10 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\nRead the local operator token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
+                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\n       {name} {}\nRead the local operator token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
                 admin::REVOKE,
-                admin::INVITE
+                admin::INVITE,
+                admin::AUDIT
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
@@ -82,9 +87,10 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {}",
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {}",
                 admin::REVOKE,
-                admin::INVITE
+                admin::INVITE,
+                admin::AUDIT
             );
             return ExitCode::from(2);
         }

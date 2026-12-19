@@ -4,6 +4,8 @@ Radix is an experimental build for isolated labs. There is no production release
 
 Protect the [local operator token](docs/m3.md#provision-a-lab-operator) and SQLite files with OS permissions. The local CLI assumes a trusted host and database. Direct database writers can change operator permissions. [Enrollment](docs/enrollment.md) loads a dedicated online signing key. Restrict its use to disposable lab credentials. Protect invitation files, approve CSR digests through an independent channel and never share a production root key.
 
+[Management HTTPS](docs/m4.md) requires a dedicated client CA and a separate local token. Keep these keys apart and isolate the listener. The token selects the operator role. A valid client certificate alone grants no API access. Keep audit queries and responses private even though the output omits endpoint addresses and user identities.
+
 ## Report privately
 
 Check the [repository security page](https://github.com/talkincode/radix/security) for a private reporting option. If one is unavailable, ask for a private contact in a general issue without disclosing the vulnerability. Wait for a private channel before sharing details.

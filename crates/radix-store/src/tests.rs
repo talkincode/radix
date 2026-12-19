@@ -474,3 +474,43 @@ fn failed_issuance_upgrade_preserves_v5_then_retries() -> Result<()> {
     assert!(db.prepare("SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id) WHERE cert_id='c'")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn policy_upgrade_retries_and_keeps_only_provisioned_revisions() -> Result<()> {
+    let mut db = lab_store().0;
+    migrate_v4(&mut db)?;
+    migrate_v5(&mut db)?;
+    // Force a failure after the initial history has been populated.
+    db.execute_batch(
+        "CREATE TRIGGER keep_policy_history BEFORE DELETE ON device_policies
+         BEGIN SELECT RAISE(ABORT, 'simulated name conflict'); END;",
+    )?;
+    assert!(migrate_v6(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        6
+    );
+    assert!(db.prepare("SELECT 1 FROM policy_history").is_err());
+    db.execute_batch("DROP TRIGGER keep_policy_history;")?;
+    migrate_v6(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        7
+    );
+    for sql in [
+        "UPDATE policy_history SET vlan_id=20",
+        "DELETE FROM policy_history",
+        "INSERT OR REPLACE INTO policy_history VALUES ('d',7,20)",
+    ] {
+        assert!(db.execute(sql, []).is_err(), "{sql}");
+    }
+    // The legacy grant for version 1 does not create a rollback target.
+    assert!(db.prepare(
+        "SELECT 1 FROM policy_history h JOIN device_policies p USING(device_id,policy_version,vlan_id)
+         WHERE h.device_id='d' AND h.policy_version=7 AND h.vlan_id=10
+           AND (SELECT count(*) FROM policy_history)=1
+           AND EXISTS (SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id)
+                       WHERE cert_id='c' AND revoked_at=7)",
+    )?.exists([])?);
+    Ok(())
+}

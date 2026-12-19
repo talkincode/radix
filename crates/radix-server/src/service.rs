@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     eap::{Engine, Replay},
-    enrollment, radsec,
+    https, radsec,
 };
 use hmac::{Hmac, Mac};
 use radix_radius::{Code, verify_request};
@@ -98,7 +98,7 @@ impl Handler {
         self.process(listener, expected, peer, wire, None)
     }
 
-    pub(crate) fn enroll(&mut self, job: enrollment::Job) {
+    pub(crate) fn https(&mut self, job: https::Job) {
         job.process(&mut self.db);
     }
 
@@ -341,7 +341,7 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 #[derive(Clone)]
 enum TcpService {
     RadSec(Arc<radsec::Transport>, mpsc::Sender<radsec::Frame>),
-    Enrollment(Arc<enrollment::Transport>, mpsc::Sender<enrollment::Job>),
+    Https(Arc<https::Transport>, mpsc::Sender<https::Job>),
 }
 
 fn start_listeners(
@@ -394,9 +394,10 @@ async fn accept_tcp(
                 TcpService::RadSec(transport, tx) => {
                     ("radsec_closed", transport.serve(stream, peer, tx).await)
                 }
-                TcpService::Enrollment(transport, tx) => {
-                    ("enrollment_closed", transport.serve(stream, peer, tx).await)
-                }
+                TcpService::Https(transport, tx) => (
+                    transport.closed_event(),
+                    transport.serve(stream, peer, tx).await,
+                ),
             };
             if let Err(reason) = result {
                 eprintln!("{}", json!({"event":event,"reason":reason}));
@@ -457,14 +458,22 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         start_listeners(
             &mut listeners,
             &opts.bind,
-            TcpService::Enrollment(enrollment::Transport::new(&config)?, requests),
+            TcpService::Https(https::Transport::enrollment(&config)?, requests.clone()),
+            16,
+        )?;
+    }
+    if let Some(opts) = &config.management {
+        start_listeners(
+            &mut listeners,
+            &opts.bind,
+            TcpService::Https(https::Transport::management(&config)?, requests),
             16,
         )?;
     }
     let mut handler = Handler::new(config)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
+        json!({"event":"ready","management":handler.config.management.as_ref().map(|o| &o.bind),"enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
     let mut cursor = 0;
     let mut buf = [0; 65535];
@@ -483,7 +492,7 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         let (i, peer, n) = tokio::select! {
             _=&mut shutdown=>break,
             _=listeners.join_next(), if !listeners.is_empty()=>return Err("TCP listener failed"),
-            Some(job)=jobs.recv()=>{handler.enroll(job);continue;},
+            Some(job)=jobs.recv()=>{handler.https(job);continue;},
             Some(frame)=frames.recv()=>{handler.frame(frame);continue;},
             result=next=>result.map_err(|_|"UDP receive failed")?,
         };

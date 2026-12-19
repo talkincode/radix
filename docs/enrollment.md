@@ -15,8 +15,8 @@ import sqlite3
 path = Path("radix.db").resolve(strict=True)
 with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
     db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("PRAGMA user_version").fetchone() != (6,):
-        raise SystemExit("Expected schema v6")
+    if db.execute("PRAGMA user_version").fetchone() != (7,):
+        raise SystemExit("Expected schema v7")
     db.execute("INSERT INTO users VALUES ('lab-owner','lab-owner','active')")
     db.execute("INSERT INTO devices VALUES ('lab-a','lab-owner','active')")
     db.execute("INSERT INTO device_policies VALUES ('lab-a',10,1)")
@@ -41,7 +41,7 @@ The [signer](../crates/radix-server/src/issuer.rs) accepts ECDSA P-256 with SHA-
 | `POST /v1/enroll` | No TLS client certificate. Present the invitation and exact approved DER CSR for a device without a previous credential. |
 | `POST /v1/renew` | Present a fresh invitation and approved CSR plus a trusted, valid, registered and unrevoked TLS client credential for the same owner and device. |
 
-Use HTTP/1.1 with `Host`, `Authorization: Bearer <invitation>`, `Content-Type: application/pkcs10` and a single `Content-Length`. Send raw DER. The [handler](../crates/radix-server/src/enrollment.rs) allows one request per connection, up to 32 headers, 8192 header bytes and 8192 body bytes. No chunking, compression, upgrade, `Expect` or session resumption. Enrollment has 16 connection slots across its listeners. Handshake, request, queued response and write each have a ten-second timeout. TLS errors can close the connection before HTTP. A redacted `enrollment` event records the response decision, address family, TLS version, negotiated group and mode. It cannot prove receipt or network admission.
+Use HTTP/1.1 with `Host`, `Authorization: Bearer <invitation>`, `Content-Type: application/pkcs10` and a single `Content-Length`. Send raw DER. The [handler](../crates/radix-server/src/https.rs) allows one request per connection, up to 32 headers, 8192 header bytes and 8192 body bytes. No chunking, compression, upgrade, `Expect` or session resumption. Enrollment has 16 connection slots across its listeners. Handshake, request, queued response and write each have a ten-second timeout. TLS errors can close the connection before HTTP. A redacted `enrollment` event records the response decision, address family, TLS version, negotiated group and mode. It cannot prove receipt or network admission.
 
 | HTTP result | Meaning and recovery |
 | --- | --- |
@@ -60,9 +60,11 @@ EAP-TLS and HTTPS renewal share the configured client trust bundle. Each issuer 
 2. Switch `enrollment.issuer_file` and `issuer_key_file` together and restart. Renew one device, confirm the new issuer, unchanged owner and VLAN, then migrate the others. A renewal leaves the previous credential valid until expiry, revocation or trust retirement.
 3. Remove the old CA and restart. Check that old credentials fail and new credentials still work. To recover, restore the last valid trust and signer files and restart against the current database. A trust rollback must preserve disabled devices and revocations. Avoid restoring an old database to change trust.
 
-Only trusted host administrators should be able to change files and restart the service. The local operator role governs invitations and revocations. It does not grant filesystem permissions. Remote administration, role-based control of trust changes, invitation delivery and recovery after losing every valid credential remain open.
+Only trusted host administrators should be able to change files and restart the service. The local operator role governs invitations and revocations. It does not grant filesystem permissions. [Management HTTPS](m4.md) covers diagnostics and VLAN changes. Role-based control of trust changes, invitation delivery and recovery after losing every valid credential remain open.
 
 ## Evidence and gaps
+
+[M3 Linux CI](https://github.com/talkincode/radix/actions/runs/50490200144) passed enrollment and renewal over IPv4, IPv6 and dual-stack loopback, including the separate hybrid negotiation job.
 
 Use the [Linux instructions](getting-started.md#test-enrollment-and-rotation) for loopback. On a host without sockets, build the test drivers and exercise the same HTTPS, EAP and RadSec handlers.
 

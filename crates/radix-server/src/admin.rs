@@ -1,6 +1,6 @@
-//! Local, single-device administration. No NAS credentials or listeners are needed.
+//! Local administration and diagnostics. No NAS credentials or listeners are needed.
 use crate::config::hex32;
-use radix_store::{EnrollmentError, RevocationReason, RevokeError, Store};
+use radix_store::{AuditError, AuditFilter, EnrollmentError, RevocationReason, RevokeError, Store};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -10,6 +10,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N";
 pub const INVITE: &str =
     "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS";
 pub const REVOKE: &str =
@@ -32,12 +33,52 @@ enum Operation {
     Invite { csr_hash: [u8; 32], ttl: u32 },
 }
 
-fn execute(database: &Path, device: &str, operation: Operation) -> Result<(), &'static str> {
+fn operator_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         return Err("provide the operator token through redirected standard input");
     }
-    let token = read_token(stdin.lock()).ok_or("invalid operator token format")?;
+    read_token(stdin.lock()).ok_or("invalid operator token format")
+}
+
+pub fn audit(args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {AUDIT}");
+        ExitCode::from(2)
+    };
+    let [database, path, address, input, count, n] = args else {
+        return usage();
+    };
+    if database != "--database" || path.is_empty() || address != "--address" || count != "--limit" {
+        return usage();
+    }
+    let Some(filter) = input.to_str().and_then(|s| s.parse::<AuditFilter>().ok()) else {
+        return usage();
+    };
+    let Some(limit @ 1..=100) = n.to_str().and_then(|s| s.parse::<u16>().ok()) else {
+        return usage();
+    };
+    let result = operator_token().and_then(|token| {
+        crate::management::search(Path::new(path), &token, filter, limit).map_err(|err| match err {
+            AuditError::Forbidden => "permission denied",
+            AuditError::Invalid => "invalid search",
+            AuditError::Storage => "current database unavailable",
+        })
+    });
+    match result {
+        Ok(value) => {
+            if writeln!(io::stdout().lock(), "{value}").is_ok() {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("audit search output failed");
+        }
+        Err(reason) => eprintln!("audit search failed: {reason}"),
+    }
+    ExitCode::FAILURE
+}
+
+fn execute(database: &Path, device: &str, operation: Operation) -> Result<(), &'static str> {
+    let token = operator_token()?;
     let mut store = Store::open_existing(database).map_err(|_| "current database unavailable")?;
     let reason = match operation {
         Operation::Invite { csr_hash, ttl } => {

@@ -79,7 +79,7 @@ An EAP-TLS `Access-Accept` includes the policy VLAN (1–4094) and an opaque `Cl
 
 ## Enroll and renew a device
 
-Enable `[eap_tls]` first. [Provision a lab operator](m3.md#provision-a-lab-operator) and [a device with a policy](enrollment.md#provision-a-test-device). Add this optional table and restart. Use a dedicated disposable P-256 issuing CA already in the EAP trust bundle and its matching unencrypted PEM key. Never use a production root key. Bind only the required families on the isolated bootstrap network. Check `ready.enrollment`. Omitting this table disables the HTTPS service.
+Enable `[eap_tls]` first. [Provision a lab operator](m3.md#provision-a-lab-operator) and [a device with a policy](enrollment.md#provision-a-test-device). Add this optional table and restart. Use a dedicated disposable P-256 issuing CA already in the EAP trust bundle and its matching unencrypted PEM key. Never use a production root key. Bind only the required families on the isolated bootstrap network. Check `ready.enrollment`. Omitting this table disables HTTPS enrollment and renewal.
 
 ```toml
 [enrollment]
@@ -139,7 +139,7 @@ Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS befor
 
 ## Revoke one device
 
-Start the service once to initialize or upgrade `radix.db`. Schema v6 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
+Start the service once to initialize or upgrade `radix.db`. Schema v7 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
 
 Replace `lab-a` with the exact ID of an enrolled test device. Check the ID before running the command. Revocation permanently invalidates every certificate bound to that device. Choose `lost`, `compromised` or `retired` and supply the 64 hexadecimal token digits through redirected standard input.
 
@@ -149,11 +149,46 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
 
+## Audit and policy management
+
+An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or `admin` can search the current database locally, even with management HTTPS disabled. Supply an IPv4 or IPv6 address or an aligned CIDR prefix and a limit of 1–100.
+
+```sh
+target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
+```
+
+The JSON array lists matching grants, newest first. An empty array means no matching observations. Reused addresses can match multiple devices. Never use a search result alone to identify a device or infer connectivity.
+
+For remote access, add a separate TCP listener on an isolated management network and restart. Use a single dedicated operator CA, distinct from device and NAS CAs. Each request requires both a directly issued `clientAuth` certificate and a local operator token. Check `ready.management`. Omit this table to disable management HTTPS.
+
+```toml
+[management]
+bind = ["[::1]:19443"]
+ca_file = "operator-ca.pem"
+cert_file = "management.pem"
+key_file = "management.key"
+post_quantum = "preferred"
+```
+
+This IPv6 loopback example assumes a `serverAuth` certificate for `radix.test` trusted through `https-ca.pem`. Keep the operator key and token private. Disable shell tracing before running the command.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
+  curl --fail --silent --show-error --http1.1 --noproxy '*' \
+    --resolve 'radix.test:19443:[::1]' --cacert https-ca.pem \
+    --cert data/operator.pem --key data/operator.key \
+    --header @- --header 'Content-Type: application/json' \
+    --data '{"address":"2001:db8:10::/64","limit":20}' \
+    https://radix.test:19443/v1/audit/search
+```
+
+Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Verify the device ID and current policy version before writing. If the version conflicts, check the current policy before retrying. Rollback restores a previous VLAN under a new version and preserves revocations. Changes apply at the next full authentication. Existing NAS sessions may remain connected.
+
 ## Upgrade and recover
 
-The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Back up and restrict access to these records.
+The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Migration 007 records each device’s current policy as the starting point for rollback. Only server startup upgrades the database to v7. Local operator commands require the current schema. Back up and restrict access to these records.
 
-If reverting the binary, restore a compatible database snapshot and reconcile all later revocations before restoring access. Never point an old writer at the upgraded schema.
+If reverting the binary, restore a compatible database snapshot and reconcile all later revocations and policy changes before restoring access. Never point an old writer at the upgraded schema.
 
 | Symptom | Check |
 | --- | --- |

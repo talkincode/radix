@@ -1,15 +1,17 @@
-//! Serve one synthetic loopback HTTPS connection over stdin/stdout.
+// Serve one synthetic loopback HTTPS connection over stdin/stdout.
 
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/eap.rs"]
 mod eap;
-#[path = "../src/enrollment.rs"]
-mod enrollment;
 #[path = "../src/fragments.rs"]
 mod fragments;
+#[path = "../src/https.rs"]
+mod https;
 #[path = "../src/issuer.rs"]
 mod issuer;
+#[path = "../src/management.rs"]
+mod management;
 #[path = "../src/radsec.rs"]
 mod radsec;
 #[allow(dead_code)] // This example does not start the production socket loop.
@@ -35,7 +37,11 @@ async fn main() -> Result<(), &'static str> {
     .parse()
     .unwrap();
     let config = config::Config::load(Path::new(&args[2]))?;
-    let transport = enrollment::Transport::new(&config)?;
+    let transport = if env!("CARGO_CRATE_NAME") == "management_driver" {
+        https::Transport::management(&config)?
+    } else {
+        https::Transport::enrollment(&config)?
+    };
     let mut handler = service::Handler::new(config)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
@@ -45,7 +51,7 @@ async fn main() -> Result<(), &'static str> {
     let result = loop {
         tokio::select! {
             result=&mut connection=>break result,
-            Some(job)=rx.recv()=>handler.enroll(job),
+            Some(job)=rx.recv()=>handler.https(job),
         }
     };
     eprintln!("{}", json!({"event":"stopped","reason":result.err()}));

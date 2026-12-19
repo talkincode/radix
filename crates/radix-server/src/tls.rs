@@ -1,4 +1,4 @@
-//! TLS for EAP, RadSec and enrollment. Each exchange gets a fresh rustls connection.
+//! TLS for EAP, RadSec and HTTPS. Each exchange gets a fresh rustls connection.
 use rustls::{
     CertificateError, Error, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
     crypto::{
@@ -28,6 +28,13 @@ enum Service {
     RadSec,
     Eap,
     Enrollment,
+    Management,
+}
+
+impl Service {
+    fn single_ca(self) -> bool {
+        matches!(self, Self::RadSec | Self::Management)
+    }
 }
 
 #[derive(Clone)]
@@ -153,7 +160,7 @@ fn load_issuers(
     provider: &Arc<CryptoProvider>,
 ) -> Result<(Vec<Issuer>, RootCertStore)> {
     let cas = certificates(path)?;
-    if service == Service::RadSec && cas.len() != 1 {
+    if service.single_ca() && cas.len() != 1 {
         return Err("tls_single_ca_required");
     }
     if !(1..=8).contains(&cas.len()) {
@@ -232,6 +239,31 @@ impl Server {
         Self::build(ca, cert, key, mode, Service::Enrollment)
     }
 
+    pub(crate) fn management(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
+        Self::build(ca, cert, key, mode, Service::Management)
+    }
+
+    /// An operator CA must remain separate even if the same key appears in a
+    /// different certificate or under another path in a device or NAS bundle.
+    pub(crate) fn require_distinct_ca(&self, other: &Path) -> Result<()> {
+        let [operator] = self.issuers.as_ref() else {
+            return Err("tls_single_ca_required");
+        };
+        let key = parse(&operator.ca)?
+            .subject_public_key_info
+            .subject_public_key;
+        let cas = certificates(other)?;
+        if cas.is_empty() {
+            return Err("tls_invalid_ca_count");
+        }
+        for ca in cas {
+            if parse(&ca)?.subject_public_key_info.subject_public_key == key {
+                return Err("management_requires_separate_ca");
+            }
+        }
+        Ok(())
+    }
+
     fn build(ca: &Path, cert: &Path, key: &Path, mode: &str, service: Service) -> Result<Self> {
         let mut provider = default_provider();
         // Pin the allowlist so provider default changes cannot broaden the policy.
@@ -252,9 +284,9 @@ impl Server {
         let mut validity = Window::from_cert(&leaf)
             .with_chain(&chain[1..])
             .map_err(|_| "tls_server_certificate_invalid")?;
-        // RadSec pins one root for the full connection. Device authentication
+        // RadSec and management pin one root throughout. Device authentication
         // and renewal bind each peer to its own root after the handshake.
-        if service == Service::RadSec {
+        if service.single_ca() {
             validity = validity.intersect(issuers[0].validity);
         }
         validity.check().map_err(|_| "tls_certificate_validity")?;

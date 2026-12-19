@@ -89,3 +89,15 @@ python3 tests/m3.py target/debug/radix-server
 ```
 
 Check for `Enrollment, renewal, rollback, retry and revocation passed` on all three stacks, then `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`. Add `--require-hybrid` to the enrollment command with Python linked to OpenSSL 3.5 or later. See [deployment](deployment.md#enroll-and-renew-a-device) and [evidence limits](enrollment.md#evidence-and-gaps).
+
+## Test audit search and policy rollback
+
+Keep both loopback families available with UDP ports 18120–18121 and TCP ports 18208 and 19443 free. The tests create temporary operators, certificates and databases.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/diagnostics.py target/debug/radix-server
+python3 tests/management.py target/debug/radix-server
+```
+
+The first test checks address reuse and distinguishes the NAS transport from endpoint addresses. The second checks HTTPS client authentication, operator permissions and VLAN selection after a change and rollback. Add `--require-hybrid` to the management command with Python linked to OpenSSL 3.5 or later. See [lab setup](deployment.md#audit-and-policy-management) and [M4 verification](m4.md).

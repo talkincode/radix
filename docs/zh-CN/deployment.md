@@ -79,7 +79,7 @@ EAP-TLS 的 `Access-Accept` 携带策略指定的 VLAN（1–4094）和不透明
 
 ## 登记和续期设备证书
 
-先启用 `[eap_tls]`，[创建实验操作员](../m3.md#provision-a-lab-operator)，并[预置设备及其策略](../enrollment.md#provision-a-test-device)。加入下列可选配置后重启。使用 EAP 已信任的专用临时 P-256 签发 CA 及其匹配的未加密 PEM 私钥。禁止使用生产根密钥。只在隔离的引导网络上绑定需要的地址族。检查 `ready.enrollment`。省略本配置段即可关闭 HTTPS 登记服务。
+先启用 `[eap_tls]`，[创建实验操作员](../m3.md#provision-a-lab-operator)，并[预置设备及其策略](../enrollment.md#provision-a-test-device)。加入下列可选配置后重启。使用 EAP 已信任的专用临时 P-256 签发 CA 及其匹配的未加密 PEM 私钥。禁止使用生产根密钥。只在隔离的引导网络上绑定需要的地址族。检查 `ready.enrollment`。省略本配置段即可关闭 HTTPS 登记和续期服务。
 
 ```toml
 [enrollment]
@@ -139,7 +139,7 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 ## 撤销单台设备的访问权限
 
-先启动一次服务，初始化或升级 `radix.db`。数据库架构 v6 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
+先启动一次服务，初始化或升级 `radix.db`。数据库架构 v7 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
 
 把 `lab-a` 替换为已登记测试设备的准确 ID。执行前请核对 ID，该设备绑定的所有证书都会永久失效。撤权原因可选 `lost`、`compromised` 或 `retired`。通过标准输入重定向传入由 64 个十六进制字符组成的令牌。
 
@@ -149,11 +149,46 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
 
+## 审计查询与策略管理
+
+已启用的 `viewer` 或 `admin` 角色[实验操作员](../m3.md#provision-a-lab-operator)可以在本地查询当前数据库，无需启用管理 HTTPS 服务。查询条件为 IPv4 或 IPv6 地址，或主机位全为零的 CIDR 前缀。返回条数上限可设为 1–100。
+
+```sh
+target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
+```
+
+命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。
+
+如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
+
+```toml
+[management]
+bind = ["[::1]:19443"]
+ca_file = "operator-ca.pem"
+cert_file = "management.pem"
+key_file = "management.key"
+post_quantum = "preferred"
+```
+
+以下 IPv6 回环示例假设服务器持有匹配 `radix.test` 的 `serverAuth` 证书，客户端通过 `https-ca.pem` 验证该证书。妥善保管操作员私钥和令牌，执行命令前关闭 shell 命令跟踪。
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
+  curl --fail --silent --show-error --http1.1 --noproxy '*' \
+    --resolve 'radix.test:19443:[::1]' --cacert https-ca.pem \
+    --cert data/operator.pem --key data/operator.key \
+    --header @- --header 'Content-Type: application/json' \
+    --data '{"address":"2001:db8:10::/64","limit":20}' \
+    https://radix.test:19443/v1/audit/search
+```
+
+只有已启用的 `admin` 才能通过 HTTPS [修改或回滚 VLAN 策略](../m4.md)。写入前核对设备 ID 和当前策略版本。遇到版本冲突，先确认当前策略再重试。回滚会用新的版本号恢复历史 VLAN，保留已有撤权记录。新策略在下次完整认证时生效，NAS 上的现有会话可能仍然在线。
+
 ## 升级与恢复
 
-`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。即使关闭 TLS，迁移 003 和 004 也会新增 EAP-TLS 授权、传输记录和计费绑定。迁移 005 新增本地操作员，迁移 006 新增邀请摘要与包含公开证书的签发回执。请备份并限制这些记录的访问权限。
+`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。即使关闭 TLS，迁移 003 和 004 也会新增 EAP-TLS 授权、传输记录和计费绑定。迁移 005 新增本地操作员，迁移 006 新增邀请摘要与包含公开证书的签发回执。迁移 007 将各设备的当前策略记为回滚起点。只有服务启动时才会将数据库升级到 v7，本地操作员命令要求数据库已升级。请备份并限制这些记录的访问权限。
 
-回退程序时须恢复兼容的数据库快照，并在恢复服务前核对和补齐备份后的全部撤权。禁止用旧程序直接写入新库。
+回退程序时须恢复兼容的数据库快照，并在恢复服务前核对和补齐备份后的全部撤权与策略变更。禁止用旧程序直接写入新库。
 
 | 现象 | 处理 |
 | --- | --- |

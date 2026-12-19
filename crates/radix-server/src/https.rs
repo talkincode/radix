@@ -1,17 +1,17 @@
-//! One length-delimited PKCS#10 request per HTTPS connection.
+//! Bounded HTTP/1.1 transport with disjoint enrollment and management routes.
 use crate::{
     config::{Config, hex32},
     issuer::Issuer,
-    tls,
+    management, tls,
 };
 use radix_store::{EnrollmentError, Identity, Store};
 use rustls::{ProtocolVersion, pki_types::UnixTime};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -24,17 +24,42 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub(crate) struct Transport {
     server: tls::Server,
-    issuer: Issuer,
+    endpoint: Endpoint,
     mode: String,
 }
 
-struct Request {
-    renew: bool,
-    token: Zeroizing<[u8; 32]>,
-    csr: Vec<u8>,
+enum Endpoint {
+    Enrollment(Box<Issuer>),
+    Management {
+        database: PathBuf,
+        readers: Arc<Semaphore>,
+    },
 }
 
-enum Response {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Enroll,
+    Renew,
+    Audit,
+    Set,
+    Rollback,
+}
+
+impl Route {
+    fn management(self) -> bool {
+        matches!(self, Self::Audit | Self::Set | Self::Rollback)
+    }
+}
+
+struct Request {
+    route: Route,
+    token: Zeroizing<[u8; 32]>,
+    body: Vec<u8>,
+}
+
+pub(crate) enum Response {
+    Json(serde_json::Value),
+    Conflict,
     Certificate(Vec<u8>),
     Malformed,
     Denied,
@@ -44,7 +69,8 @@ enum Response {
 impl Response {
     fn status(&self) -> (u16, &'static str) {
         match self {
-            Self::Certificate(_) => (200, "OK"),
+            Self::Certificate(_) | Self::Json(_) => (200, "OK"),
+            Self::Conflict => (409, "Conflict"),
             Self::Malformed => (400, "Bad Request"),
             Self::Denied => (403, "Forbidden"),
             Self::Unavailable => (503, "Service Unavailable"),
@@ -53,7 +79,12 @@ impl Response {
 
     async fn write(&self, stream: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
         let (code, reason) = self.status();
+        let encoded;
         let (content_type, body) = match self {
+            Self::Json(value) => {
+                encoded = value.to_string();
+                ("Content-Type: application/json\r\n", encoded.as_bytes())
+            }
             Self::Certificate(der) => ("Content-Type: application/pkix-cert\r\n", der.as_slice()),
             _ => ("", &[][..]),
         };
@@ -69,7 +100,7 @@ impl Response {
 }
 
 // Reject competing framing, duplicate credentials and unsolicited upgrades.
-fn headers(raw: &[u8]) -> Option<(bool, Zeroizing<[u8; 32]>, usize)> {
+fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, usize)> {
     let mut fields = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut fields);
     if request.parse(raw).ok()? != httparse::Status::Complete(raw.len())
@@ -82,13 +113,24 @@ fn headers(raw: &[u8]) -> Option<(bool, Zeroizing<[u8; 32]>, usize)> {
     {
         return None;
     }
-    let renew = match request.path? {
-        "/v1/enroll" => false,
-        "/v1/renew" => true,
+    let route = match request.path? {
+        "/v1/enroll" => Route::Enroll,
+        "/v1/renew" => Route::Renew,
+        "/v1/audit/search" => Route::Audit,
+        "/v1/policy/set" => Route::Set,
+        "/v1/policy/rollback" => Route::Rollback,
         _ => return None,
     };
+    if route.management() != management {
+        return None;
+    }
+    let media: &[u8] = if management {
+        b"application/json"
+    } else {
+        b"application/pkcs10"
+    };
     let mut host = false;
-    let mut pkcs10 = false;
+    let mut has_type = false;
     let mut length = None;
     let mut token = None;
     for field in request.headers {
@@ -100,10 +142,8 @@ fn headers(raw: &[u8]) -> Option<(bool, Zeroizing<[u8; 32]>, usize)> {
             {
                 host = true
             }
-            "content-type"
-                if !pkcs10 && field.value.eq_ignore_ascii_case(b"application/pkcs10") =>
-            {
-                pkcs10 = true
+            "content-type" if !has_type && field.value.eq_ignore_ascii_case(media) => {
+                has_type = true
             }
             "content-length" if length.is_none() && field.value.iter().all(u8::is_ascii_digit) => {
                 length = Some(
@@ -124,14 +164,14 @@ fn headers(raw: &[u8]) -> Option<(bool, Zeroizing<[u8; 32]>, usize)> {
         }
     }
     let size = length?;
-    if !host || !pkcs10 || !(1..=BODY_LIMIT).contains(&size) {
+    if !host || !has_type || !(1..=BODY_LIMIT).contains(&size) {
         return None;
     }
-    Some((renew, token?, size))
+    Some((route, token?, size))
 }
 
 // Bound headers and body separately, including partial reads.
-async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Request> {
+async fn read_request(stream: &mut (impl AsyncRead + Unpin), management: bool) -> Option<Request> {
     let mut raw = Zeroizing::new(vec![0; HEADER_LIMIT]);
     let mut n: usize = 0;
     let end = loop {
@@ -148,14 +188,14 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Request> 
             break start + i + 4;
         }
     };
-    let (renew, token, size) = headers(&raw[..end])?;
+    let (route, token, size) = headers(&raw[..end], management)?;
     if n - end > size {
         return None;
     }
-    let mut csr = vec![0; size];
-    csr[..n - end].copy_from_slice(&raw[end..n]);
-    stream.read_exact(&mut csr[n - end..]).await.ok()?;
-    Some(Request { renew, token, csr })
+    let mut body = vec![0; size];
+    body[..n - end].copy_from_slice(&raw[end..n]);
+    stream.read_exact(&mut body[n - end..]).await.ok()?;
+    Some(Request { route, token, body })
 }
 
 /// Recheck live state in the same serialized writer that owns EAP and accounting.
@@ -171,13 +211,12 @@ impl Job {
         if self.reply.is_closed() {
             return;
         }
-        let result = self.issue(db);
+        let result = self.execute(db);
         let _ = self.reply.send(result);
     }
 
-    fn issue(&self, db: &mut Store) -> Response {
-        let issuer = &self.service.issuer;
-        if self.service.server.check().is_err() || !self.service.server.trusts(issuer.id()) {
+    fn execute(&self, db: &mut Store) -> Response {
+        if self.service.server.check().is_err() {
             return Response::Unavailable;
         }
         if self
@@ -187,12 +226,24 @@ impl Job {
         {
             return Response::Denied;
         }
+        let issuer = match &self.service.endpoint {
+            Endpoint::Management { .. } if self.current.is_some() => {
+                return management::change(
+                    db,
+                    &self.request.token,
+                    self.request.route,
+                    &self.request.body,
+                );
+            }
+            Endpoint::Enrollment(issuer) if self.service.server.trusts(issuer.id()) => issuer,
+            _ => return Response::Denied,
+        };
         let identity = self.current.as_ref().map(|peer| Identity {
             issuer_id: &peer.issuer_id,
             serial: &peer.serial,
             fingerprint: &peer.fingerprint,
         });
-        let csr = &self.request.csr;
+        let csr = &self.request.body;
         match db.issue(
             &self.request.token,
             &Sha256::digest(csr).into(),
@@ -208,7 +259,7 @@ impl Job {
 }
 
 impl Transport {
-    pub(crate) fn new(config: &Config) -> Result<Arc<Self>> {
+    pub(crate) fn enrollment(config: &Config) -> Result<Arc<Self>> {
         let opts = config
             .enrollment
             .as_ref()
@@ -222,9 +273,92 @@ impl Transport {
         }
         Ok(Arc::new(Self {
             server,
-            issuer,
+            endpoint: Endpoint::Enrollment(Box::new(issuer)),
             mode: opts.post_quantum.clone(),
         }))
+    }
+
+    pub(crate) fn management(config: &Config) -> Result<Arc<Self>> {
+        let opts = config
+            .management
+            .as_ref()
+            .ok_or("missing management configuration")?;
+        let server = tls::Server::management(
+            &opts.ca_file,
+            &opts.cert_file,
+            &opts.key_file,
+            &opts.post_quantum,
+        )?;
+        if let Some(eap) = &config.eap_tls {
+            server.require_distinct_ca(&eap.ca_file)?;
+        }
+        if let Some(radsec) = &config.radsec {
+            server.require_distinct_ca(&radsec.ca_file)?;
+        }
+        Ok(Arc::new(Self {
+            server,
+            endpoint: Endpoint::Management {
+                database: config.database.clone(),
+                readers: Arc::new(Semaphore::new(4)),
+            },
+            mode: opts.post_quantum.clone(),
+        }))
+    }
+
+    pub(crate) fn closed_event(&self) -> &'static str {
+        match self.endpoint {
+            Endpoint::Management { .. } => "management_closed",
+            Endpoint::Enrollment(_) => "enrollment_closed",
+        }
+    }
+
+    // A missing address may require scanning the entire accounting history.
+    // Keep that work off the RADIUS loop and hold the permit even after timeout.
+    async fn dispatch(
+        self: &Arc<Self>,
+        current: Option<tls::Peer>,
+        request: Request,
+        sender: mpsc::Sender<Job>,
+    ) -> Response {
+        if request.route == Route::Audit {
+            let Endpoint::Management { database, readers } = &self.endpoint else {
+                return Response::Denied;
+            };
+            let Ok(_permit) = readers.clone().try_acquire_owned() else {
+                return Response::Unavailable;
+            };
+            let path = database.clone();
+            let service = self.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let _slot = _permit;
+                if current.is_none_or(|peer| peer.not_after <= UnixTime::now().as_secs())
+                    || service.server.check().is_err()
+                {
+                    return Response::Denied;
+                }
+                management::audit(&path, &request.token, &request.body)
+            });
+            return timeout(LIMIT, task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(Response::Unavailable);
+        }
+        let (reply, receiver) = oneshot::channel();
+        let job = Job {
+            service: self.clone(),
+            current,
+            request,
+            reply,
+        };
+        if sender.try_send(job).is_err() {
+            return Response::Unavailable;
+        }
+        timeout(LIMIT, receiver)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(Response::Unavailable)
     }
 
     pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -237,44 +371,32 @@ impl Transport {
         let acceptor = TlsAcceptor::from(self.server.config());
         let mut stream = timeout(LIMIT, acceptor.accept(stream))
             .await
-            .map_err(|_| "enrollment_handshake_timeout")?
-            .map_err(|_| "enrollment_handshake_failed")?;
-        let request = timeout(LIMIT, read_request(&mut stream))
+            .map_err(|_| "https_handshake_timeout")?
+            .map_err(|_| "https_handshake_failed")?;
+        let management = matches!(self.endpoint, Endpoint::Management { .. });
+        let request = timeout(LIMIT, read_request(&mut stream, management))
             .await
-            .map_err(|_| "enrollment_request_timeout")?;
+            .map_err(|_| "https_request_timeout")?;
         let (_, session) = stream.get_ref();
         let version = match session.protocol_version() {
             Some(ProtocolVersion::TLSv1_2) => "TLS1.2",
             Some(ProtocolVersion::TLSv1_3) => "TLS1.3",
-            _ => return Err("enrollment_tls_version"),
+            _ => return Err("https_tls_version"),
         };
         let group = session
             .negotiated_key_exchange_group()
             .and_then(|g| g.name().as_str())
-            .ok_or("enrollment_tls_group")?;
+            .ok_or("https_tls_group")?;
         let response = if let Some(request) = request {
-            let current = match (request.renew, session.peer_certificates()) {
-                (false, None | Some([])) => Ok(None),
-                (true, Some(chain)) => self.server.client(chain).map(Some),
-                _ => Err("enrollment_invalid_client"),
+            let current = match (request.route, session.peer_certificates()) {
+                (Route::Enroll, None | Some([])) => Ok(None),
+                (Route::Renew | Route::Audit | Route::Set | Route::Rollback, Some(chain)) => {
+                    self.server.client(chain).map(Some)
+                }
+                _ => Err("https_invalid_client"),
             };
             if let Ok(current) = current {
-                let (reply, receiver) = oneshot::channel();
-                let job = Job {
-                    service: self.clone(),
-                    current,
-                    request,
-                    reply,
-                };
-                if sender.try_send(job).is_err() {
-                    Response::Unavailable
-                } else {
-                    timeout(LIMIT, receiver)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(Response::Unavailable)
-                }
+                self.dispatch(current, request, sender).await
             } else {
                 Response::Denied
             }
@@ -284,15 +406,15 @@ impl Transport {
         eprintln!(
             "{}",
             json!({
-                "event":"enrollment","family":if peer.is_ipv4() {4} else {6},
+                "event":if management {"management"} else {"enrollment"},"family":if peer.is_ipv4() {4} else {6},
                 "mode":self.mode,"tls_version":version,"tls_group":group,
                 "status":response.status().0
             })
         );
         timeout(LIMIT, response.write(&mut stream))
             .await
-            .map_err(|_| "enrollment_write_timeout")?
-            .map_err(|_| "enrollment_write_failed")
+            .map_err(|_| "https_write_timeout")?
+            .map_err(|_| "https_write_failed")
     }
 }
 
@@ -306,10 +428,16 @@ mod tests {
             "POST /v1/enroll HTTP/1.1\r\nHost: [::1]:18443\r\nAuthorization: Bearer {}\r\nContent-Type: application/pkcs10\r\nContent-Length: 3\r\n\r\nabc",
             "ab".repeat(32)
         );
-        let parsed = read_request(&mut request.as_bytes()).await.unwrap();
-        assert_eq!(parsed.csr, b"abc");
+        let parsed = read_request(&mut request.as_bytes(), false).await.unwrap();
+        assert_eq!(parsed.body, b"abc");
         assert_eq!(*parsed.token, [0xab; 32]);
-        assert!(!parsed.renew);
+        assert!(parsed.route == Route::Enroll);
+        assert!(read_request(&mut request.as_bytes(), true).await.is_none());
+        let query = request
+            .replace("enroll", "audit/search")
+            .replace("pkcs10", "json");
+        assert!(read_request(&mut query.as_bytes(), false).await.is_none());
+        assert!(read_request(&mut query.as_bytes(), true).await.is_some());
         for bad in [
             request.replace("POST ", "GET "),
             request.replace("HTTP/1.1", "HTTP/1.0"),
@@ -331,7 +459,7 @@ mod tests {
             request.replace("\r\n", "\n"),
             request.replace("[::1]", &"x".repeat(HEADER_LIMIT)),
         ] {
-            assert!(read_request(&mut bad.as_bytes()).await.is_none());
+            assert!(read_request(&mut bad.as_bytes(), false).await.is_none());
         }
     }
 }

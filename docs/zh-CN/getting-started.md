@@ -89,3 +89,15 @@ python3 tests/m3.py target/debug/radix-server
 ```
 
 三种网络配置均应输出 `Enrollment, renewal, rollback, retry and revocation passed`，随后应看到 `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在登记测试命令末尾加上 `--require-hybrid`。详见[部署说明](deployment.md#登记和续期设备证书)与[验证范围](../enrollment.md#evidence-and-gaps)。
+
+## 验证审计查询与策略回滚
+
+确保 IPv4 和 IPv6 回环均可用，UDP 18120–18121 和 TCP 18208、19443 端口空闲。测试会创建临时操作员、证书和数据库。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/diagnostics.py target/debug/radix-server
+python3 tests/management.py target/debug/radix-server
+```
+
+第一项测试检查地址复用，并区分 NAS 传输与终端地址。第二项检查 HTTPS 客户端认证、操作员权限以及修改和回滚策略后的 VLAN 分配。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在管理测试命令末尾加上 `--require-hybrid`。详见[实验部署](deployment.md#审计查询与策略管理)与 [M4 验证说明](../m4.md)。
