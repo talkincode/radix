@@ -123,3 +123,14 @@ python3 tests/operations.py target/debug/radix-server
 ```
 
 检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，验证本地认证、独立的管理员变更和吊销仍然有效。
+
+## 验证单栈无回退
+
+仅在一次性 Linux 测试机上，以普通用户运行。需要 sudo、iproute2、util-linux、GCC、OpenSSL 开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。脚本在两个新建的网络命名空间内分别配置回环地址，然后降低权限运行测试。
+
+```sh
+cargo build --locked --bin radix-server
+bash tests/isolated-loopback.sh target/debug/radix-server
+```
+
+如果另一种地址族的回环地址仍可达，测试会失败。此检查不覆盖 DNS、实际路由和终端连通性。详见[单栈验证范围](../ipv6.md#isolated-loopback)。

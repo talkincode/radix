@@ -74,6 +74,8 @@ jobs:
         run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid
       - name: Require hybrid HTTPS management
         run: /usr/bin/python3 tests/management.py target/debug/radix-server --require-hybrid
+      - name: A08 isolated loopback without fallback in either direction
+        run: bash tests/isolated-loopback.sh target/debug/radix-server
 
   container:
     strategy:

@@ -30,6 +30,12 @@ Test authentication transport and endpoint access independently. A switch can fo
 | `nas_endpoints` | Each row references a NAS. Distinguish packet sources from control targets. Record family, normalized address, transport, scope, applicable port and enabled state. Reject ambiguous sources in the same context. |
 | `session_addresses` | Each grant can have zero or more addresses or prefixes. Record family, address, prefix length, source, first and last observation and expiry. Temporary addresses may overlap. Expiry must neither close a session nor transfer authorization to a new user of an address. |
 
+## Isolated loopback
+
+[The single-stack runner](../tests/isolated-loopback.sh) creates two temporary Linux network namespaces on a disposable CI host. It checks that the new namespace differs from the host and has just one interface. It brings up loopback and removes the other address family’s host addresses inside that namespace. It drops privileges before launching [the tests](../tests/single_stack.py). A missing route to the other loopback is a prerequisite. Test setup fails if fallback is available.
+
+The suite exercises HTTPS enrollment and renewal, management, EAP and accounting over UDP and RadSec using explicit loopback addresses. Certificate validation uses the lab server name. A numeric connection does not exercise DNS. This suite cannot validate external routing, a physical NAS, dynamic authorization, or endpoint traffic. A08 stays open pending those checks. A09 and A11 need separate hardware evidence for both endpoint families.
+
 ## Evidence
 
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.

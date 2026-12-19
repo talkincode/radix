@@ -123,3 +123,14 @@ python3 tests/operations.py target/debug/radix-server
 ```
 
 Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and verifies local authentication, separate administrator changes and revocation.
+
+## Verify each stack without fallback
+
+Run as an unprivileged user on a disposable Linux runner with sudo, iproute2, util-linux, GCC, OpenSSL development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The script configures loopback in two new network namespaces and drops privileges before running the tests.
+
+```sh
+cargo build --locked --bin radix-server
+bash tests/isolated-loopback.sh target/debug/radix-server
+```
+
+The test fails if the other loopback address is reachable. See [the test scope](ipv6.md#isolated-loopback) for remaining DNS, routing and endpoint checks.
