@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from html import unescape
 from http.client import HTTPResponse, RemoteDisconnected
 import json
 from pathlib import Path
@@ -43,6 +44,12 @@ def field(page, name):
     match = re.search(rf'name="{name}" value="([a-f0-9]{{64}})"', page)
     assert match, f"Expected form field {name}"
     return match[1]
+
+
+def back_link(page):
+    match = re.search(r'<a class="rx-button rx-quiet rx-back" href="([^"]+)">', page)
+    assert match, "Expected a visible back link"
+    return unescape(match[1])
 
 
 class Client:
@@ -187,14 +194,31 @@ def inspect_pages(fixture, db, client, ids, grants):
     _, escaped = client.request("/console/devices?device=synthetic-%3Cdevice%3E")
     assert "synthetic-&lt;device&gt;" in escaped and "synthetic-<device>" not in escaped
     client.request("/console/devices?device=missing", expect=404)
-    _, devices = client.request(f"/console/devices?q={m3.DEVICE}&limit=1")
+    device_list = f"/console/devices?q={m3.DEVICE}&limit=1"
+    _, devices = client.request(device_list)
     assert m3.DEVICE in devices
+    detail_link = re.search(rf'<a class="rx-code" href="([^"]+)">{m3.DEVICE}</a>', devices)
+    assert detail_link
+    detail_path = unescape(detail_link[1])
+    _, device_detail = client.request(detail_path)
+    assert "Device details" in device_detail and back_link(device_detail) == device_list
+    policy_link = re.search(r'<a class="rx-button" href="([^"]+)">View policy</a>', device_detail)
+    assert policy_link
+    _, linked_policy = client.request(unescape(policy_link[1]))
+    assert back_link(linked_policy) == f"/console/devices?device={m3.DEVICE}&q={m3.DEVICE}&limit=1"
+    for target in ("https://outside.example/", "//outside.example/", "/console/login",
+                   "/console/devices?back=%2Fconsole%2F", "/console/devices?q=%0D%0Aevil",
+                   "/console/devices?unrecognized=1", "/console/devices#unsafe"):
+        client.request("/console/devices?" + urlencode({"back": target}), expect=400)
+    _, restricted = client.request("/console/devices?back=%2Fconsole%2Foperators")
+    assert "rx-back" not in restricted
     _, sessions = client.request(f"/console/sessions?device={m3.DEVICE}&limit=1&session={ids[0]}")
     assert all(value in sessions for value in (m2.FIRST, m2.ROTATED, m2.V4_HOST))
+    assert back_link(sessions) == f"/console/sessions?device={m3.DEVICE}&limit=1"
     assert db.execute("SELECT count(*) FROM accounting_bindings WHERE closed_at IS NULL").fetchone() == (2,)
     client.request(f"/console/sessions?device=b&session={ids[0]}", expect=404)
     _, endpoint = client.request("/console/network?nas=lab")
-    assert fixture.ips[0] in endpoint
+    assert fixture.ips[0] in endpoint and back_link(endpoint) == "/console/network"
     _, policies = client.request(f"/console/policies?device={m3.DEVICE}")
     assert "Configured VLAN" in policies and "/console/policies/review" not in policies
     _, diagnostics = client.post("/console/diagnostics", address=m2.V4_HOST, limit=20)
@@ -254,18 +278,20 @@ def policy_rows(db):
 
 def change_policy(db, admin, second):
     fields = dict(device=m3.DEVICE, expected_version=1, vlan=30)
-    review, page = admin.review("policies", **fields)
-    assert "Proposed VLAN" in page and policy_rows(db) == (10, 1)
+    source = f"/console/policies?device={m3.DEVICE}&limit=7"
+    review, page = admin.review("policies", back=source, **fields)
+    assert "Proposed VLAN" in page and back_link(page) == source and policy_rows(db) == (10, 1)
     with injected_failure(db, "INSERT ON audit_logs"):
-        admin.apply("policies", review, expect=503)
+        _, error = admin.post("/console/policies/apply", confirmation=review, back=source, expect=503)
+        assert back_link(error) == source
         assert policy_rows(db) == (10, 1)
     admin.apply("policies", review, expect=409)
 
     stale, _ = admin.review("policies", **fields)
-    review, _ = second.review("policies", **fields)
+    review, _ = second.review("policies", back=source, **fields)
     admin.apply("policies", review, expect=409)
-    reply, _ = second.apply("policies", review, expect=303)
-    assert reply["Location"] == f"/console/policies?device={m3.DEVICE}"
+    reply, _ = second.post("/console/policies/apply", confirmation=review, back=source, expect=303)
+    assert reply["Location"] == source
     assert policy_rows(db) == (30, 2)
     admin.apply("policies", stale, expect=409)
     second.apply("policies", review, expect=409)

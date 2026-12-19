@@ -554,3 +554,41 @@ fn tls_upgrade_rolls_back_then_preserves_policy_and_revocations() -> Result<()> 
     assert_eq!(Store(db).approved_tls()?, None);
     Ok(())
 }
+
+#[test]
+fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("radix-tls-migration-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("lab.db");
+    let mut store = Store::open(&path)?;
+    let token = [1; 32];
+    let digest = [2; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1)",
+        [&Sha256::digest(token)[..]],
+    )?;
+    let approved = store.approve_tls(&token, 0, &digest).unwrap();
+    store.0.execute_batch(
+        "DROP TABLE operator_passkeys; DROP TABLE browser_operators; PRAGMA user_version=8;",
+    )?;
+    drop(store);
+
+    assert!(Store::open_existing(&path).is_err());
+    assert!(Store::open_for_tls_service(&path, &[3; 32]).is_err());
+    {
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+            8
+        );
+        assert!(db.prepare("SELECT * FROM browser_operators").is_err());
+    }
+    let upgraded = Store::open_for_tls_service(&path, &digest)?;
+    assert_eq!(upgraded.approved_tls()?, Some(approved));
+    assert!(upgraded.console_operator(&token).is_ok());
+    drop(upgraded);
+    std::fs::remove_dir_all(root).unwrap();
+    Ok(())
+}

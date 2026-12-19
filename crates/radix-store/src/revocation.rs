@@ -49,10 +49,19 @@ impl Store {
         device_id: &str,
         reason: RevocationReason,
     ) -> Result<Revocation, RevokeError> {
+        self.revoke_device_as(crate::OperatorAuth::Token(token), device_id, reason)
+    }
+
+    pub fn revoke_device_as(
+        &mut self,
+        auth: crate::OperatorAuth<'_>,
+        device_id: &str,
+        reason: RevocationReason,
+    ) -> Result<Revocation, RevokeError> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actor = crate::administrator(&tx, token)?.ok_or(RevokeError::Forbidden)?;
+        let actor = crate::administrator_as(&tx, auth)?.ok_or(RevokeError::Forbidden)?;
         let (active, pending): (bool, usize) = tx
             .query_row(
                 "SELECT d.status='active', (

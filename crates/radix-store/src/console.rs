@@ -1,7 +1,9 @@
 //! Bounded operator views over the existing enrollment and accounting evidence.
-use crate::{PolicyError, PolicySnapshot, Store, diagnostics::can_read, policy::checked_policy};
-use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
-use sha2::{Digest, Sha256};
+use crate::{
+    OperatorAuth, PolicyError, PolicySnapshot, Store, operators::resolve_operator,
+    policy::checked_policy,
+};
+use rusqlite::{Params, Row, Transaction, params};
 use std::net::IpAddr;
 
 const MAX_ROWS: u16 = 100;
@@ -274,7 +276,10 @@ fn audit(
                  AND a.action IN ('certificate_issued','certificate_renewed','certificate_revoked')
              WHERE (?1 IS NULL OR a.action=?1) AND (?2 IS NULL OR a.target_id=?2)
                AND a.action IN ('device_disabled','certificate_revoked','invitation_created',
-                    'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved')
+                    'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved',
+                    'operator_bootstrapped','operator_recovered','operator_created','operator_access_changed',
+                    'operator_password_reset','operator_password_changed','operator_passkey_added',
+                    'operator_passkey_removed','operator_signed_in')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -294,13 +299,13 @@ fn audit(
 }
 
 impl Store {
-    fn console_read<T>(
+    fn console_read<'a, T>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         query: impl FnOnce(&Transaction<'_>) -> Result<T, ConsoleError>,
     ) -> Result<T, ConsoleError> {
         let tx = self.0.unchecked_transaction()?;
-        if !can_read(&tx, token, true)? {
+        if resolve_operator(&tx, auth.into())?.is_none() {
             return Err(ConsoleError::Forbidden);
         }
         let rows = query(&tx)?;
@@ -309,35 +314,20 @@ impl Store {
     }
 
     /// Resolve the actor and current role of an enabled operator.
-    pub fn console_operator(&self, token: &[u8; 32]) -> Result<ConsoleOperator, ConsoleError> {
-        let operator = self
-            .0
-            .query_row(
-                "SELECT id,role='admin' FROM local_operators
-                 WHERE token_hash=?1 AND enabled=1 AND role IN ('viewer','admin')",
-                [&Sha256::digest(token)[..]],
-                |row| {
-                    Ok(ConsoleOperator {
-                        id: row.get(0)?,
-                        role: if row.get(1)? {
-                            ConsoleRole::Admin
-                        } else {
-                            ConsoleRole::Viewer
-                        },
-                    })
-                },
-            )
-            .optional()?;
-        operator.ok_or(ConsoleError::Forbidden)
+    pub fn console_operator<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+    ) -> Result<ConsoleOperator, ConsoleError> {
+        resolve_operator(&self.0, auth.into())?.ok_or(ConsoleError::Forbidden)
     }
 
     /// Report stored decisions and observations from one operator-authorized snapshot.
-    pub fn console_overview(
+    pub fn console_overview<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         limit: u16,
     ) -> Result<ConsoleOverview, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             let (device_count, active_devices, open_bindings, nas_count, queued_revocations) = tx
                 .query_row(
@@ -393,14 +383,14 @@ impl Store {
     }
 
     /// Search identifiers or fetch one case-sensitive device ID.
-    pub fn console_devices(
+    pub fn console_devices<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         query: Option<&str>,
         exact: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleDevice>, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(query)?;
             check_text(exact)?;
@@ -435,13 +425,13 @@ impl Store {
     }
 
     /// List verified accounting bindings with their grant-owned address observations.
-    pub fn console_sessions(
+    pub fn console_sessions<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         filter: ConsoleSessionFilter<'_>,
         limit: u16,
     ) -> Result<Vec<ConsoleSession>, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(filter.device)?;
             check_text(filter.nas)?;
@@ -513,13 +503,13 @@ impl Store {
     }
 
     /// List persisted endpoint registrations and most recent stored NAS observations.
-    pub fn console_nas(
+    pub fn console_nas<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         exact: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleNas>, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(exact)?;
             let mut entries = list(
@@ -576,13 +566,13 @@ impl Store {
 
     /// List credential metadata and invitation states for an exact device or all devices.
     /// This projection omits token hashes, CSR digests, serials, pins and certificate receipts.
-    pub fn console_enrollment(
+    pub fn console_enrollment<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         device: Option<&str>,
         limit: u16,
     ) -> Result<ConsoleEnrollment, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(device)?;
             let certificates = list(
@@ -632,13 +622,13 @@ impl Store {
     }
 
     /// Read the current policy and usable recorded revisions in the same snapshot.
-    pub fn console_policy(
+    pub fn console_policy<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         device: &str,
         limit: u16,
     ) -> Result<ConsolePolicy, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(Some(device))?;
             let (current, _) = checked_policy(tx, device)?;
@@ -662,13 +652,13 @@ impl Store {
     }
 
     /// Read committed revocation and accounting evidence. Live enforcement is unobserved here.
-    pub fn console_enforcement(
+    pub fn console_enforcement<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         device: Option<&str>,
         limit: u16,
     ) -> Result<ConsoleEnforcement, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(device)?;
             let revocations = list(
@@ -701,14 +691,14 @@ impl Store {
     }
 
     /// Read the operator audit trail with certificate references and TLS approval targets redacted.
-    pub fn console_audit(
+    pub fn console_audit<'a>(
         &self,
-        token: &[u8; 32],
+        auth: impl Into<OperatorAuth<'a>>,
         action: Option<&str>,
         query: Option<&str>,
         limit: u16,
     ) -> Result<Vec<ConsoleAudit>, ConsoleError> {
-        self.console_read(token, |tx| {
+        self.console_read(auth, |tx| {
             check_limit(limit)?;
             check_text(action)?;
             check_text(query)?;
@@ -722,6 +712,7 @@ mod tests {
     use super::*;
     use crate::RevocationReason;
     use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
 
     const ADMIN: [u8; 32] = [1; 32];
     const VIEWER: [u8; 32] = [2; 32];

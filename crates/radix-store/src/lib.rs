@@ -1,8 +1,5 @@
 //! Local SQLite writer. Call from one serialized application worker.
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Result, Transaction, TransactionBehavior, params,
-};
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, OpenFlags, Result, Transaction, TransactionBehavior, params};
 use std::{net::IpAddr, path::Path, time::Duration};
 
 mod policy;
@@ -17,6 +14,11 @@ pub use console::{
     ConsoleEndpoint, ConsoleEnforcement, ConsoleEnrollment, ConsoleError, ConsoleInvitation,
     ConsoleNas, ConsoleObservation, ConsoleOperator, ConsoleOverview, ConsolePolicy,
     ConsoleRevocation, ConsoleRole, ConsoleSession, ConsoleSessionFilter,
+};
+mod operators;
+pub use operators::{
+    OperatorAccount, OperatorAuth, OperatorLogin, OperatorPasskey, PasskeyUpdate,
+    normalize_operator_username,
 };
 mod accounting;
 pub use accounting::Accounting;
@@ -37,7 +39,8 @@ const MIGRATION_005: &str = include_str!("../migrations/005_local_operators.sql"
 const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
 const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql");
 const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
-const SCHEMA_VERSION: i64 = 8;
+const MIGRATION_009: &str = include_str!("../migrations/009_browser_operators.sql");
+const SCHEMA_VERSION: i64 = 9;
 
 pub struct Store(Connection);
 
@@ -179,15 +182,19 @@ fn migrate_v7(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_008)
 }
 
+fn migrate_v8(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_009)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
-    tx.query_row(
-        "SELECT id FROM local_operators
-         WHERE token_hash=?1 AND role='admin' AND enabled=1",
-        [&Sha256::digest(token)[..]],
-        |row| row.get(0),
-    )
-    .optional()
+    administrator_as(tx, OperatorAuth::Token(token))
+}
+
+fn administrator_as(tx: &Transaction<'_>, auth: OperatorAuth<'_>) -> Result<Option<String>> {
+    Ok(operators::resolve_operator(tx, auth)?
+        .filter(|operator| operator.role == ConsoleRole::Admin)
+        .map(|operator| operator.id))
 }
 
 fn migrate_schema(db: &mut Connection, sql: &str) -> Result<()> {
@@ -211,6 +218,42 @@ impl Store {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?,
             false,
         )
+    }
+
+    /// Start the TLS-managed service on an existing database. A v8 database
+    /// can receive the additive operator migration only after validating the
+    /// approved digest under the same write lock as the schema change.
+    /// The service must still recheck the current approval before publishing.
+    pub fn open_for_tls_service(path: &Path, expected_digest: &[u8; 32]) -> Result<Self> {
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::from_millis(500))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
+        )?;
+        let schema: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if schema == 8 {
+            let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            if journal != "wal" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current_schema: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if tls_approval::checked(&tx)?
+                .is_none_or(|approval| &approval.digest != expected_digest)
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            match current_schema {
+                8 => tx.execute_batch(MIGRATION_009)?,
+                SCHEMA_VERSION => {}
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            }
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.commit()?;
+        }
+        Self::initialize(db, false)
     }
 
     /// Audit tools must never create or migrate the database.
@@ -257,6 +300,9 @@ impl Store {
         if version < 8 {
             migrate_v7(&mut db)?;
         }
+        if version < 9 {
+            migrate_v8(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -278,6 +324,10 @@ impl Store {
         db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
         db.prepare("SELECT device_id,policy_version,vlan_id FROM policy_history LIMIT 0")?;
         db.prepare("SELECT version,digest,actor,approved_at,audit_id FROM tls_approvals LIMIT 0")?;
+        db.prepare("SELECT operator_id,username,password_hash,user_handle,revision,must_change_password FROM browser_operators LIMIT 0")?;
+        db.prepare(
+            "SELECT id,operator_id,label,material,created_at FROM operator_passkeys LIMIT 0",
+        )?;
         Ok(Self(db))
     }
 

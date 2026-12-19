@@ -1,0 +1,513 @@
+//! Simplified Chinese copy for Radix's English console message IDs.
+
+pub(super) fn chinese(message: &str) -> &str {
+    match message {
+        "Workspace" => "工作区",
+        "Access control" => "接入控制",
+        "Operations" => "运维",
+        "Overview" => "概览",
+        "Devices" => "设备",
+        "Sessions" => "会话",
+        "Network" => "网络",
+        "Credentials" => "凭据",
+        "Policies" => "策略",
+        "Enforcement" => "执行",
+        "Diagnostics" => "诊断",
+        "Audit" => "审计",
+        "System" => "系统",
+        "Operators" => "操作员",
+        "Account" => "个人账户",
+        "Console pages" => "管理台页面",
+        "Console navigation" => "管理台导航",
+        "Local management console" => "本地管理台",
+        "Console" => "管理台",
+        "Sign in" => "登录",
+        "Sign out" => "退出",
+        "Skip to content" => "跳至正文",
+        "Menu" => "菜单",
+        "Preferences" => "偏好设置",
+        "Language" => "语言",
+        "Theme" => "主题",
+        "System theme" => "跟随系统",
+        "Light" => "浅色",
+        "Dark" => "深色",
+        "Apply preferences" => "应用设置",
+        "Admin" => "管理员",
+        "Viewer" => "查看员",
+        "Enter the access token issued for your local operator account." => {
+            "请输入本地操作员账户的访问令牌。"
+        }
+        "Operator access token" => "操作员访问令牌",
+        "Return to overview" => "回到概览",
+        "That operator token could not sign in." => "无法使用该操作员令牌登录。",
+        "Access overview" => "接入概览",
+        "Admission decisions, session accounting, and local enforcement evidence." => {
+            "查看准入结果、会话计费和本地撤销的验证证据。"
+        }
+        "Find provisioned devices and inspect credentials and assigned access." => {
+            "查找已登记的设备，查看其凭据和接入权限。"
+        }
+        "Inspect accounting bindings and observations for individual grants." => {
+            "按准入记录查看计费绑定和网络观测。"
+        }
+        "Registered NAS endpoints and transport observations." => {
+            "查看已登记的网络接入服务器端点及传输观测。"
+        }
+        "Prepare enrollment and inspect certificate and issuer records." => {
+            "发起登记流程，查看证书及签发者记录。"
+        }
+        "Inspect VLAN policy and revision history for an exact device." => {
+            "按精确设备标识查看 VLAN 策略和修订历史。"
+        }
+        "Review local revocations and the evidence still needed to confirm live enforcement." => {
+            "查看本地撤销及确认实时执行仍需的证据。"
+        }
+        "Access diagnostics" => "接入诊断",
+        "Search redacted historical grants by observed IPv4, IPv6 or CIDR." => {
+            "通过已观测的 IPv4、IPv6 或 CIDR 查询脱敏后的历史准入记录。"
+        }
+        "Recorded operator actions and their outcomes." => "查看已记录的操作员行为及结果。",
+        "Loaded listeners, TLS policy and host recovery." => {
+            "查看已加载的监听器、TLS 策略和主机恢复信息。"
+        }
+        "Request failed" => "请求失败",
+        "Review required" => "需要确认",
+        "Completed" => "已完成",
+        "Notice" => "提示",
+        "Table" => "数据表",
+        "Unknown" => "未知",
+        "Device ID" => "设备标识",
+        "Device" => "设备",
+        "Status" => "状态",
+        "Configured VLAN" => "配置的 VLAN",
+        "Open bindings" => "开放绑定",
+        "No devices match this filter." => "没有匹配此筛选条件的设备。",
+        "Device inventory" => "设备清单",
+        "Owner disabled" => "所有者已停用",
+        "Awaiting credentials" => "等待凭据",
+        "Active" => "有效",
+        "Disabled" => "已停用",
+        "Unavailable" => "不可用",
+        "Configured policy record" => "当前策略记录",
+        "Certificate records" => "证书记录",
+        "Revoked certificates" => "已撤销证书",
+        "Open accounting bindings" => "开放计费绑定",
+        "View sessions" => "查看会话",
+        "View policy" => "查看策略",
+        "View credentials" => "查看凭据",
+        "View enforcement" => "查看执行情况",
+        "Device details" => "设备详情",
+        "Policy and certificate records describe this exact device." => {
+            "策略和证书记录对应此设备标识。"
+        }
+        "Device or NAS" => "设备或 NAS",
+        "Binding state" => "绑定状态",
+        "All bindings" => "全部绑定",
+        "Open" => "开放",
+        "Closed" => "已关闭",
+        "Admission transport" => "准入传输",
+        "All transports" => "全部传输方式",
+        "Viewing a selected trace" => "正在查看所选追踪记录",
+        "Clear scope" => "清除筛选范围",
+        "Filter" => "筛选",
+        "Trace" => "追踪记录",
+        "Binding" => "绑定",
+        "Granted VLAN" => "获准使用的 VLAN",
+        "Grant time (UTC)" => "准入时间（UTC）",
+        "No accounting bindings match this filter." => "没有匹配此筛选条件的计费绑定。",
+        "Accounting bindings" => "计费绑定",
+        "Accounting" => "计费",
+        "Granted policy" => "准入策略",
+        "Credential recorded revoked" => "凭据已记录撤销",
+        "Yes" => "是",
+        "No" => "否",
+        "Binding closure (UTC)" => "绑定关闭时间（UTC）",
+        "Observed range" => "观测地址段",
+        "Source" => "来源",
+        "First seen (UTC)" => "首次出现（UTC）",
+        "Last seen (UTC)" => "最近出现（UTC）",
+        "Expiry (UTC)" => "到期时间（UTC）",
+        "This binding has no recorded address observations." => "此绑定没有地址观测记录。",
+        "Additional address observations exist for this binding." => "此绑定还有更多地址观测记录。",
+        "View enforcement evidence" => "查看执行证据",
+        "Session details" => "会话详情",
+        "An accounting binding records the grant and observations reported by the NAS." => {
+            "计费绑定记录准入授权以及 NAS 上报的观测信息。"
+        }
+        "Address observations" => "地址观测",
+        "Registration" => "登记状态",
+        "Registered endpoints" => "已登记端点",
+        "Latest observation (UTC)" => "最近观测（UTC）",
+        "No registered NAS records match this view." => "没有匹配的 NAS 登记记录。",
+        "Show all NAS" => "显示全部 NAS",
+        "Exact NAS ID" => "精确 NAS 标识",
+        "Find NAS" => "查找 NAS",
+        "Network access servers" => "网络接入服务器",
+        "Registration and observations are scoped to each NAS." => "按 NAS 查看登记和观测记录。",
+        "Enabled" => "已启用",
+        "Endpoint" => "端点",
+        "Purpose" => "用途",
+        "Transport" => "传输方式",
+        "No address endpoints are registered for this NAS." => "此 NAS 没有已登记的地址端点。",
+        "Additional endpoints are registered for this NAS." => "此 NAS 还有更多已登记端点。",
+        "NAS transport family" => "NAS 传输地址族",
+        "No transport observations are recorded." => "没有传输观测记录。",
+        "View NAS sessions" => "查看 NAS 会话",
+        "NAS details" => "NAS 详情",
+        "Transport observations record activity on the Radix-to-NAS link." => {
+            "传输观测记录 Radix 与 NAS 之间链路上的活动。"
+        }
+        "Observed transports" => "已观测传输方式",
+        "Registered devices" => "已登记设备",
+        "Registered NAS" => "已登记 NAS",
+        "Queued revocations" => "待执行撤销",
+        "Decision" => "决策",
+        "Accepted" => "已准入",
+        "Denied" => "已拒绝",
+        "No admission decisions have been recorded." => "没有准入决策记录。",
+        "Search access traces" => "查询接入追踪记录",
+        "Admission decisions" => "准入决策",
+        "Queued certificate revocations" => "待执行证书撤销",
+        "NAS session removal" => "NAS 会话清除",
+        "IPv4 endpoint traffic" => "IPv4 端点流量",
+        "IPv6 endpoint traffic" => "IPv6 端点流量",
+        "Review enforcement evidence" => "核对执行证据",
+        "Enforcement evidence" => "执行证据",
+        "Recorded revocation and live enforcement are checked separately." => {
+            "分别核对已记录的撤销和实时执行结果。"
+        }
+        "Open audit" => "打开审计",
+        "Recent operator activity" => "近期操作员活动",
+        "Local audit trail." => "本地审计记录。",
+        "Most recent recorded decision" => "最近一次已记录的决策",
+        "Accepted decisions" => "准入决策数",
+        "IP address or CIDR" => "IP 地址或 CIDR",
+        "Results limit" => "结果上限",
+        "Search traces" => "查询追踪记录",
+        "Trace search" => "追踪查询",
+        "Use a single address or a network-aligned prefix." => {
+            "输入单个地址或主机位全零的网络前缀。"
+        }
+        "Inner EAP TLS" => "内部 EAP TLS",
+        "Outer RadSec TLS" => "外部 RadSec TLS",
+        "Credential revoked" => "凭据已撤销",
+        "No grants match these address observations." => "没有匹配这些地址观测的准入记录。",
+        "Matching grants" => "匹配的准入记录",
+        "All actions" => "全部操作",
+        "Invitation created" => "已创建邀请",
+        "Certificate issued" => "已签发证书",
+        "Certificate renewed" => "已续签证书",
+        "Device disabled" => "已停用设备",
+        "Certificate revoked" => "已撤销证书",
+        "Policy updated" => "已更新策略",
+        "Policy rolled back" => "已回滚策略",
+        "TLS policy approved" => "已批准 TLS 策略",
+        "Action" => "操作",
+        "Target" => "目标",
+        "Recorded (UTC)" => "记录时间（UTC）",
+        "Actor" => "执行者",
+        "Detail" => "详情",
+        "Operator events" => "操作员事件",
+        "No operator events match this view." => "没有匹配的操作员事件。",
+        "Listener" => "监听器",
+        "Bind addresses" => "监听地址",
+        "Trust boundary" => "信任边界",
+        "Mode" => "模式",
+        "No listeners are configured." => "没有配置监听器。",
+        "Listener configuration" => "监听器配置",
+        "Loaded Radix configuration." => "Radix 当前加载的配置。",
+        "No enrollment issuer loaded" => "未加载登记签发者",
+        "Radix version" => "Radix 版本",
+        "Local TLS approval required" => "需要本地 TLS 批准",
+        "Recorded TLS approval revision" => "已记录的 TLS 批准修订",
+        "Loaded enrollment issuer" => "已加载的登记签发者",
+        "TLS and issuer state" => "TLS 和签发者状态",
+        "Trust and signer changes are reviewed on the administrative host." => {
+            "信任关系和签名者变更由管理主机审核。"
+        }
+        "Backup and recovery" => "备份与恢复",
+        "Keep an independent management path and a protected local operator credential." => {
+            "保留独立的管理路径和受保护的本地操作员凭据。"
+        }
+        "Check database integrity and compare backup freshness against independent revocation records." => {
+            "检查数据库完整性，并用独立撤销记录确认备份的新旧程度。"
+        }
+        "After recovery, verify the effective revocations and policy revisions before resuming enrollment." => {
+            "恢复后确认生效的撤销和策略修订，再恢复登记。"
+        }
+        "Certificate" => "证书",
+        "Issuer" => "签发者",
+        "Valid from (UTC)" => "生效时间（UTC）",
+        "Expires (UTC)" => "到期时间（UTC）",
+        "Recorded status" => "记录状态",
+        "Revoked" => "已撤销",
+        "Expired" => "已过期",
+        "Not yet valid" => "尚未生效",
+        "Expiring soon" => "即将过期",
+        "Stored" => "已保存",
+        "No certificates match this view." => "没有匹配的证书。",
+        "Created (UTC)" => "创建时间（UTC）",
+        "Redeemed" => "已使用",
+        "Pending" => "待使用",
+        "Renewal" => "续期",
+        "First enrollment" => "首次登记",
+        "No invitations match this view." => "没有匹配的邀请。",
+        "Show credentials" => "显示凭据",
+        "Device certificates" => "设备证书",
+        "Verified signing request digest (SHA-256)" => "已核对的签名请求摘要（SHA-256）",
+        "Lifetime (seconds)" => "有效时长（秒）",
+        "Review invitation" => "审核邀请",
+        "Administrators can issue invitations." => "管理员可以签发邀请。",
+        "The enrollment listener is disabled." => "登记监听器已停用。",
+        "Prepare an invitation" => "准备邀请",
+        "Verify the owner, exact device ID and signing request digest through a trusted channel." => {
+            "通过可信渠道核对所有者、设备精确标识和签名请求摘要。"
+        }
+        "Issuer lifecycle" => "签发者生命周期",
+        "Manage trust files and restart on the administrative host." => {
+            "在管理主机上管理信任文件并重启。"
+        }
+        "Add the replacement issuer and verify clients during trust overlap." => {
+            "添加替代签发者，并在信任重叠期间验证客户端。"
+        }
+        "Switch the enrollment signer, then renew and test one device." => {
+            "切换登记签名者，然后续期并测试一台设备。"
+        }
+        "Retire the old trust after migration. Recovery preserves existing revocations." => {
+            "迁移后停用旧信任关系。恢复时保留已有撤销记录。"
+        }
+        "Enrollment invitations" => "登记邀请",
+        "Read policy" => "读取策略",
+        "Current policy" => "当前策略",
+        "Enter the exact, case-sensitive device ID from trusted provisioning records." => {
+            "从可信配置记录输入区分大小写的精确设备标识。"
+        }
+        "Revision" => "修订号",
+        "New VLAN" => "新 VLAN",
+        "Review change" => "审核变更",
+        "Administrator access is required to change or roll back the policy." => {
+            "变更或回滚策略需要管理员权限。"
+        }
+        "This VLAN is evaluated at full authentication. Existing sessions can retain their granted VLAN." => {
+            "设备完整认证时使用此 VLAN。现有会话可能保留原获准 VLAN。"
+        }
+        "Current" => "当前",
+        "Review rollback" => "审核回滚",
+        "No prior policy revisions are recorded." => "没有历史策略修订。",
+        "Revision history" => "修订历史",
+        "A rollback records the restored VLAN under a new revision." => {
+            "回滚会将恢复的 VLAN 记录为新的修订。"
+        }
+        "Local device status" => "本地设备状态",
+        "Show evidence" => "显示证据",
+        "Reason" => "原因",
+        "Lost" => "遗失",
+        "Compromised" => "已泄露",
+        "Retired" => "已退役",
+        "Exact device ID" => "精确设备标识",
+        "Review revocation" => "审核撤销",
+        "Device case" => "设备状态与操作",
+        "Revocation durably denies new authentication for the exact device." => {
+            "撤销会持续拒绝该设备的新认证。"
+        }
+        "Evidence" => "证据",
+        "Disconnect reply" => "断连响应",
+        "No verified reply in this console" => "管理台中没有已验证的响应",
+        "Requires independent NAS observation" => "需要独立观测 NAS",
+        "Requires independent IPv4 probes" => "需要独立的 IPv4 探测",
+        "Requires independent IPv6 probes" => "需要独立的 IPv6 探测",
+        "Live enforcement evidence" => "实时执行证据",
+        "Use the trusted NAS management path and endpoint probes to verify the outcome." => {
+            "通过可信 NAS 管理路径和端点探测验证结果。"
+        }
+        "Operator" => "操作员",
+        "Committed (UTC)" => "提交时间（UTC）",
+        "Committed" => "已提交",
+        "No device disable transactions are recorded in this view." => "没有匹配的设备停用事务。",
+        "Revoked (UTC)" => "撤销时间（UTC）",
+        "Queued (UTC)" => "入队时间（UTC）",
+        "No retained record" => "没有保留记录",
+        "No certificate revocations are recorded in this view." => "没有匹配的证书撤销记录。",
+        "Local revocation commits" => "本地撤销提交",
+        "Persisted device disable events." => "已持久化的设备停用事件。",
+        "Certificate revocations" => "证书撤销",
+        "Stored revocations and local queue records." => "已保存的撤销和本地队列记录。",
+        "Show all" => "显示全部",
+        "Expected revision" => "预期修订",
+        "Proposed VLAN" => "拟设 VLAN",
+        "Restore revision" => "恢复的修订",
+        "Proposed revision" => "拟设修订",
+        "Review policy rollback" => "审核策略回滚",
+        "Review policy change" => "审核策略变更",
+        "The policy is checked again at commit. A successful change applies on the next full authentication." => {
+            "提交时会再次检查策略。变更成功后，在下一次完整认证时生效。"
+        }
+        "Apply rollback" => "执行回滚",
+        "Apply policy change" => "应用策略变更",
+        "Review renewal invitation" => "审核续期邀请",
+        "Review enrollment invitation" => "审核登记邀请",
+        "Verified signing request digest" => "已核对的签名请求摘要",
+        "The device must present its current valid credential and the exact reviewed signing request." => {
+            "设备必须提供当前有效凭据，以及与已审核内容完全一致的签名请求。"
+        }
+        "Only the exact reviewed signing request can redeem the invitation." => {
+            "只有与已审核内容完全一致的签名请求可以兑换此邀请。"
+        }
+        "Issue invitation" => "签发邀请",
+        "Review local revocation" => "审核本地撤销",
+        "Revocation is permanent. The transaction denies future authentication. NAS removal and endpoint traffic require separate evidence." => {
+            "撤销是永久性的。事务提交后将拒绝后续认证。NAS 会话清除和端点流量仍需分别验证。"
+        }
+        "Revoke device" => "撤销设备",
+        "Cancel" => "取消",
+        "Back to credentials" => "返回凭据页面",
+        "Back to overview" => "返回概览",
+        "Back to devices" => "返回设备",
+        "Back to sessions" => "返回会话",
+        "Back to network" => "返回网络",
+        "Back to policies" => "返回策略",
+        "Back to enforcement" => "返回执行",
+        "Back to diagnostics" => "返回诊断",
+        "Back to audit" => "返回审计",
+        "Back to system" => "返回系统",
+        "Back to operators" => "返回操作员",
+        "Back to account" => "返回个人账户",
+        "Invitation issued" => "邀请已签发",
+        "Copy the token now and deliver it privately to the intended device. It is displayed in this response only." => {
+            "请立即复制此令牌，并私下交付给目标设备。令牌仅在本次响应中显示。"
+        }
+        "Invitation token" => "邀请令牌",
+        "Manage console operator accounts and their permissions." => {
+            "管理登录控制台的操作员账户及其权限。"
+        }
+        "Manage your password and registered passkeys." => "管理密码及已登记的通行密钥。",
+        "Sign in with your operator account." => "请使用操作员账户登录。",
+        "Username" => "用户名",
+        "Password" => "密码",
+        "Use passkey" => "使用通行密钥",
+        "Passkeys require a compatible browser and a secure connection." => {
+            "通行密钥需要兼容的浏览器和安全连接。"
+        }
+        "Waiting for your passkey…" => "正在等待通行密钥…",
+        "Passkey verification failed. Try again." => "通行密钥验证失败，请重试。",
+        "The passkey request was canceled or timed out." => "通行密钥请求已取消或超时。",
+        "Role" => "角色",
+        "No operator accounts are available." => "没有可用的操作员账户。",
+        "Operator accounts" => "操作员账户",
+        "Review accounts before changing access. Access changes end existing sessions." => {
+            "变更权限前请核对账户。变更权限会终止已有会话。"
+        }
+        "Create operator" => "创建操作员",
+        "The operator changes the temporary password on first sign-in." => {
+            "操作员首次登录时需要修改临时密码。"
+        }
+        "Temporary password" => "临时密码",
+        "Confirm password" => "确认密码",
+        "Password change required" => "必须修改密码",
+        "Your account" => "你的账户",
+        "Account status" => "账户状态",
+        "Save access" => "保存权限",
+        "Reset password" => "重置密码",
+        "A password reset ends existing sessions and removes registered passkeys." => {
+            "重置密码会终止已有会话并移除登记的通行密钥。"
+        }
+        "Change the temporary password to continue to the console." => {
+            "请修改临时密码，再继续使用管理台。"
+        }
+        "Change password" => "修改密码",
+        "Use at least 15 characters." => "至少使用 15 个字符。",
+        "Save password" => "保存密码",
+        "New password" => "新密码",
+        "Current password" => "当前密码",
+        "Passkey name" => "通行密钥名称",
+        "Add passkey" => "添加通行密钥",
+        "Passkey sign-in is disabled for this console." => "此管理台未启用通行密钥登录。",
+        "No passkeys registered." => "没有登记的通行密钥。",
+        "Passkeys" => "通行密钥",
+        "Use your device screen lock or a security key to sign in. Confirm your password to add or remove a passkey." => {
+            "使用设备屏幕锁或安全密钥登录。添加或移除通行密钥前，需要验证密码。"
+        }
+        "Remove passkey" => "移除通行密钥",
+        "First operator created" => "已创建首位操作员",
+        "Operator recovered" => "已恢复操作员账户",
+        "Operator created" => "已创建操作员",
+        "Operator access changed" => "已变更操作员权限",
+        "Operator password reset" => "已重置操作员密码",
+        "Operator password changed" => "已修改操作员密码",
+        "Operator passkey added" => "已添加操作员通行密钥",
+        "Operator passkey removed" => "已移除操作员通行密钥",
+        "Operator signed in" => "操作员已登录",
+        "No stored observations match this address or prefix." => {
+            "没有与此地址或前缀匹配的已存观测记录。"
+        }
+        "Service" => "服务",
+        "Key exchange mode" => "密钥交换模式",
+        "Uses the configured RADIUS transports" => "使用已配置的 RADIUS 传输方式",
+        "Management HTTPS" => "管理 HTTPS",
+        "Enrollment HTTPS" => "登记 HTTPS",
+        "Operator client CA" => "操作员客户端 CA",
+        "Device trust bundle" => "设备信任库",
+        "NAS client CA and pins" => "NAS 客户端 CA 和固定指纹",
+        "RADIUS authentication" => "RADIUS 认证",
+        "RADIUS accounting" => "RADIUS 计费",
+        "Registered NAS sources" => "已登记的 NAS 来源",
+        "Preferred" => "优先",
+        "Required" => "必须",
+        "Hybrid" => "混合",
+        "Unsupported" => "不支持",
+        "Unregistered" => "未登记",
+        "Mismatched" => "不匹配",
+        "No policy" => "没有匹配的策略",
+        "Policy changed" => "策略已变更",
+        "Invalid certificate" => "证书无效",
+        "Invalid purpose" => "证书用途无效",
+        "Untrusted" => "不受信任",
+        "Tls failed" => "TLS 失败",
+        "Tls incompatible" => "TLS 不兼容",
+        "Tls state" => "TLS 状态无效",
+        "Invalid serial" => "证书序列号无效",
+        "Missing certificate" => "缺少证书",
+        "Invalid request" => "请求无效",
+        "Check the input and try again." => "请检查输入后重试。",
+        "Access denied" => "访问被拒绝",
+        "Sign in with an enabled operator account that has permission for this action." => {
+            "请使用已启用且拥有此操作权限的操作员账户登录。"
+        }
+        "Record unavailable" => "记录不可用",
+        "Return to the console and check the selected record." => "请回到管理台并核对所选记录。",
+        "Review the current record" => "请核对当前记录",
+        "The review expired or the record changed. Read the current state before confirming a new request." => {
+            "审核已过期或记录已变更。确认新的请求前，请先查看当前状态。"
+        }
+        "Management temporarily unavailable" => "管理功能暂时不可用",
+        "Check the current record and audit history before retrying any change." => {
+            "重新提交变更前，请检查当前记录和审计历史。"
+        }
+        "Enter a valid IPv4 or IPv6 address or CIDR prefix." => {
+            "请输入有效的 IPv4 或 IPv6 地址或 CIDR 前缀。"
+        }
+        "Policy revision committed. Existing sessions may retain earlier settings." => {
+            "策略修订已提交。现有会话可能保留原设置。"
+        }
+        "Earlier VLAN restored as a new revision. Existing sessions may retain earlier settings." => {
+            "原 VLAN 已恢复并记录为新的修订。现有会话可能保留原设置。"
+        }
+        "Revocation committed. Check independent NAS and endpoint evidence below." => {
+            "撤销已提交。请在下方核对独立的 NAS 和端点证据。"
+        }
+        "This device was already revoked." => "此设备已被撤销。",
+        "Password requirements" => "密码要求",
+        "Enter matching passwords with 15 to 128 characters, different from the username." => {
+            "请输入两次一致、与用户名不同的密码，长度为 15 至 128 个字符。"
+        }
+        "Too many attempts" => "尝试次数过多",
+        "Wait a minute and try again." => "请等待一分钟后重试。",
+        "That username or credential could not sign in." => "无法使用该用户名或凭据登录。",
+        "Enter a valid IPv4 or IPv6 address or a network-aligned prefix." => {
+            "请输入有效的 IPv4、IPv6 地址或主机位全零的网络前缀。"
+        }
+        "Browser console HTTPS" => "浏览器管理台 HTTPS",
+        "Managed operator accounts" => "受管理的操作员账户",
+        other => other,
+    }
+}

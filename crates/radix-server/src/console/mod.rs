@@ -1,25 +1,29 @@
 //! Browser presentation on the opt-in management HTTPS origin.
 mod http;
+mod managed;
 mod pages;
+mod passkeys;
+pub(crate) mod passwords;
 mod sessions;
 mod ui;
 
 pub(crate) use http::{Request, Response, is_console, valid_origin};
+pub(crate) use managed::Job as OperatorJob;
 
 use crate::{
     config::{Config, hex32},
     https, tls,
 };
-use http::{Endpoint, Fields, query_value};
+use http::{Endpoint, Fields};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Review};
 use radix_store::{
-    AuditError, ConsoleError, ConsoleRole, ConsoleSessionFilter, EnrollmentError, PolicyAction,
-    PolicyError, Revocation, RevocationReason, RevokeError, Store,
+    AuditError, ConsoleError, ConsoleRole, ConsoleSessionFilter, EnrollmentError, OperatorAuth,
+    PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError, Store,
 };
 use rustls::pki_types::UnixTime;
 use sessions::{Identity, Peer, Proof, Sessions, hex, secret};
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -27,7 +31,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::timeout,
 };
-use ui::{Actor, Tone};
+use ui::{Actor, Locale, Preferences, Theme, Tone};
 use zeroize::Zeroizing;
 
 const DEFAULT_LIMIT: u16 = 25;
@@ -46,10 +50,12 @@ pub(super) enum Page {
     Diagnostics,
     Audit,
     System,
+    Operators,
+    Account,
 }
 
 impl Page {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::Overview,
         Self::Devices,
         Self::Sessions,
@@ -60,6 +66,8 @@ impl Page {
         Self::Diagnostics,
         Self::Audit,
         Self::System,
+        Self::Operators,
+        Self::Account,
     ];
 
     fn from_path(path: &str) -> Option<Self> {
@@ -81,6 +89,8 @@ impl Page {
             Self::Diagnostics => "/console/diagnostics",
             Self::Audit => "/console/audit",
             Self::System => "/console/system",
+            Self::Operators => "/console/operators",
+            Self::Account => "/console/account",
         }
     }
 
@@ -96,6 +106,8 @@ impl Page {
             Self::Diagnostics => "Diagnostics",
             Self::Audit => "Audit",
             Self::System => "System",
+            Self::Operators => "Operators",
+            Self::Account => "Account",
         }
     }
 }
@@ -105,11 +117,14 @@ pub(crate) struct Console {
     sessions: Mutex<Sessions>,
     database: PathBuf,
     system: ConsoleData,
+    managed: Option<managed::Managed>,
 }
 
 #[derive(Clone, Copy)]
 enum Error {
     Invalid,
+    Password,
+    Limited,
     Forbidden,
     Missing,
     Conflict,
@@ -117,9 +132,19 @@ enum Error {
 }
 
 impl Error {
-    fn response(self) -> Response {
+    fn response(self, preferences: Preferences) -> Response {
+        self.response_to(preferences, None)
+    }
+
+    fn response_to(self, preferences: Preferences, back: Option<&BackTarget>) -> Response {
         let (status, title, message) = match self {
             Self::Invalid => (400, "Invalid request", "Check the input and try again."),
+            Self::Password => (
+                400,
+                "Password requirements",
+                "Enter matching passwords with 15 to 128 characters, different from the username.",
+            ),
+            Self::Limited => (429, "Too many attempts", "Wait a minute and try again."),
             Self::Forbidden => (
                 403,
                 "Access denied",
@@ -141,7 +166,13 @@ impl Error {
                 "Check the current record and audit history before retrying any change.",
             ),
         };
-        Response::error(status, title, message)
+        match back {
+            Some(back) => Response::html(
+                status,
+                ui::error_with_back(status, title, message, preferences, Some(back)),
+            ),
+            None => Response::error(status, title, message, preferences),
+        }
     }
 }
 
@@ -225,7 +256,7 @@ impl Job {
 
     fn apply(&self, db: &mut Store) -> Result<Applied> {
         let identity = self.console.identity(&self.proof)?.0;
-        let current = db.console_operator(&identity.token)?;
+        let current = db.console_operator(identity.auth())?;
         if current.role != ConsoleRole::Admin || current.id != identity.operator.id {
             return Err(Error::Forbidden);
         }
@@ -239,7 +270,7 @@ impl Job {
                 expected_version,
                 action,
             } => {
-                db.change_policy(&identity.token, device, *expected_version, *action)?;
+                db.change_policy_as(identity.auth(), device, *expected_version, *action)?;
                 Ok(Applied::Policy(
                     device.clone(),
                     matches!(action, PolicyAction::Rollback(_)),
@@ -251,7 +282,7 @@ impl Job {
                 ttl_secs,
                 renewal,
             } => {
-                let records = db.console_devices(&identity.token, None, Some(device), 1)?;
+                let records = db.console_devices(identity.auth(), None, Some(device), 1)?;
                 if records
                     .first()
                     .is_none_or(|record| (record.credential_count > 0) != *renewal)
@@ -259,7 +290,7 @@ impl Job {
                     return Err(Error::Conflict);
                 }
                 let invitation = secret().ok_or(Error::Storage)?;
-                db.invite(&identity.token, device, digest, &invitation, *ttl_secs)
+                db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
                     .map_err(|error| match error {
                         EnrollmentError::Forbidden => Error::Conflict,
                         EnrollmentError::Storage => Error::Storage,
@@ -271,13 +302,13 @@ impl Job {
                 })
             }
             Action::Revoke { device, reason } => {
-                let revoked = db.revoke_device(&identity.token, device, *reason).map_err(
-                    |error| match error {
+                let revoked = db
+                    .revoke_device_as(identity.auth(), device, *reason)
+                    .map_err(|error| match error {
                         RevokeError::Forbidden => Error::Forbidden,
                         RevokeError::NotFound => Error::Missing,
                         RevokeError::Storage => Error::Storage,
-                    },
-                )?;
+                    })?;
                 Ok(Applied::Revoke(device.clone(), revoked))
             }
         }
@@ -291,8 +322,19 @@ pub(crate) struct Resources {
 }
 
 impl Console {
-    pub(crate) fn from_config(config: &Config, active_issuer: Option<&str>) -> Option<Arc<Self>> {
-        let origins = config.console.as_ref()?.origins.clone();
+    pub(crate) fn from_config(
+        config: &Config,
+        active_issuer: Option<&str>,
+    ) -> std::result::Result<Arc<Self>, &'static str> {
+        let settings = config
+            .console
+            .as_ref()
+            .ok_or("missing console configuration")?;
+        let origins = settings.origins.clone();
+        let managed = settings
+            .managed()
+            .then(|| managed::Managed::new(settings))
+            .transpose()?;
         let mut services = Vec::new();
         let mut add =
             |name: &'static str, binds: &[SocketAddr], trust: &'static str, mode: Option<&str>| {
@@ -309,6 +351,14 @@ impl Console {
                 &service.bind,
                 "Operator client CA",
                 Some(&service.post_quantum),
+            );
+        }
+        if settings.managed() {
+            add(
+                "Browser console HTTPS",
+                &settings.bind,
+                "Managed operator accounts",
+                Some(&settings.post_quantum),
             );
         }
         if let Some(service) = &config.enrollment {
@@ -349,8 +399,9 @@ impl Console {
                 Some(&service.post_quantum),
             );
         }
-        Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             origins,
+            managed,
             database: config.database.clone(),
             sessions: Mutex::new(Sessions::default()),
             system: ConsoleData {
@@ -400,23 +451,30 @@ impl Console {
     pub(crate) async fn serve(
         self: Arc<Self>,
         request: Request,
-        client: tls::Peer,
+        client: Option<tls::Peer>,
+        remote: IpAddr,
         resources: Resources,
     ) -> Response {
-        self.dispatch(request, client, resources)
+        let preferences = request_preferences(&request);
+        self.dispatch(request, client, remote, resources, preferences)
             .await
-            .unwrap_or_else(Error::response)
+            .unwrap_or_else(|error| error.response(preferences))
     }
 
     async fn dispatch(
         self: Arc<Self>,
         request: Request,
-        client: tls::Peer,
+        client: Option<tls::Peer>,
+        remote: IpAddr,
         resources: Resources,
+        preferences: Preferences,
     ) -> Result<Response> {
         let origin = format!("https://{}", request.host);
         if !self.origins.contains(&origin)
-            || client.not_after <= UnixTime::now().as_secs()
+            || client
+                .as_ref()
+                .is_some_and(|peer| peer.not_after <= UnixTime::now().as_secs())
+            || (client.is_none() != self.managed.is_some())
             || (request.post && request.origin.as_deref() != Some(origin.as_str()))
         {
             return Err(Error::Forbidden);
@@ -426,18 +484,32 @@ impl Console {
             Endpoint::Script => {
                 return Ok(Response::asset("text/javascript; charset=utf-8", ui::JS));
             }
+            Endpoint::PasskeyScript => {
+                return Ok(Response::asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../assets/console/passkeys.js"),
+                ));
+            }
+            Endpoint::Preferences => return set_preferences(&request.query),
             Endpoint::Missing => return Err(Error::Missing),
             _ => {}
         }
         let peer = Peer {
-            fingerprint: client.fingerprint,
+            fingerprint: client.as_ref().map(|peer| peer.fingerprint),
             host: request.host.clone(),
-            not_after: client.not_after,
+            not_after: client.as_ref().map_or(u64::MAX, |peer| peer.not_after),
+            remote,
         };
         let proof = request.session.map(|id| Proof {
             id,
             peer: peer.clone(),
         });
+        if let Endpoint::Passkey(route) = request.endpoint {
+            let proof = proof.as_ref().ok_or(Error::Forbidden)?;
+            return self
+                .passkey_action(route, proof, &request.body, &resources)
+                .await;
+        }
         let form = if request.post {
             let body = Fields::decode(&request.body).ok_or(Error::Invalid)?;
             let csrf = body
@@ -456,7 +528,14 @@ impl Console {
         };
         if request.endpoint == Endpoint::Login {
             return self
-                .login(request.post, proof.as_ref(), &peer, form, &resources)
+                .login(
+                    request.post,
+                    proof.as_ref(),
+                    &peer,
+                    form,
+                    &resources,
+                    preferences,
+                )
                 .await;
         }
         let Some(proof) = proof else {
@@ -472,37 +551,86 @@ impl Console {
         let Ok((identity, csrf)) = self.identity(&proof) else {
             return Ok(Response::redirect(LOGIN));
         };
-        let token = identity.token.clone();
+        let verified = identity.clone();
         let current = self
-            .read(&resources, move |store| Ok(store.console_operator(&token)?))
+            .read(&resources, move |store| {
+                if verified.managed() {
+                    Ok((Some(store.operator_account(verified.auth())?), None))
+                } else {
+                    Ok((None, Some(store.console_operator(verified.auth())?)))
+                }
+            })
             .await;
-        match current {
-            Ok(current)
-                if current.id == identity.operator.id && current.role == identity.operator.role => {
+        let managed_account = match current {
+            Ok((Some(account), _)) if account.role == identity.operator.role => Some(account),
+            Ok((None, Some(current)))
+                if current.id == identity.operator.id && current.role == identity.operator.role =>
+            {
+                None
             }
             Ok(_) | Err(Error::Forbidden) => {
                 self.sessions().forget(&proof);
                 return Ok(Response::redirect(LOGIN).cookie(&proof.peer.host, "", Some(0)));
             }
             Err(error) => return Err(error),
+        };
+        if managed_account
+            .as_ref()
+            .is_some_and(|account| account.must_change_password)
+            && !matches!(
+                request.endpoint,
+                Endpoint::Page(Page::Account) | Endpoint::Operator(http::OperatorRoute::Password)
+            )
+        {
+            return Ok(Response::redirect(Page::Account.path()));
+        }
+        if let Endpoint::Operator(route) = request.endpoint {
+            let account = managed_account.ok_or(Error::Forbidden)?;
+            let return_page = match route {
+                http::OperatorRoute::Password | http::OperatorRoute::RemovePasskey => {
+                    Some(Page::Account)
+                }
+                _ if account.role == ConsoleRole::Admin => Some(Page::Operators),
+                _ => None,
+            };
+            let back = return_page.map(|page| BackTarget {
+                page,
+                query: Query::default(),
+            });
+            return Ok(
+                match self
+                    .operator_action(route, &proof, account, form, &resources)
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error.response_to(preferences, back.as_ref()),
+                },
+            );
         }
         let csrf = hex(&csrf);
         let actor = Actor {
             id: &identity.operator.id,
+            display_name: managed_account
+                .as_ref()
+                .map(|account| account.username.as_str()),
             role: identity.operator.role.as_str(),
             csrf: &csrf,
         };
-        let context = |filters, notice| Context {
+        let context = |filters, notice, back| Context {
             actor: Actor { ..actor },
             filters,
             notice,
             configured_enrollment: !self.system.issuer_ids.is_empty(),
+            preferences,
+            managed_accounts: identity.managed(),
+            back,
         };
         match request.endpoint {
             Endpoint::Page(page) => {
                 let query = Query::parse(page, &request.query)?;
+                let back = BackTarget::field(&request.query)?;
                 let data = self
-                    .page(page, query.clone(), identity.token, &resources)
+                    .page(page, query.clone(), identity.clone(), &resources)
                     .await?;
                 let notice = self
                     .sessions()
@@ -513,7 +641,7 @@ impl Console {
                     });
                 Ok(Response::html(
                     200,
-                    pages::render(page, data, &context(query.filters(), notice)),
+                    pages::render(page, data, &context(query.filters(), notice, back.as_ref())),
                 ))
             }
             Endpoint::Diagnostics => {
@@ -528,9 +656,10 @@ impl Console {
                 };
                 let (data, warning) = match address.parse().ok().filter(|_| address.len() <= 100) {
                     Some(filter) => {
+                        let reader = identity.clone();
                         let results = self
                             .read(&resources, move |db| {
-                                db.audit_search(&identity.token, filter, limit)
+                                db.audit_search_as(reader.auth(), filter, limit)
                                     .map_err(|error| match error {
                                         AuditError::Forbidden => Error::Forbidden,
                                         AuditError::Invalid => Error::Invalid,
@@ -559,40 +688,48 @@ impl Console {
                 };
                 Ok(Response::html(
                     if warning.is_some() { 400 } else { 200 },
-                    pages::render(Page::Diagnostics, data, &context(filters, warning)),
+                    pages::render(Page::Diagnostics, data, &context(filters, warning, None)),
                 ))
             }
             Endpoint::Review(page) => {
                 admin(&identity)?;
-                let (action, review) = self.review(page, form, identity.token, &resources).await?;
-                let confirmation = self
-                    .sessions()
-                    .review(&proof, action)
-                    .ok_or(Error::Storage)?;
+                let back = BackTarget::change_source(page, &form)?;
+                let (action, review) =
+                    match self.review(page, form, identity.clone(), &resources).await {
+                        Ok(review) => review,
+                        Err(error) => return Ok(error.response_to(preferences, back.as_ref())),
+                    };
+                let Some(confirmation) = self.sessions().review(&proof, action) else {
+                    return Ok(Error::Storage.response_to(preferences, back.as_ref()));
+                };
                 let data = PageData::Review {
                     review,
                     confirmation: hex(&confirmation).to_string(),
                 };
                 Ok(Response::html(
                     200,
-                    pages::render(page, data, &context(Filters::default(), None)),
+                    pages::render(
+                        page,
+                        data,
+                        &context(Filters::default(), None, back.as_ref()),
+                    ),
                 ))
             }
             Endpoint::Apply(page) => {
                 admin(&identity)?;
-                if !form.only(&["csrf", "confirmation"]) {
+                if !form.only(&["csrf", "confirmation", "back"]) {
                     return Err(Error::Invalid);
                 }
+                let back = BackTarget::change_source(page, &form)?;
                 let confirmation = form
                     .get("confirmation")
                     .and_then(|value| hex32(value.as_bytes()))
                     .ok_or(Error::Invalid)?;
-                let action = self
-                    .sessions()
-                    .consume(&proof, page, &confirmation)
-                    .ok_or(Error::Conflict)?;
+                let Some(action) = self.sessions().consume(&proof, page, &confirmation) else {
+                    return Ok(Error::Conflict.response_to(preferences, back.as_ref()));
+                };
                 let (reply, result) = oneshot::channel();
-                resources
+                if resources
                     .writer
                     .try_send(https::Job::Console(Job {
                         console: self.clone(),
@@ -601,33 +738,38 @@ impl Console {
                         action,
                         reply,
                     }))
-                    .map_err(|_| Error::Storage)?;
-                match timeout(https::LIMIT, result)
-                    .await
-                    .map_err(|_| Error::Storage)?
-                    .map_err(|_| Error::Storage)??
+                    .is_err()
                 {
-                    Applied::Policy(device, rollback) => {
+                    return Ok(Error::Storage.response_to(preferences, back.as_ref()));
+                }
+                let applied = timeout(https::LIMIT, result)
+                    .await
+                    .map_err(|_| Error::Storage)
+                    .and_then(|result| result.map_err(|_| Error::Storage))
+                    .and_then(|result| result);
+                match applied {
+                    Err(error) => Ok(error.response_to(preferences, back.as_ref())),
+                    Ok(Applied::Policy(device, rollback)) => {
                         let message = if rollback {
                             "Earlier VLAN restored as a new revision. Existing sessions may retain earlier settings."
                         } else {
                             "Policy revision committed. Existing sessions may retain earlier settings."
                         };
-                        Ok(self.redirect_after_change(&proof, page, device, message))
+                        Ok(self.redirect_after_change(&proof, page, device, message, back))
                     }
-                    Applied::Revoke(device, revoked) => {
+                    Ok(Applied::Revoke(device, revoked)) => {
                         let message = if revoked.changed {
                             "Revocation committed. Check independent NAS and endpoint evidence below."
                         } else {
                             "This device was already revoked."
                         };
-                        Ok(self.redirect_after_change(&proof, page, device, message))
+                        Ok(self.redirect_after_change(&proof, page, device, message, back))
                     }
-                    Applied::Invite {
+                    Ok(Applied::Invite {
                         device,
                         token,
                         ttl_secs,
-                    } => {
+                    }) => {
                         let data = PageData::InvitationIssued {
                             device,
                             token: hex(&token),
@@ -635,7 +777,11 @@ impl Console {
                         };
                         Ok(Response::html(
                             200,
-                            pages::render(page, data, &context(Filters::default(), None)),
+                            pages::render(
+                                page,
+                                data,
+                                &context(Filters::default(), None, back.as_ref()),
+                            ),
                         ))
                     }
                 }
@@ -650,19 +796,23 @@ impl Console {
         page: Page,
         device: String,
         message: &'static str,
+        source: Option<BackTarget>,
     ) -> Response {
-        let location = format!("{}?device={}", page.path(), query_value(&device));
+        let mut query = source.map(|target| target.query).unwrap_or_default();
+        query.device = Some(device.clone());
+        let location = query.filters().href(page, &[]);
         self.sessions().set_notice(proof, page, device, message);
         Response::redirect(location)
     }
 
     async fn login(
-        &self,
+        self: &Arc<Self>,
         post: bool,
         proof: Option<&Proof>,
         peer: &Peer,
         form: Fields,
         resources: &Resources,
+        preferences: Preferences,
     ) -> Result<Response> {
         if !post {
             if proof.is_some_and(|proof| self.identity(proof).is_ok()) {
@@ -672,13 +822,19 @@ impl Console {
                 .sessions()
                 .bootstrap(proof, peer)
                 .ok_or(Error::Storage)?;
-            return Ok(Response::html(200, ui::login(&hex(&csrf), None)).cookie(
-                &peer.host,
-                &hex(&id),
-                None,
-            ));
+            let html = if let Some(managed) = &self.managed {
+                ui::managed_login(&hex(&csrf), None, preferences, managed.passkeys.is_some())
+            } else {
+                ui::login(&hex(&csrf), None, preferences)
+            };
+            return Ok(Response::html(200, html).cookie(&peer.host, &hex(&id), None));
         }
         let proof = proof.ok_or(Error::Forbidden)?;
+        if self.managed.is_some() {
+            return self
+                .login_managed(proof, form, resources, preferences)
+                .await;
+        }
         if !form.only(&["csrf", "token"]) || self.identity(proof).is_ok() {
             return Err(Error::Forbidden);
         }
@@ -690,7 +846,11 @@ impl Console {
         let invalid = || {
             Response::html(
                 403,
-                ui::login(csrf, Some("That operator token could not sign in.")),
+                ui::login(
+                    csrf,
+                    Some("That operator token could not sign in."),
+                    preferences,
+                ),
             )
         };
         let Some(token) = token else {
@@ -698,13 +858,13 @@ impl Console {
         };
         let credential = token.clone();
         match self
-            .read(resources, move |db| Ok(db.console_operator(&credential)?))
+            .read(resources, move |db| Ok(db.console_operator(&*credential)?))
             .await
         {
             Ok(operator) => {
                 let id = self
                     .sessions()
-                    .authenticate(proof, Identity { token, operator })
+                    .authenticate(proof, Identity::legacy(token, operator))
                     .ok_or(Error::Forbidden)?;
                 Ok(Response::redirect(HOME).cookie(&peer.host, &hex(&id), None))
             }
@@ -717,20 +877,25 @@ impl Console {
         &self,
         page: Page,
         query: Query,
-        token: Zeroizing<[u8; 32]>,
+        identity: Identity,
         resources: &Resources,
     ) -> Result<PageData> {
         let mut system = (page == Page::System).then(|| self.system.clone());
+        let passkeys_enabled = self
+            .managed
+            .as_ref()
+            .is_some_and(|managed| managed.passkeys.is_some());
         self.read(resources, move |db| {
             let device = query.device.as_deref();
             let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
             Ok(match page {
-                Page::Overview => PageData::Overview(db.console_overview(&token, limit)?),
+                Page::Overview => PageData::Overview(db.console_overview(identity.auth(), limit)?),
                 Page::Devices => {
-                    let rows = db.console_devices(&token, query.q.as_deref(), None, limit)?;
+                    let rows =
+                        db.console_devices(identity.auth(), query.q.as_deref(), None, limit)?;
                     let selected = if let Some(id) = device {
                         Some(
-                            db.console_devices(&token, None, Some(id), 1)?
+                            db.console_devices(identity.auth(), None, Some(id), 1)?
                                 .pop()
                                 .ok_or(Error::Missing)?,
                         )
@@ -741,7 +906,7 @@ impl Console {
                 }
                 Page::Sessions => {
                     let rows = db.console_sessions(
-                        &token,
+                        identity.auth(),
                         ConsoleSessionFilter {
                             query: query.q.as_deref(),
                             device,
@@ -755,7 +920,7 @@ impl Console {
                     let selected = if let Some(id) = query.session {
                         Some(
                             db.console_sessions(
-                                &token,
+                                identity.auth(),
                                 ConsoleSessionFilter {
                                     device,
                                     nas: query.nas.as_deref(),
@@ -772,21 +937,23 @@ impl Console {
                     };
                     PageData::Sessions { rows, selected }
                 }
-                Page::Network => {
-                    PageData::Network(db.console_nas(&token, query.nas.as_deref(), limit)?)
-                }
+                Page::Network => PageData::Network(db.console_nas(
+                    identity.auth(),
+                    query.nas.as_deref(),
+                    limit,
+                )?),
                 Page::Credentials => {
-                    PageData::Credentials(db.console_enrollment(&token, device, limit)?)
+                    PageData::Credentials(db.console_enrollment(identity.auth(), device, limit)?)
                 }
                 Page::Policies => PageData::Policies {
                     policy: device
-                        .map(|id| db.console_policy(&token, id, limit))
+                        .map(|id| db.console_policy(identity.auth(), id, limit))
                         .transpose()?,
                 },
                 Page::Enforcement => {
                     let selected = if let Some(id) = device {
                         Some(
-                            db.console_devices(&token, None, Some(id), 1)?
+                            db.console_devices(identity.auth(), None, Some(id), 1)?
                                 .pop()
                                 .ok_or(Error::Missing)?,
                         )
@@ -794,7 +961,7 @@ impl Console {
                         None
                     };
                     PageData::Enforcement {
-                        evidence: db.console_enforcement(&token, device, limit)?,
+                        evidence: db.console_enforcement(identity.auth(), device, limit)?,
                         device: selected,
                     }
                 }
@@ -803,13 +970,35 @@ impl Console {
                     results: None,
                 },
                 Page::Audit => PageData::Audit(db.console_audit(
-                    &token,
+                    identity.auth(),
                     query.action.as_deref(),
                     query.q.as_deref(),
                     limit,
                 )?),
+                Page::Operators => {
+                    admin(&identity)?;
+                    if !identity.managed() {
+                        return Err(Error::Forbidden);
+                    }
+                    PageData::Operators {
+                        accounts: db.list_operators(identity.auth(), limit)?,
+                    }
+                }
+                Page::Account => {
+                    let account = db.operator_account(identity.auth())?;
+                    let passkeys = if account.must_change_password {
+                        Vec::new()
+                    } else {
+                        db.operator_passkeys(&account.id)?
+                    };
+                    PageData::Account {
+                        account,
+                        passkeys,
+                        passkeys_enabled,
+                    }
+                }
                 Page::System => {
-                    db.console_operator(&token)?;
+                    db.console_operator(identity.auth())?;
                     let mut data = system.take().ok_or(Error::Storage)?;
                     data.tls_approval = db
                         .approved_tls()
@@ -826,7 +1015,7 @@ impl Console {
         &self,
         page: Page,
         form: Fields,
-        token: Zeroizing<[u8; 32]>,
+        identity: Identity,
         resources: &Resources,
     ) -> Result<(Action, Review)> {
         if page == Page::Credentials && self.system.issuer_ids.is_empty() {
@@ -837,9 +1026,9 @@ impl Console {
                 .ok_or(Error::Invalid)?
                 .to_owned();
             match page {
-                Page::Policies => review_policy(db, &token, device, &form),
+                Page::Policies => review_policy(db, identity.auth(), device, &form),
                 Page::Credentials => {
-                    if !form.only(&["csrf", "device", "csr_sha256", "ttl_secs"]) {
+                    if !form.only(&["csrf", "device", "csr_sha256", "ttl_secs", "back"]) {
                         return Err(Error::Invalid);
                     }
                     let digest = form
@@ -851,9 +1040,9 @@ impl Console {
                         .and_then(|value| value.parse().ok())
                         .filter(|ttl| (1..=3600).contains(ttl))
                         .ok_or(Error::Invalid)?;
-                    db.console_policy(&token, &device, 1)?;
+                    db.console_policy(identity.auth(), &device, 1)?;
                     let record = db
-                        .console_devices(&token, None, Some(&device), 1)?
+                        .console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
                     let renewal = record.credential_count > 0;
@@ -874,7 +1063,7 @@ impl Console {
                     ))
                 }
                 Page::Enforcement => {
-                    if !form.only(&["csrf", "device", "reason"]) {
+                    if !form.only(&["csrf", "device", "reason", "back"]) {
                         return Err(Error::Invalid);
                     }
                     let reason = match form.get("reason") {
@@ -883,7 +1072,7 @@ impl Console {
                         Some("retired") => RevocationReason::Retired,
                         _ => return Err(Error::Invalid),
                     };
-                    db.console_devices(&token, None, Some(&device), 1)?
+                    db.console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
                     let review = Review::Revocation {
@@ -909,7 +1098,7 @@ fn admin(identity: &Identity) -> Result<()> {
 
 fn review_policy(
     db: &Store,
-    token: &[u8; 32],
+    auth: OperatorAuth<'_>,
     device: String,
     form: &Fields,
 ) -> Result<(Action, Review)> {
@@ -919,6 +1108,7 @@ fn review_policy(
         "expected_version",
         "vlan",
         "restore_version",
+        "back",
     ]) {
         return Err(Error::Invalid);
     }
@@ -927,7 +1117,7 @@ fn review_policy(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|version| *version > 0)
         .ok_or(Error::Invalid)?;
-    let policy = db.console_policy(token, &device, 100)?;
+    let policy = db.console_policy(auth, &device, 100)?;
     if policy.current.version != expected_version {
         return Err(Error::Conflict);
     }
@@ -977,6 +1167,45 @@ fn review_policy(
     ))
 }
 
+struct BackTarget {
+    page: Page,
+    query: Query,
+}
+
+impl BackTarget {
+    fn parse(value: &str) -> Result<Self> {
+        if value.len() > 4096 || value.chars().any(|ch| ch.is_control() || ch == '#') {
+            return Err(Error::Invalid);
+        }
+        let (path, query) = value.split_once('?').unwrap_or((value, ""));
+        let page = Page::from_path(path).ok_or(Error::Invalid)?;
+        let fields = Fields::decode(query.as_bytes()).ok_or(Error::Invalid)?;
+        if fields.get("back").is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            page,
+            query: Query::parse(page, &fields)?,
+        })
+    }
+
+    fn field(fields: &Fields) -> Result<Option<Self>> {
+        fields.get("back").map(Self::parse).transpose()
+    }
+
+    fn change_source(page: Page, fields: &Fields) -> Result<Option<Self>> {
+        let back = Self::field(fields)?;
+        if back.as_ref().is_some_and(|source| source.page != page) {
+            return Err(Error::Invalid);
+        }
+        Ok(back)
+    }
+
+    fn href(&self) -> String {
+        self.query.filters().href(self.page, &[])
+    }
+}
+
 #[derive(Clone, Default)]
 struct Query {
     device: Option<String>,
@@ -992,8 +1221,8 @@ struct Query {
 impl Query {
     fn parse(page: Page, fields: &Fields) -> Result<Self> {
         if !fields.only(match page {
-            Page::Overview => &["limit"],
-            Page::Devices => &["device", "q", "limit"],
+            Page::Overview => &["limit", "back"],
+            Page::Devices => &["device", "q", "limit", "back"],
             Page::Sessions => &[
                 "device",
                 "session",
@@ -1002,11 +1231,13 @@ impl Query {
                 "open",
                 "transport",
                 "limit",
+                "back",
             ],
-            Page::Network => &["nas", "limit"],
-            Page::Credentials | Page::Policies | Page::Enforcement => &["device", "limit"],
-            Page::Audit => &["action", "q", "limit"],
-            _ => &[],
+            Page::Network => &["nas", "limit", "back"],
+            Page::Credentials | Page::Policies | Page::Enforcement => &["device", "limit", "back"],
+            Page::Audit => &["action", "q", "limit", "back"],
+            Page::Operators => &["limit", "back"],
+            _ => &["back"],
         }) {
             return Err(Error::Invalid);
         }
@@ -1072,4 +1303,67 @@ fn limit(field: Option<&str>) -> Result<u16> {
             .filter(|limit| (1..=100).contains(limit))
             .ok_or(Error::Invalid)
     })
+}
+
+fn request_preferences(request: &Request) -> Preferences {
+    if let Some((locale, theme)) = request
+        .preferences
+        .as_deref()
+        .and_then(|value| value.split_once('.'))
+        && let (Some(locale), Some(theme)) = (Locale::parse(locale), Theme::parse(theme))
+    {
+        return Preferences { locale, theme };
+    }
+    let mut best = (0.0, Locale::En);
+    for option in request
+        .accept_language
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+    {
+        let (language, parameter) = option.trim().split_once(';').unwrap_or((option.trim(), ""));
+        let tag = language.split('-').next().unwrap_or_default();
+        let locale = if tag.eq_ignore_ascii_case("zh") {
+            Locale::Zh
+        } else if tag.eq_ignore_ascii_case("en") {
+            Locale::En
+        } else {
+            continue;
+        };
+        let quality = if parameter.is_empty() {
+            1.0
+        } else {
+            parameter
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        };
+        if quality > best.0 && quality <= 1.0 {
+            best = (quality, locale);
+        }
+    }
+    Preferences {
+        locale: best.1,
+        theme: Theme::System,
+    }
+}
+
+fn set_preferences(fields: &Fields) -> Result<Response> {
+    if !fields.only(&["locale", "theme", "next"]) {
+        return Err(Error::Invalid);
+    }
+    let locale = fields
+        .get("locale")
+        .and_then(Locale::parse)
+        .ok_or(Error::Invalid)?;
+    let theme = fields
+        .get("theme")
+        .and_then(Theme::parse)
+        .ok_or(Error::Invalid)?;
+    let next = fields.get("next").unwrap_or(HOME);
+    if next != LOGIN && Page::from_path(next).is_none() {
+        return Err(Error::Invalid);
+    }
+    Ok(Response::redirect(next).preferences_cookie(Preferences { locale, theme }))
 }

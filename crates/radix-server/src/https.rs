@@ -36,6 +36,10 @@ enum Endpoint {
         readers: Arc<Semaphore>,
         console: Option<Arc<console::Console>>,
     },
+    OperatorConsole {
+        readers: Arc<Semaphore>,
+        console: Arc<console::Console>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,6 +245,7 @@ async fn read_incoming(
 pub(crate) enum Job {
     Api(ApiJob),
     Console(console::Job),
+    Operator(console::OperatorJob),
 }
 
 impl Job {
@@ -248,6 +253,7 @@ impl Job {
         match self {
             Self::Api(job) => job.process(db),
             Self::Console(job) => job.process(db),
+            Self::Operator(job) => job.process(db),
         }
     }
 }
@@ -347,7 +353,38 @@ impl Transport {
             endpoint: Endpoint::Management {
                 database: config.database.clone(),
                 readers: Arc::new(Semaphore::new(4)),
-                console: console::Console::from_config(config, active_issuer),
+                console: config
+                    .console
+                    .as_ref()
+                    .filter(|settings| !settings.managed())
+                    .map(|_| console::Console::from_config(config, active_issuer))
+                    .transpose()?,
+            },
+            mode: opts.post_quantum.clone(),
+        }))
+    }
+
+    pub(crate) fn operator_console(
+        config: &Config,
+        active_issuer: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let opts = config
+            .console
+            .as_ref()
+            .ok_or("missing console configuration")?;
+        let cert = opts
+            .cert_file
+            .as_ref()
+            .ok_or("missing console certificate")?;
+        let key = opts
+            .key_file
+            .as_ref()
+            .ok_or("missing console private key")?;
+        Ok(Arc::new(Self {
+            server: tls::Server::console(cert, key, &opts.post_quantum)?,
+            endpoint: Endpoint::OperatorConsole {
+                readers: Arc::new(Semaphore::new(4)),
+                console: console::Console::from_config(config, active_issuer)?,
             },
             mode: opts.post_quantum.clone(),
         }))
@@ -356,13 +393,14 @@ impl Transport {
     pub(crate) fn issuer_id(&self) -> Option<&str> {
         match &self.endpoint {
             Endpoint::Enrollment(issuer) => Some(issuer.id()),
-            Endpoint::Management { .. } => None,
+            Endpoint::Management { .. } | Endpoint::OperatorConsole { .. } => None,
         }
     }
 
     pub(crate) fn closed_event(&self) -> &'static str {
         match self.endpoint {
             Endpoint::Management { .. } => "management_closed",
+            Endpoint::OperatorConsole { .. } => "operator_console_closed",
             Endpoint::Enrollment(_) => "enrollment_closed",
         }
     }
@@ -436,12 +474,14 @@ impl Transport {
             .map_err(|_| "https_handshake_timeout")?
             .map_err(|_| "https_handshake_failed")?;
         let management = matches!(self.endpoint, Endpoint::Management { .. });
+        let operators = matches!(self.endpoint, Endpoint::OperatorConsole { .. });
         let browser = match &self.endpoint {
             Endpoint::Management {
                 readers,
                 console: Some(console),
                 ..
-            } => Some((readers, console)),
+            }
+            | Endpoint::OperatorConsole { readers, console } => Some((readers, console)),
             _ => None,
         };
         let request = timeout(
@@ -465,18 +505,25 @@ impl Transport {
                 let current = session
                     .peer_certificates()
                     .and_then(|chain| self.server.client(chain).ok());
-                if let (Some((readers, console)), Some(current)) = (browser, current) {
+                if let Some((readers, console)) = browser
+                    && (operators || current.is_some())
+                {
                     let resources = console::Resources {
                         readers: readers.clone(),
                         transport: self.clone(),
                         writer: sender,
                     };
-                    Response::Console(console.clone().serve(request, current, resources).await)
+                    Response::Console(
+                        console
+                            .clone()
+                            .serve(request, current, peer.ip(), resources)
+                            .await,
+                    )
                 } else {
                     Response::Denied
                 }
             }
-            Some(Incoming::Api(request)) => {
+            Some(Incoming::Api(request)) if !operators => {
                 let current = match (request.route, session.peer_certificates()) {
                     (Route::Enroll, None | Some([])) => Ok(None),
                     (
@@ -495,12 +542,12 @@ impl Transport {
                     Response::Denied
                 }
             }
-            None => Response::Malformed,
+            _ => Response::Malformed,
         };
         eprintln!(
             "{}",
             json!({
-                "event":if management {"management"} else {"enrollment"},"family":if peer.is_ipv4() {4} else {6},
+                "event":if operators {"operator_console"} else if management {"management"} else {"enrollment"},"family":if peer.is_ipv4() {4} else {6},
                 "mode":self.mode,"tls_version":version,"tls_group":group,
                 "status":response.status().0
             })

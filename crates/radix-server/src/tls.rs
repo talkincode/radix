@@ -29,6 +29,7 @@ enum Service {
     Eap,
     Enrollment,
     Management,
+    Console,
 }
 
 impl Service {
@@ -237,19 +238,23 @@ impl Server {
     }
 
     pub fn load(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
-        Self::build(ca, cert, key, mode, Service::RadSec)
+        Self::build(Some(ca), cert, key, mode, Service::RadSec)
     }
 
     pub(crate) fn eap(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
-        Self::build(ca, cert, key, mode, Service::Eap)
+        Self::build(Some(ca), cert, key, mode, Service::Eap)
     }
 
     pub(crate) fn enrollment(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
-        Self::build(ca, cert, key, mode, Service::Enrollment)
+        Self::build(Some(ca), cert, key, mode, Service::Enrollment)
     }
 
     pub(crate) fn management(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
-        Self::build(ca, cert, key, mode, Service::Management)
+        Self::build(Some(ca), cert, key, mode, Service::Management)
+    }
+
+    pub(crate) fn console(cert: &Path, key: &Path, mode: &str) -> Result<Self> {
+        Self::build(None, cert, key, mode, Service::Console)
     }
 
     /// An operator CA must remain separate even if the same key appears in a
@@ -273,7 +278,13 @@ impl Server {
         Ok(())
     }
 
-    fn build(ca: &Path, cert: &Path, key: &Path, mode: &str, service: Service) -> Result<Self> {
+    fn build(
+        ca: Option<&Path>,
+        cert: &Path,
+        key: &Path,
+        mode: &str,
+        service: Service,
+    ) -> Result<Self> {
         let mut provider = default_provider();
         // Pin the allowlist so provider default changes cannot broaden the policy.
         let mut groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
@@ -285,7 +296,12 @@ impl Server {
         }
         provider.kx_groups = groups;
         let provider = Arc::new(provider);
-        let (issuers, roots) = load_issuers(ca, service, &provider)?;
+        let (issuers, roots) = if let Some(ca) = ca {
+            let (issuers, roots) = load_issuers(ca, service, &provider)?;
+            (issuers, Some(roots))
+        } else {
+            (Vec::new(), None)
+        };
         let chain = certificates(cert)?;
         let leaf = parse(chain.first().ok_or("tls_server_certificate_missing")?)
             .map_err(|_| "tls_server_certificate_invalid")?;
@@ -299,14 +315,18 @@ impl Server {
             validity = validity.intersect(issuers[0].validity);
         }
         validity.check().map_err(|_| "tls_certificate_validity")?;
-        let mut builder =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
-        if service == Service::Enrollment {
-            // The initial enrollment request authenticates with an invitation.
-            // The renewal handler also requires a verified client identity.
-            builder = builder.allow_unauthenticated();
-        }
-        let verifier = builder.build().map_err(|_| "tls_verifier")?;
+        let verifier = if let Some(roots) = roots {
+            let mut builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+            if service == Service::Enrollment {
+                // The initial enrollment request authenticates with an invitation.
+                // The renewal handler also requires a verified client identity.
+                builder = builder.allow_unauthenticated();
+            }
+            builder.build().map_err(|_| "tls_verifier")?
+        } else {
+            WebPkiClientVerifier::no_client_auth()
+        };
         let versions: &[_] = if mode == "required" {
             &[&TLS13]
         } else {

@@ -1,10 +1,89 @@
 //! Shared HTML layout and form primitives for the local operator console.
 
-use super::Page;
+use super::{BackTarget, Page, pages};
 use std::fmt::Write as _;
+
+mod i18n;
 
 pub(super) const CSS: &[u8] = include_bytes!("../../assets/console/console.css");
 pub(super) const JS: &[u8] = include_bytes!("../../assets/console/console.js");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Preferences {
+    pub locale: Locale,
+    pub theme: Theme,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Locale {
+    #[default]
+    En,
+    Zh,
+}
+
+impl Locale {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Zh => "zh-CN",
+        }
+    }
+
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" => Some(Self::En),
+            "zh-CN" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+
+    /// Translate console message labels. Record data is escaped separately.
+    pub(super) fn text(self, message: &str) -> &str {
+        match self {
+            Self::En => message,
+            Self::Zh => i18n::chinese(message),
+        }
+    }
+
+    pub(super) fn badge(self, label: &str, tone: Tone) -> String {
+        badge(self.text(label), tone)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Chrome {
+    pub preferences: Preferences,
+    pub managed_accounts: bool,
+    pub passkeys: bool,
+    pub restricted: bool,
+}
 
 const WORKSPACE: &[(Page, &str)] = &[
     (Page::Overview, "⊞"),
@@ -25,6 +104,7 @@ const OPERATIONS: &[(Page, &str)] = &[
 
 pub(super) struct Actor<'a> {
     pub id: &'a str,
+    pub display_name: Option<&'a str>,
     pub role: &'a str,
     pub csrf: &'a str,
 }
@@ -38,8 +118,7 @@ pub(super) enum Tone {
     Info,
 }
 
-/// Escape HTML text and values in quoted attributes. URL values also need a
-/// trusted scheme and path. The layout takes its navigation URLs from `Page`.
+/// Escape HTML text and values in quoted attributes. URL values also need a trusted scheme and path.
 pub(super) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -73,96 +152,165 @@ pub(super) fn badge(label: &str, tone: Tone) -> String {
     format!(r#"<span class="rx-badge {class}">{}</span>"#, escape(label))
 }
 
-fn document(title: &str, body: &str) -> String {
+fn document(title: &str, body: &str, preferences: Preferences, passkeys: bool) -> String {
     let title = escape(title);
+    let lang = preferences.locale.as_str();
+    let theme = preferences.theme.as_str();
+    let passkey_script = if passkeys {
+        r#"<script src="/console/assets/passkeys.js" defer></script>"#
+    } else {
+        ""
+    };
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="{lang}" data-theme="{theme}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Radix</title>
 <link rel="stylesheet" href="/console/assets/console.css">
 <script src="/console/assets/console.js" defer></script>
+{passkey_script}
 </head>
 <body id="radix-console">{body}</body>
 </html>"#,
     )
 }
 
-fn navigation(active: Page) -> String {
-    let mut markup = String::from(r#"<nav class="rx-nav" aria-label="Console pages">"#);
-    for (group, pages) in [
-        ("Workspace", WORKSPACE),
-        ("Access control", ACCESS_CONTROL),
-        ("Operations", OPERATIONS),
-    ] {
-        write!(
-            markup,
-            r#"<div class="rx-navgroup"><span class="rx-nav-label">{group}</span>"#
-        )
-        .expect("writing navigation to a String");
-        for &(page, glyph) in pages {
-            let current = if page == active {
-                r#" aria-current="page""#
-            } else {
-                ""
-            };
-            write!(
-                markup,
-                r#"<a href="{}"{current}><span class="rx-glyph" aria-hidden="true">{glyph}</span>{}</a>"#,
-                page.path(),
-                page.label(),
-            )
-            .expect("writing navigation to a String");
+fn navigation(active: Page, locale: Locale, chrome: Chrome, admin: bool) -> String {
+    let mut markup = format!(
+        r#"<nav class="rx-nav" aria-label="{}">"#,
+        locale.text("Console pages")
+    );
+    if !chrome.restricted {
+        for (group, pages) in [
+            ("Workspace", WORKSPACE),
+            ("Access control", ACCESS_CONTROL),
+            ("Operations", OPERATIONS),
+        ] {
+            nav_group(&mut markup, active, locale, group, pages);
         }
-        markup.push_str("</div>");
+    }
+    if chrome.managed_accounts {
+        let pages = [(Page::Account, "◉"), (Page::Operators, "◎")];
+        nav_group(
+            &mut markup,
+            active,
+            locale,
+            "Account",
+            &pages[..if admin && !chrome.restricted { 2 } else { 1 }],
+        );
     }
     markup.push_str("</nav>");
     markup
 }
 
-/// `body` is console markup assembled by a page renderer from escaped values.
+fn nav_group(
+    markup: &mut String,
+    active: Page,
+    locale: Locale,
+    name: &str,
+    pages: &[(Page, &str)],
+) {
+    let _ = write!(
+        markup,
+        r#"<div class="rx-navgroup"><span class="rx-nav-label">{}</span>"#,
+        locale.text(name)
+    );
+    for &(page, glyph) in pages {
+        let current = if page == active {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
+        let _ = write!(
+            markup,
+            r#"<a href="{}"{current}><span class="rx-glyph" aria-hidden="true">{glyph}</span>{}</a>"#,
+            page.path(),
+            locale.text(page.label())
+        );
+    }
+    markup.push_str("</div>");
+}
+
+fn preferences_form(preferences: Preferences, next: &str) -> String {
+    let locale = preferences.locale;
+    let selected = |set| if set { " selected" } else { "" };
+    let english = selected(locale == Locale::En);
+    let chinese = selected(locale == Locale::Zh);
+    let system = selected(preferences.theme == Theme::System);
+    let light = selected(preferences.theme == Theme::Light);
+    let dark = selected(preferences.theme == Theme::Dark);
+    format!(
+        r#"<details class="rx-preferences">
+  <summary class="rx-button rx-quiet">{preferences_label}</summary>
+  <form class="rx-preferences-panel rx-stack" method="get" action="/console/preferences">
+    <input type="hidden" name="next" value="{next}">
+    <label class="rx-field"><span>{language}</span><select class="rx-select" name="locale">
+      <option value="en" lang="en"{english}>English</option><option value="zh-CN" lang="zh-CN"{chinese}>简体中文</option>
+    </select></label>
+    <label class="rx-field"><span>{theme}</span><select class="rx-select" name="theme">
+      <option value="system"{system}>{system_label}</option><option value="light"{light}>{light_label}</option><option value="dark"{dark}>{dark_label}</option>
+    </select></label>
+    <button class="rx-button rx-primary" type="submit">{apply}</button>
+  </form>
+</details>"#,
+        preferences_label = locale.text("Preferences"),
+        next = escape(next),
+        language = locale.text("Language"),
+        theme = locale.text("Theme"),
+        system_label = locale.text("System theme"),
+        light_label = locale.text("Light"),
+        dark_label = locale.text("Dark"),
+        apply = locale.text("Apply preferences"),
+    )
+}
+
+/// `body` is markup assembled by a page renderer from escaped values.
 pub(super) fn layout(
     page: Page,
     actor: Actor<'_>,
     title: &str,
     description: &str,
     body: &str,
+    chrome: Chrome,
 ) -> String {
-    let nav = navigation(page);
-    let breadcrumb = page.label();
+    let locale = chrome.preferences.locale;
+    let nav = navigation(page, locale, chrome, actor.role == "admin");
+    let breadcrumb = locale.text(page.label());
     let escaped_title = escape(title);
     let description = if description.is_empty() {
         String::new()
     } else {
         format!("<p>{}</p>", escape(description))
     };
-    let operator = escape(actor.id);
+    let operator = escape(actor.display_name.unwrap_or(actor.id));
     let role = match actor.role {
-        "admin" => badge("Admin", Tone::Info),
-        "viewer" => badge("Viewer", Tone::Neutral),
+        "admin" => locale.badge("Admin", Tone::Info),
+        "viewer" => locale.badge("Viewer", Tone::Neutral),
         role => badge(role, Tone::Neutral),
     };
     let csrf = csrf_field(actor.csrf);
+    let preferences = preferences_form(chrome.preferences, page.path());
     document(
         title,
         &format!(
-            r##"<a href="#rx-main" class="rx-skip">Skip to content</a>
+            r##"<a href="#rx-main" class="rx-skip">{skip}</a>
 <div class="rx-shell">
-  <aside class="rx-sidebar" aria-label="Console navigation">
+  <aside class="rx-sidebar" aria-label="{navigation}">
     <a class="rx-brand" href="/console/"><span class="rx-mark" aria-hidden="true"></span><strong>Radix</strong></a>
     {nav}
-    <p class="rx-sidefoot">Local management console</p>
+    <p class="rx-sidefoot">{console_footer}</p>
   </aside>
   <header class="rx-top">
     <div class="rx-top-start">
-      <details class="rx-mobile-nav"><summary class="rx-button">Menu</summary>{nav}</details>
-      <div class="rx-location"><span class="rx-mobile-brand">Radix</span><span class="rx-desktop-location">Console</span><span aria-hidden="true">/</span><strong>{breadcrumb}</strong></div>
+      <details class="rx-mobile-nav"><summary class="rx-button">{menu}</summary>{nav}</details>
+      <div class="rx-location"><span class="rx-mobile-brand">Radix</span><span class="rx-desktop-location">{console}</span><span aria-hidden="true">/</span><strong>{breadcrumb}</strong></div>
     </div>
     <div class="rx-session">
       <div class="rx-account"><code>{operator}</code>{role}</div>
-      <form action="/console/logout" method="post" data-console-submit-once>{csrf}<button type="submit" class="rx-button rx-quiet">Sign out</button></form>
+      {preferences}
+      <form action="/console/logout" method="post" data-console-submit-once>{csrf}<button type="submit" class="rx-button rx-quiet">{logout}</button></form>
     </div>
   </header>
   <main class="rx-main" id="rx-main">
@@ -170,59 +318,160 @@ pub(super) fn layout(
     {body}
   </main>
 </div>"##,
+            skip = locale.text("Skip to content"),
+            navigation = locale.text("Console navigation"),
+            console_footer = locale.text("Local management console"),
+            menu = locale.text("Menu"),
+            console = locale.text("Console"),
+            logout = locale.text("Sign out"),
         ),
+        chrome.preferences,
+        chrome.passkeys,
     )
 }
 
-fn standalone(title: &str, body: &str) -> String {
+fn standalone(title: &str, body: &str, preferences: Preferences, passkeys: bool) -> String {
+    let choices = preferences_form(preferences, "/console/login");
     document(
         title,
         &format!(
             r#"<main class="rx-standalone">
   <section class="rx-panel rx-entry rx-stack" aria-labelledby="rx-entry-title">
-    <a class="rx-brand" href="/console/"><span class="rx-mark" aria-hidden="true"></span><strong>Radix</strong></a>
+    <div class="rx-entry-top"><a class="rx-brand" href="/console/"><span class="rx-mark" aria-hidden="true"></span><strong>Radix</strong></a>{choices}</div>
     <h1 id="rx-entry-title">{}</h1>
     {body}
   </section>
 </main>"#,
             escape(title),
         ),
+        preferences,
+        passkeys,
     )
 }
 
-pub(super) fn login(csrf: &str, error: Option<&str>) -> String {
-    let feedback = error.map_or_else(String::new, |message| {
+fn login_feedback(locale: Locale, error: Option<&str>) -> String {
+    error.map_or_else(String::new, |message| {
         format!(
             r#"<p class="rx-notice rx-bad" role="alert">{}</p>"#,
-            escape(message)
+            escape(locale.text(message))
         )
-    });
+    })
+}
+
+pub(super) fn login(csrf: &str, error: Option<&str>, preferences: Preferences) -> String {
+    let locale = preferences.locale;
+    let feedback = login_feedback(locale, error);
     let csrf = csrf_field(csrf);
     standalone(
-        "Sign in",
+        locale.text("Sign in"),
         &format!(
-            r#"<p class="rx-muted">Enter the access token issued for your local operator account.</p>
+            r#"<p class="rx-muted">{description}</p>
 {feedback}
 <form class="rx-stack" action="/console/login" method="post" data-console-submit-once>
   {csrf}
-  <label class="rx-field"><span>Operator access token</span>
+  <label class="rx-field"><span>{token_label}</span>
     <input class="rx-input rx-code" name="token" type="password" minlength="64" maxlength="64" pattern="[0-9A-Fa-f]{{64}}" autocomplete="off" autocapitalize="none" spellcheck="false" required>
   </label>
-  <div class="rx-actions"><button class="rx-button rx-primary" type="submit">Sign in</button></div>
+  <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div>
 </form>"#,
+            description =
+                locale.text("Enter the access token issued for your local operator account."),
+            token_label = locale.text("Operator access token"),
+            submit = locale.text("Sign in"),
         ),
+        preferences,
+        false,
     )
 }
 
-pub(super) fn error(status: u16, title: &str, message: &str) -> String {
+pub(super) fn passkey_status_attributes(locale: Locale) -> String {
+    let unsupported =
+        escape(locale.text("Passkeys require a compatible browser and a secure connection."));
+    let running = escape(locale.text("Waiting for your passkey…"));
+    let failed = escape(locale.text("Passkey verification failed. Try again."));
+    let canceled = escape(locale.text("The passkey request was canceled or timed out."));
+    format!(
+        r#"data-passkey-unsupported="{unsupported}" data-passkey-running="{running}" data-passkey-failed="{failed}" data-passkey-canceled="{canceled}""#
+    )
+}
+
+pub(super) fn managed_login(
+    csrf: &str,
+    error: Option<&str>,
+    preferences: Preferences,
+    passkeys: bool,
+) -> String {
+    let locale = preferences.locale;
+    let feedback = login_feedback(locale, error);
+    let attributes = if passkeys {
+        format!(" data-passkey-login {}", passkey_status_attributes(locale))
+    } else {
+        String::new()
+    };
+    let passkey_button = if passkeys {
+        format!(
+            r#"<button class="rx-button" type="button" data-passkey-submit>{}</button>"#,
+            locale.text("Use passkey")
+        )
+    } else {
+        String::new()
+    };
+    let status = if passkeys {
+        r#"<p class="rx-muted" data-passkey-status role="status"></p>"#
+    } else {
+        ""
+    };
+    let csrf = csrf_field(csrf);
     standalone(
-        title,
+        locale.text("Sign in"),
+        &format!(
+            r#"<p class="rx-muted">{description}</p>
+{feedback}
+<form class="rx-stack" action="/console/login" method="post" data-console-submit-once{attributes}>
+  {csrf}
+  <label class="rx-field"><span>{username}</span><input class="rx-input" name="username" autocomplete="username{webauthn}" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
+  <label class="rx-field"><span>{password}</span><input class="rx-input" name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+  <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button>{passkey_button}</div>
+  {status}
+</form>"#,
+            description = locale.text("Sign in with your operator account."),
+            username = locale.text("Username"),
+            password = locale.text("Password"),
+            submit = locale.text("Sign in"),
+            webauthn = if passkeys { " webauthn" } else { "" },
+        ),
+        preferences,
+        passkeys,
+    )
+}
+
+pub(super) fn error(status: u16, title: &str, message: &str, preferences: Preferences) -> String {
+    error_with_back(status, title, message, preferences, None)
+}
+
+pub(super) fn error_with_back(
+    status: u16,
+    title: &str,
+    message: &str,
+    preferences: Preferences,
+    back: Option<&BackTarget>,
+) -> String {
+    let locale = preferences.locale;
+    let (page, href) = back.map_or_else(
+        || (Page::Overview, Page::Overview.path().to_owned()),
+        |target| (target.page, target.href()),
+    );
+    standalone(
+        locale.text(title),
         &format!(
             r#"<p class="rx-muted">HTTP {status}</p>
 <p>{}</p>
-<div class="rx-actions"><a class="rx-button" href="/console/">Return to overview</a></div>"#,
-            escape(message),
+<div class="rx-actions">{}</div>"#,
+            escape(locale.text(message)),
+            pages::back_link(page, &href, locale),
         ),
+        preferences,
+        false,
     )
 }
 
@@ -235,5 +484,20 @@ mod tests {
             super::csrf_field("\" autofocus"),
             r#"<input type="hidden" name="csrf" value="&quot; autofocus">"#,
         );
+    }
+
+    #[test]
+    fn rendered_preferences_apply_before_styles_load() {
+        let page = super::login(
+            "test",
+            None,
+            super::Preferences {
+                locale: super::Locale::Zh,
+                theme: super::Theme::Dark,
+            },
+        );
+        assert!(page.contains(r#"<html lang="zh-CN" data-theme="dark">"#));
+        assert!(page.contains("操作员访问令牌"));
+        assert!(page.contains(r#"<option value="dark" selected>深色</option>"#));
     }
 }

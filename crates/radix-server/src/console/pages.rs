@@ -1,5 +1,6 @@
-use super::Page;
-use super::ui::{Actor, Tone, badge, csrf_field, escape, layout};
+use super::http::query_value;
+use super::ui::{Actor, Chrome, Locale, Preferences, Tone, csrf_field, escape, layout};
+use super::{BackTarget, Page};
 use radix_store::{
     AuditEvent, ConsoleAudit, ConsoleDevice, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas,
     ConsoleOverview, ConsolePolicy, ConsoleSession, RevocationReason,
@@ -10,8 +11,9 @@ use zeroize::Zeroizing;
 mod changes;
 mod inventory;
 mod operations;
+mod operators;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Filters<'a> {
     pub(super) device: Option<&'a str>,
     pub(super) session: Option<i64>,
@@ -21,6 +23,30 @@ pub(super) struct Filters<'a> {
     pub(super) transport: Option<&'a str>,
     pub(super) action: Option<&'a str>,
     pub(super) limit: Option<u16>,
+}
+
+impl Filters<'_> {
+    pub(super) fn href(&self, page: Page, extra: &[(&str, &str)]) -> String {
+        let session = self.session.map(|id| id.to_string());
+        let limit = self.limit.map(|limit| limit.to_string());
+        let fields = [
+            ("device", self.device),
+            ("session", session.as_deref()),
+            ("nas", self.nas),
+            ("q", self.q),
+            ("open", self.open),
+            ("transport", self.transport),
+            ("action", self.action),
+            ("limit", limit.as_deref()),
+        ];
+        let mut entries: Vec<_> = fields
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .filter(|(key, _)| !extra.iter().any(|(override_key, _)| key == override_key))
+            .collect();
+        entries.extend_from_slice(extra);
+        url(page, &entries)
+    }
 }
 
 pub(super) struct Notice<'a> {
@@ -33,6 +59,9 @@ pub(super) struct Context<'a> {
     pub(super) filters: Filters<'a>,
     pub(super) notice: Option<Notice<'a>>,
     pub(super) configured_enrollment: bool,
+    pub(super) preferences: Preferences,
+    pub(super) managed_accounts: bool,
+    pub(super) back: Option<&'a BackTarget>,
 }
 
 impl Context<'_> {
@@ -46,6 +75,81 @@ impl Context<'_> {
 
     fn csrf(&self) -> String {
         csrf_field(self.actor.csrf)
+    }
+
+    fn drill_to(&self, source: Page, page: Page, selector: (&str, &str)) -> String {
+        if source == page {
+            return self.filters.href(page, &[selector]);
+        }
+        let href = self.filters.href(source, &[]);
+        url(page, &[selector, ("back", &href)])
+    }
+
+    fn review_fields(&self, page: Page) -> String {
+        let csrf = self.csrf();
+        let back = hidden("back", &self.filters.href(page, &[]));
+        format!("{csrf}{back}")
+    }
+
+    fn back_to(&self, page: Page, fallback: &str) -> String {
+        let locale = self.preferences.locale;
+        match self.back {
+            Some(back) => back_link(back.page, &back.href(), locale),
+            None => back_link(page, fallback, locale),
+        }
+    }
+
+    fn page_back(&self, page: Page, data: &PageData) -> Option<String> {
+        if matches!(
+            data,
+            PageData::Review { .. } | PageData::InvitationIssued { .. }
+        ) {
+            return None;
+        }
+        if let Some(back) = self.back
+            && match back.page {
+                Page::Operators => self.managed_accounts && self.admin(),
+                Page::Account => self.managed_accounts,
+                _ => true,
+            }
+        {
+            let href = back.href();
+            if href != self.filters.href(page, &[]) {
+                return Some(back_link(back.page, &href, self.preferences.locale));
+            }
+        }
+        let mut filters = self.filters;
+        let target = match page {
+            Page::Devices | Page::Credentials | Page::Policies | Page::Enforcement
+                if filters.device.take().is_some() =>
+            {
+                page
+            }
+            Page::Sessions if filters.session.take().is_some() => page,
+            Page::Network if filters.nas.take().is_some() => page,
+            Page::Diagnostics
+                if matches!(
+                    data,
+                    PageData::Diagnostics {
+                        results: Some(_),
+                        ..
+                    }
+                ) =>
+            {
+                filters.limit = None;
+                page
+            }
+            Page::Operators | Page::Account => {
+                filters = Filters::default();
+                Page::Overview
+            }
+            _ => return None,
+        };
+        Some(back_link(
+            target,
+            &filters.href(target, &[]),
+            self.preferences.locale,
+        ))
     }
 }
 
@@ -91,6 +195,14 @@ pub(super) enum PageData {
     },
     Audit(Vec<ConsoleAudit>),
     System(ConsoleData),
+    Operators {
+        accounts: Vec<radix_store::OperatorAccount>,
+    },
+    Account {
+        account: radix_store::OperatorAccount,
+        passkeys: Vec<radix_store::OperatorPasskey>,
+        passkeys_enabled: bool,
+    },
     Review {
         review: Review,
         confirmation: String,
@@ -123,6 +235,7 @@ pub(super) enum Review {
 }
 
 pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
     let (title, description) = match page {
         Page::Overview => (
             "Access overview",
@@ -158,9 +271,19 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         ),
         Page::Audit => ("Audit", "Recorded operator actions and their outcomes."),
         Page::System => ("System", "Loaded listeners, TLS policy and host recovery."),
+        Page::Operators => (
+            "Operators",
+            "Manage console operator accounts and their permissions.",
+        ),
+        Page::Account => ("Account", "Manage your password and registered passkeys."),
     };
 
+    let restricted =
+        matches!(&data, PageData::Account { account, .. } if account.must_change_password);
     let mut body = String::from("<div class=\"rx-stack\">");
+    if !restricted && let Some(back) = context.page_back(page, &data) {
+        body.push_str(&back);
+    }
     if let Some(notice) = &context.notice {
         let (label, tone, status) = match notice.tone {
             Tone::Bad => ("Request failed", Tone::Bad, "alert"),
@@ -172,12 +295,13 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         let _ = write!(
             body,
             "<div class=\"rx-notice rx-stack\" role=\"{status}\"><div>{}</div><p>{}</p></div>",
-            badge(label, tone),
-            escape(notice.message)
+            locale.badge(label, tone),
+            escape(locale.text(notice.message))
         );
     }
+    let passkey_script = matches!(&data, PageData::Account { passkeys_enabled: true, account, .. } if !account.must_change_password);
     body.push_str(&match data {
-        PageData::Overview(overview) => operations::overview(overview),
+        PageData::Overview(overview) => operations::overview(overview, locale),
         PageData::Devices { rows, selected } => {
             inventory::devices(&rows, selected.as_ref(), context)
         }
@@ -194,7 +318,13 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             operations::diagnostics(&address, results.as_deref(), context)
         }
         PageData::Audit(rows) => operations::audit(&rows, context),
-        PageData::System(configuration) => operations::system(configuration),
+        PageData::System(configuration) => operations::system(configuration, locale),
+        PageData::Operators { accounts } => operators::operators(&accounts, context),
+        PageData::Account {
+            account,
+            passkeys,
+            passkeys_enabled,
+        } => operators::account(&account, &passkeys, passkeys_enabled, context),
         PageData::Review {
             review,
             confirmation,
@@ -203,47 +333,60 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             device,
             token,
             ttl_secs,
-        } => changes::invitation(&device, &token, ttl_secs),
+        } => changes::invitation(&device, &token, ttl_secs, context),
     });
     body.push_str("</div>");
     layout(
         page,
         Actor {
             id: context.actor.id,
+            display_name: context.actor.display_name,
             role: context.actor.role,
             csrf: context.actor.csrf,
         },
-        title,
-        description,
+        locale.text(title),
+        locale.text(description),
         &body,
+        Chrome {
+            preferences: context.preferences,
+            managed_accounts: context.managed_accounts,
+            passkeys: passkey_script,
+            restricted,
+        },
     )
 }
 
-fn panel(title: &str, note: &str, contents: &str) -> String {
+fn panel(locale: Locale, title: &str, note: &str, contents: &str) -> String {
     let description = if note.is_empty() {
         String::new()
     } else {
-        format!("<p>{}</p>", escape(note))
+        format!("<p>{}</p>", escape(locale.text(note)))
     };
     format!(
         "<section class=\"rx-panel\"><div class=\"rx-panel-head\"><div><h2>{}</h2>{description}</div></div>{contents}</section>",
-        escape(title)
+        escape(locale.text(title))
     )
 }
 
-fn table(headers: &[&str], rows: impl IntoIterator<Item = Vec<String>>, empty: &str) -> String {
+fn table(
+    locale: Locale,
+    headers: &[&str],
+    rows: impl IntoIterator<Item = Vec<String>>,
+    empty: &str,
+) -> String {
     let mut rows = rows.into_iter().peekable();
     if rows.peek().is_none() {
-        return format!("<p class=\"rx-empty\">{}</p>", escape(empty));
+        return format!("<p class=\"rx-empty\">{}</p>", escape(locale.text(empty)));
     }
-    let mut html = String::from(
-        "<div class=\"rx-table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table class=\"rx-table\" role=\"table\"><thead role=\"rowgroup\"><tr role=\"row\">",
+    let mut html = format!(
+        "<div class=\"rx-table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><table class=\"rx-table\" role=\"table\"><thead role=\"rowgroup\"><tr role=\"row\">",
+        locale.text("Table"),
     );
     for label in headers {
         let _ = write!(
             html,
             "<th scope=\"col\" role=\"columnheader\">{}</th>",
-            escape(label)
+            escape(locale.text(label))
         );
     }
     html.push_str("</tr></thead><tbody role=\"rowgroup\">");
@@ -259,7 +402,7 @@ fn table(headers: &[&str], rows: impl IntoIterator<Item = Vec<String>>, empty: &
             let _ = write!(
                 html,
                 "{open}<span class=\"rx-mobile-label\" aria-hidden=\"true\">{}</span><div class=\"rx-cell-value\">{cell}</div>{close}",
-                escape(label)
+                escape(locale.text(label))
             );
         }
         html.push_str("</tr>");
@@ -268,10 +411,14 @@ fn table(headers: &[&str], rows: impl IntoIterator<Item = Vec<String>>, empty: &
     html
 }
 
-fn facts(fields: &[(&str, String)]) -> String {
+fn facts(locale: Locale, fields: &[(&str, String)]) -> String {
     let mut html = String::from("<dl class=\"rx-facts\">");
     for (name, value) in fields {
-        let _ = write!(html, "<dt>{}</dt><dd>{value}</dd>", escape(name));
+        let _ = write!(
+            html,
+            "<dt>{}</dt><dd>{value}</dd>",
+            escape(locale.text(name))
+        );
     }
     html.push_str("</dl>");
     html
@@ -287,13 +434,7 @@ fn url(page: Page, entries: &[(&str, &str)]) -> String {
         href.push(if index == 0 { '?' } else { '&' });
         href.push_str(name);
         href.push('=');
-        for byte in value.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                href.push(char::from(byte));
-            } else {
-                let _ = write!(href, "%{byte:02X}");
-            }
-        }
+        href.push_str(&query_value(value));
     }
     href
 }
@@ -306,6 +447,28 @@ fn link(href: &str, label: &str, class: &str) -> String {
     )
 }
 
+pub(super) fn back_link(page: Page, href: &str, locale: Locale) -> String {
+    let label = locale.text(match page {
+        Page::Overview => "Back to overview",
+        Page::Devices => "Back to devices",
+        Page::Sessions => "Back to sessions",
+        Page::Network => "Back to network",
+        Page::Credentials => "Back to credentials",
+        Page::Policies => "Back to policies",
+        Page::Enforcement => "Back to enforcement",
+        Page::Diagnostics => "Back to diagnostics",
+        Page::Audit => "Back to audit",
+        Page::System => "Back to system",
+        Page::Operators => "Back to operators",
+        Page::Account => "Back to account",
+    });
+    format!(
+        r#"<a class="rx-button rx-quiet rx-back" href="{}"><span aria-hidden="true">←</span>{}</a>"#,
+        escape(href),
+        escape(label),
+    )
+}
+
 fn hidden(name: &str, value: &str) -> String {
     format!(
         "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
@@ -313,10 +476,16 @@ fn hidden(name: &str, value: &str) -> String {
     )
 }
 
-fn select(name: &str, label: &str, value: &str, options: &[(&str, &str)]) -> String {
+fn select(
+    locale: Locale,
+    name: &str,
+    label: &str,
+    value: &str,
+    options: &[(&str, &str)],
+) -> String {
     let mut html = format!(
         "<label class=\"rx-field\"><span>{}</span><select class=\"rx-select\" name=\"{name}\">",
-        escape(label)
+        escape(locale.text(label))
     );
     for (option, label) in options {
         let selected = if *option == value { " selected" } else { "" };
@@ -324,7 +493,7 @@ fn select(name: &str, label: &str, value: &str, options: &[(&str, &str)]) -> Str
             html,
             "<option value=\"{}\"{selected}>{}</option>",
             escape(option),
-            escape(label)
+            escape(locale.text(label))
         );
     }
     html.push_str("</select></label>");
@@ -340,17 +509,17 @@ fn transport(value: &str) -> String {
     escape(label)
 }
 
-fn family(value: u8) -> &'static str {
+fn family(locale: Locale, value: u8) -> &'static str {
     match value {
         4 => "IPv4",
         6 => "IPv6",
-        _ => "Unknown",
+        _ => locale.text("Unknown"),
     }
 }
 
-fn timestamp(seconds: i64) -> String {
+fn timestamp(locale: Locale, seconds: i64) -> String {
     if !(0..=253_402_300_799).contains(&seconds) {
-        return String::from("Unknown");
+        return locale.text("Unknown").to_owned();
     }
     // Convert Unix days to the proleptic Gregorian calendar, using March as
     // the first month so that February's leap day is at the end of each year.
@@ -377,17 +546,91 @@ fn timestamp(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use radix_store::{ConsoleRole, OperatorAccount};
 
     #[test]
     fn timestamps_and_links_keep_exact_values() {
         assert_eq!(
-            timestamp(0),
+            timestamp(Locale::En, 0),
             "<time datetime=\"1970-01-01T00:00:00Z\">1970-01-01 00:00:00</time>"
         );
-        assert!(timestamp(951_825_601).contains("2000-02-29T12:00:01Z"));
+        assert!(timestamp(Locale::En, 951_825_601).contains("2000-02-29T12:00:01Z"));
         assert_eq!(
             url(Page::Policies, &[("device", "端口 A&?#")]),
             "/console/policies?device=%E7%AB%AF%E5%8F%A3%20A%26%3F%23"
         );
+    }
+
+    fn chinese_context<'a>(role: &'a str) -> Context<'a> {
+        Context {
+            actor: Actor {
+                id: "browser/alice",
+                display_name: Some("alice"),
+                role,
+                csrf: "csrf",
+            },
+            filters: Filters::default(),
+            notice: None,
+            configured_enrollment: true,
+            preferences: Preferences {
+                locale: Locale::Zh,
+                theme: super::super::ui::Theme::Light,
+            },
+            managed_accounts: true,
+            back: None,
+        }
+    }
+
+    #[test]
+    fn localized_device_page_preserves_record_text_and_viewer_navigation() {
+        let html = render(
+            Page::Devices,
+            PageData::Devices {
+                rows: vec![ConsoleDevice {
+                    id: "Devices<&>".to_owned(),
+                    active: true,
+                    owner_active: true,
+                    vlan: None,
+                    policy_version: None,
+                    credential_count: 0,
+                    revoked_credentials: 0,
+                    open_bindings: 0,
+                }],
+                selected: None,
+            },
+            &chinese_context("viewer"),
+        );
+        assert!(html.contains(r#"<html lang="zh-CN" data-theme="light">"#));
+        assert!(html.contains("设备清单"));
+        assert!(html.contains("Devices&lt;&amp;&gt;"));
+        assert!(html.contains("/console/devices?device=Devices%3C%26%3E"));
+        assert!(html.contains("<code>alice</code>"));
+        assert!(!html.contains(r#"href="/console/operators""#));
+    }
+
+    #[test]
+    fn temporary_password_page_hides_passkey_and_operator_actions() {
+        let html = render(
+            Page::Account,
+            PageData::Account {
+                account: OperatorAccount {
+                    id: "browser/alice".to_owned(),
+                    username: "alice".to_owned(),
+                    role: ConsoleRole::Admin,
+                    enabled: true,
+                    revision: 1,
+                    user_handle: [0; 16],
+                    must_change_password: true,
+                },
+                passkeys: vec![],
+                passkeys_enabled: true,
+            },
+            &chinese_context("admin"),
+        );
+        assert!(html.contains("请修改临时密码"));
+        assert!(html.contains(r#"action="/console/account/password""#));
+        assert!(!html.contains(r#"href="/console/operators""#));
+        assert!(!html.contains("data-passkey-register"));
+        assert!(!html.contains(r#"src="/console/assets/passkeys.js""#));
     }
 }

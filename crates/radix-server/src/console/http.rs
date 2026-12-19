@@ -10,6 +10,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const FORM: &[u8] = b"application/x-www-form-urlencoded";
+const JSON: &[u8] = b"application/json";
+const PREFERENCES: &str = "__Host-radix-preferences";
 
 fn cookie_name(host: &str) -> String {
     let port = host
@@ -29,7 +31,28 @@ pub(super) enum Endpoint {
     Apply(Page),
     Styles,
     Script,
+    PasskeyScript,
+    Preferences,
+    Operator(OperatorRoute),
+    Passkey(PasskeyRoute),
     Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OperatorRoute {
+    Create,
+    Access,
+    Reset,
+    Password,
+    RemovePasskey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasskeyRoute {
+    LoginBegin,
+    LoginFinish,
+    RegisterBegin,
+    RegisterFinish,
 }
 
 pub(crate) struct Request {
@@ -38,6 +61,8 @@ pub(crate) struct Request {
     pub(super) host: String,
     pub(super) origin: Option<String>,
     pub(super) session: Option<[u8; 32]>,
+    pub(super) preferences: Option<String>,
+    pub(super) accept_language: Option<String>,
     pub(super) query: Fields,
     pub(crate) body: Zeroizing<Vec<u8>>,
 }
@@ -190,6 +215,21 @@ impl Request {
                 "/console/policies/apply" => Endpoint::Apply(Page::Policies),
                 "/console/credentials/apply" => Endpoint::Apply(Page::Credentials),
                 "/console/enforcement/apply" => Endpoint::Apply(Page::Enforcement),
+                "/console/operators/create" => Endpoint::Operator(OperatorRoute::Create),
+                "/console/operators/access" => Endpoint::Operator(OperatorRoute::Access),
+                "/console/operators/reset" => Endpoint::Operator(OperatorRoute::Reset),
+                "/console/account/password" => Endpoint::Operator(OperatorRoute::Password),
+                "/console/account/passkeys/remove" => {
+                    Endpoint::Operator(OperatorRoute::RemovePasskey)
+                }
+                "/console/passkeys/login/begin" => Endpoint::Passkey(PasskeyRoute::LoginBegin),
+                "/console/passkeys/login/finish" => Endpoint::Passkey(PasskeyRoute::LoginFinish),
+                "/console/passkeys/register/begin" => {
+                    Endpoint::Passkey(PasskeyRoute::RegisterBegin)
+                }
+                "/console/passkeys/register/finish" => {
+                    Endpoint::Passkey(PasskeyRoute::RegisterFinish)
+                }
                 _ => Endpoint::Missing,
             }
         } else {
@@ -197,6 +237,8 @@ impl Request {
                 "/console/login" => Endpoint::Login,
                 "/console/assets/console.css" => Endpoint::Styles,
                 "/console/assets/console.js" => Endpoint::Script,
+                "/console/assets/passkeys.js" => Endpoint::PasskeyScript,
+                "/console/preferences" => Endpoint::Preferences,
                 path => Page::from_path(path).map_or(Endpoint::Missing, Endpoint::Page),
             }
         };
@@ -208,7 +250,13 @@ impl Request {
         let mut origin = None;
         let mut cookies = None;
         let mut length = None;
+        let mut accept_language = None;
         let mut form = false;
+        let media = if matches!(endpoint, Endpoint::Passkey(_)) {
+            JSON
+        } else {
+            FORM
+        };
         for field in req.headers {
             match field.name.to_ascii_lowercase().as_str() {
                 "host" if host.is_none() => {
@@ -223,7 +271,12 @@ impl Request {
                 {
                     length = Some(str::from_utf8(field.value).ok()?.parse::<usize>().ok()?);
                 }
-                "content-type" if !form && post && field.value.eq_ignore_ascii_case(FORM) => {
+                "accept-language" if accept_language.is_none() => {
+                    if field.value.len() <= 512 {
+                        accept_language = str::from_utf8(field.value).ok().map(str::to_owned);
+                    }
+                }
+                "content-type" if !form && post && field.value.eq_ignore_ascii_case(media) => {
                     form = true;
                 }
                 "host" | "origin" | "cookie" | "content-length" | "content-type"
@@ -239,14 +292,17 @@ impl Request {
         let host = host?;
         let expected_cookie = cookie_name(&host);
         let mut session = None;
+        let mut preferences = None;
         for cookie in cookies.unwrap_or("").split(';') {
-            if let Some((name, value)) = cookie.trim().split_once('=')
-                && name == expected_cookie
-            {
-                if session.is_some() {
-                    return None;
+            if let Some((name, value)) = cookie.trim().split_once('=') {
+                if name == expected_cookie {
+                    if session.is_some() {
+                        return None;
+                    }
+                    session = Some(hex32(value.as_bytes())?);
+                } else if name == PREFERENCES && value.len() <= 20 {
+                    preferences = Some(value.to_owned());
                 }
-                session = Some(hex32(value.as_bytes())?);
             }
         }
         Some((
@@ -256,6 +312,8 @@ impl Request {
                 host,
                 origin,
                 session,
+                preferences,
+                accept_language,
                 query,
                 body: Zeroizing::new(Vec::new()),
             },
@@ -285,8 +343,13 @@ impl Response {
         }
     }
 
-    pub(super) fn error(status: u16, title: &str, message: &str) -> Self {
-        Self::html(status, ui::error(status, title, message))
+    pub(super) fn error(
+        status: u16,
+        title: &str,
+        message: &str,
+        preferences: ui::Preferences,
+    ) -> Self {
+        Self::html(status, ui::error(status, title, message, preferences))
     }
 
     pub(super) fn asset(mime: &'static str, asset: &'static [u8]) -> Self {
@@ -302,6 +365,22 @@ impl Response {
             location: Some(location.into()),
             ..Self::html(303, String::new())
         }
+    }
+
+    pub(super) fn json(status: u16, value: &serde_json::Value) -> Self {
+        Self {
+            mime: "application/json",
+            ..Self::html(status, value.to_string())
+        }
+    }
+
+    pub(super) fn preferences_cookie(mut self, preferences: ui::Preferences) -> Self {
+        self.cookie = Some(format!(
+            "{PREFERENCES}={}.{}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000",
+            preferences.locale.as_str(),
+            preferences.theme.as_str()
+        ));
+        self
     }
 
     pub(super) fn cookie(mut self, host: &str, value: &str, max_age: Option<u32>) -> Self {
@@ -321,6 +400,7 @@ impl Response {
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
+            429 => "Too Many Requests",
             _ => "Service Unavailable",
         }
     }
@@ -338,7 +418,8 @@ impl Response {
         let mut header = Zeroizing::new(format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
              Cache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\
-             Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
+             Permissions-Policy: publickey-credentials-get=(self), publickey-credentials-create=(self)\r\n\
+             Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
              base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
             self.status,
             self.reason(),
