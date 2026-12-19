@@ -142,15 +142,18 @@ python3 tests/operations.py target/debug/radix-server
 
 ## 验证单栈无回退
 
-仅在一次性 Linux 测试机上，以有 sudo 权限的普通用户运行。需要 iproute2、util-linux、procps、GCC、OpenSSL 3.5 或更高版本及其开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。系统解析器测试要求使用 glibc，`/var/run` 指向 `/run`，内核支持 veth，并允许创建网络、挂载和 PID 命名空间。两个脚本均在降低权限后运行 Radix 与客户端。
+仅在一次性 Linux 测试机上，以有 sudo 权限的普通用户运行。需要 iproute2、util-linux、procps、GCC、OpenSSL 3.5 或更高版本及其开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。系统解析器测试要求使用 glibc，`/var/run` 指向 `/run`，内核支持 veth，并允许创建网络、挂载和 PID 命名空间。三个脚本均在降低权限后运行 Radix 与客户端。
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
 bash tests/isolated-resolver.sh target/debug/radix-server
+bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
 第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。无记录或应答地址族错误时必须阻止写入。恢复记录后，两种单栈环境均应输出 `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.`。外部 DNS、实际路由与终端连通性仍需现场验证。
+
+第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 
 ## 验证虚拟 VLAN
 
@@ -161,4 +164,4 @@ cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。

@@ -218,6 +218,8 @@ The `database` path is relative to the configuration file unless absolute. Stop 
 
 Keep a separately protected local administrator credential. If both HTTPS listeners are down, use the local revocation command on the host. Follow the [outage rehearsal](m5.md#independent-local-operator) to recover management and verify revocations and policy versions before restoring enrollment. Check backup freshness against independent records.
 
+The [two-link rehearsal](m5.md#separate-management-link) keeps management reachable while enrollment is disconnected. Run it with synthetic credentials only. The namespaces share temporary files, so the test cannot establish credential isolation across hosts.
+
 If reverting the binary, restore a compatible database snapshot and reconcile all later revocations and policy changes before restoring access. Never point an old writer at the upgraded schema.
 
 | Symptom | Check |

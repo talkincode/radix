@@ -1,4 +1,4 @@
-"""A09/A11 traffic witnesses in the four isolated endpoint namespaces."""
+"""A09–A11 traffic witnesses in the four isolated endpoint namespaces."""
 from contextlib import ExitStack
 import json
 import os
@@ -15,10 +15,13 @@ PORT = 18080
 SUFFIX = {"A": 11, "B": 12, "R10": 110, "R20": 120}
 TARGET = {"A": "R10", "B": "R20"}
 FAMILIES = {4: socket.AF_INET, 6: socket.AF_INET6}
-PHASES = ("isolated", "admitted", "revoked", "removed")
+ROTATED = "2001:db8:1::21"
+PHASES = ("isolated", "admitted", "rotated", "revoked", "removed")
 
 
-def address(role, version):
+def address(role, version, phase=None):
+    if role == "A" and version == 6 and phase in ("rotated", "revoked", "removed"):
+        return ROTATED
     prefix = {4: "192.0.2.", 6: "2001:db8:1::"}[version]
     return prefix + str(SUFFIX[role])
 
@@ -42,10 +45,10 @@ def wait(names, seconds=20):
             time.sleep(0.02)
 
 
-def bound_socket(role, version, kind=socket.SOCK_STREAM):
+def bound_socket(role, version, kind=socket.SOCK_STREAM, *, phase=None):
     sock = socket.socket(FAMILIES[version], kind)
     sock.settimeout(3)
-    sock.bind((address(role, version), PORT if role in TARGET.values() else 0))
+    sock.bind((address(role, version, phase), PORT if role in TARGET.values() else 0))
     return sock
 
 
@@ -71,7 +74,7 @@ def resource(role):
                 if sock in datagrams:
                     version = datagrams[sock]
                     payload, source = sock.recvfrom(17)
-                    if source[0] != address(owner, version) or len(payload) != 16:
+                    if source[0] != address(owner, version, phase) or len(payload) != 16:
                         raise AssertionError(f"{role} received unexpected IPv{version} UDP")
                     delivered.append([version, payload.hex()])
                     continue
@@ -80,9 +83,9 @@ def resource(role):
                     stack.enter_context(conn)
                     conn.settimeout(2)
                     version = listeners[sock]
-                    if source[0] != address(owner, version):
-                        raise AssertionError(f"{role} accepted a cross-VLAN IPv{version} flow")
-                    connections[conn] = version
+                    if source[0] != address(owner, version, phase):
+                        raise AssertionError(f"{role} accepted an unexpected IPv{version} source")
+                    connections[conn] = (version, source[0])
                     continue
                 payload = sock.recv(16)
                 if not payload:
@@ -94,7 +97,7 @@ def resource(role):
                     if not chunk:
                         raise EOFError("Incomplete probe")
                     payload += chunk
-                receipts.append([connections[sock], payload.hex()])
+                receipts.append([*connections[sock], payload.hex()])
                 sock.sendall(payload)
             # Drain queued packets before reporting, including at shutdown.
             if ready:
@@ -123,14 +126,14 @@ def echo(sock, version, replies):
         reply.extend(data)
     if reply != nonce:
         raise AssertionError("Unrelated TCP reply")
-    replies.append([version, nonce.hex()])
+    replies.append([version, sock.getsockname()[0], nonce.hex()])
 
 
-def blocked(role, target, version):
+def blocked(role, target, version, phase):
     # Neighbours are permanent on these test links. Reject a connect even if
     # the resource never answers at the application layer.
     for _ in range(2):
-        with bound_socket(role, version) as sock:
+        with bound_socket(role, version, phase=phase) as sock:
             sock.settimeout(0.5)
             try:
                 sock.connect((address(target, version), PORT))
@@ -151,7 +154,7 @@ def client(role):
             for version in FAMILIES:
                 # A TCP handshake can fail on the return path alone. Send
                 # independent one-way challenges before the timed TCP probes.
-                with bound_socket(role, version, socket.SOCK_DGRAM) as udp:
+                with bound_socket(role, version, socket.SOCK_DGRAM, phase=phase) as udp:
                     for receiver in TARGET.values():
                         nonce = secrets.token_bytes(16)
                         if udp.sendto(nonce, (address(receiver, version), PORT)) != len(nonce):
@@ -161,6 +164,10 @@ def client(role):
                 if phase == "admitted":
                     held[version] = stack.enter_context(bound_socket(role, version))
                     held[version].connect(destination)
+                # The original flow must retain its source after deprecation,
+                # including during the final write that should be blocked.
+                if phase != "isolated" and held[version].getsockname()[0] != address(role, version):
+                    raise AssertionError(f"Changed source on {role}'s held IPv{version} flow")
                 if phase == "removed" and role == "A":
                     # Require a write on the original connection and a read
                     # timeout. The resource independently reports delivery.
@@ -174,17 +181,17 @@ def client(role):
                     else:
                         raise AssertionError(f"Unexpected response on A's old IPv{version} flow")
                     denied.append([version, "held"])
-                    blocked(role, target, version)
+                    blocked(role, target, version, phase)
                     denied.append([version, "fresh"])
                 elif phase == "isolated":
-                    blocked(role, target, version)
+                    blocked(role, target, version, phase)
                     denied.append([version, "fresh"])
                 else:
                     echo(held[version], version, replies)
-                    with bound_socket(role, version) as fresh:
+                    with bound_socket(role, version, phase=phase) as fresh:
                         fresh.connect(destination)
                         echo(fresh, version, replies)
-                blocked(role, other, version)
+                blocked(role, other, version, phase)
                 denied.append([version, "cross"])
             publish(f"{phase}-{role}", [replies, denied, sent])
 
@@ -208,13 +215,15 @@ def check(phase):
         replies, denied, sent = json.loads(marker(f"{phase}-{sender}").read_text())
         receipts, delivered = json.loads(marker(f"{phase}-{receiver}").read_text())
         allowed = phase != "isolated" and not (phase == "removed" and sender == "A")
-        expected = [4, 4, 6, 6] if allowed else []
+        # Check the held and fresh peer addresses seen by the resource in order.
+        expected = [(v, address(sender, v, when)) for v in (4, 6)
+                    for when in ("admitted", phase)] if allowed else []
         paths = ["cross"] if allowed else ["fresh", "cross"]
         if phase == "removed" and sender == "A":
             paths.insert(0, "held")
         if denied != [[v, path] for v in (4, 6) for path in paths]:
             raise AssertionError(f"Incomplete isolation checks for {sender} during {phase}")
-        if replies != receipts or [version for version, _ in receipts] != expected:
+        if replies != receipts or [(v, source) for v, source, _ in receipts] != expected:
             raise AssertionError(f"Incomplete or unexpected traffic for {sender} during {phase}")
         if [(v, r) for v, r, _ in sent] != [(v, r) for v in (4, 6) for r in TARGET.values()]:
             raise AssertionError(f"Incomplete UDP probes from {sender} during {phase}")

@@ -44,7 +44,10 @@ EAP and accounting over UDP and RadSec use explicit loopback addresses. The [rev
 
 The [resolver runner](../tests/isolated-resolver.sh) creates separate client and server namespaces connected by a veth pair. Each run has a single address family and no default route. The script isolates resolver files and sockets in a private mount namespace. The unprivileged DNS fixture listens on UDP 53 in the server namespace. [Clients](../tests/resolver.py) call `getaddrinfo` for `radix.test.` with the selected family. The peer expects one A or AAAA query per lookup, including failures.
 
-Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require endpoint tests on both families.
+Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require physical endpoint tests on both families.
+
+The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
+
 
 ## Isolated virtual VLANs
 
@@ -54,10 +57,13 @@ Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable
 | --- | --- | --- | --- |
 | No access VLANs | Blocked | Blocked | Blocked |
 | A on VLAN 10, B on VLAN 20 | Existing and new TCP succeed, UDP arrives | Existing and new TCP succeed, UDP arrives | Blocked |
+| A adds a second IPv6 address | Held TCP uses the old address, new IPv6 probes use the new address | Both families still succeed | Blocked |
 | A revoked, synthetic peer removed A and sent ACK | All three still succeed | All three still succeed | Blocked |
 | Test harness removes A from VLAN 10 | No data on existing TCP, no new connections or UDP delivery | All three still succeed | Blocked |
 
 The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
+
+For A10 the runner keeps the original IPv6 address assigned with zero preferred lifetime and adds a second IPv6 address. The NAS reports the second address in an Interim-Update. An injected storage failure must leave the session intact. Retrying and receiving a late report for the original address must yield one grant for both addresses. Both history searches must show the same revoked and closed grant after Stop. The target is selected by device and verified session ownership throughout.
 
 
 ## Evidence

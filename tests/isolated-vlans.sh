@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A09/A11. Run only on a disposable Linux runner. No host ports participate.
+# A09–A11. Run only on a disposable Linux runner. No host ports participate.
 set -euo pipefail
 if [[ $(uname -s) != Linux || $(id -u) == 0 || $# != 1 || ! -x $1 ]]; then
     echo "Expected a native server executable and a non-root Linux runner" >&2
@@ -59,7 +59,7 @@ sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin timeout --kill-after=5 180 \
     done
 
     # Drop privileges before loading any checkout code. The privileged shell
-    # accepts only three ordered bridge operations on the synthetic ports.
+    # accepts only four ordered operations on the synthetic links.
     run=(setpriv --reuid="$3" --regid="$4" --clear-groups --no-new-privs
          env -i PATH="$PATH" /usr/bin/python3 tests/vlan_lab.py)
     children=()
@@ -72,12 +72,20 @@ sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin timeout --kill-after=5 180 \
     mkfifo -m 600 /run/bridge-replies
     # shellcheck disable=SC2094
     "${run[@]}" NAS "$5" </run/bridge-replies | {
-        for step in admit-a-10 admit-b-20 remove-a-10 finish; do
+        for step in admit-a-10 admit-b-20 rotate-a remove-a-10 finish; do
             IFS= read -r -n 64 -t 90 command
             [[ $command == "$step" ]] || { echo "Unexpected lab bridge step" >&2; exit 1; }
             case "$step" in
                 admit-a-10) bridge vlan add dev a0 vid 10 pvid untagged ;;
                 admit-b-20) bridge vlan add dev b0 vid 20 pvid untagged ;;
+                rotate-a)
+                    ip -n A -6 address add 2001:db8:1::21/64 dev eth0 nodad
+                    ip -n A -6 address change 2001:db8:1::11/64 dev eth0 preferred_lft 0
+                    ip -n A -6 -o address show dev eth0 deprecated | grep -F "2001:db8:1::11/64"
+                    for resource in R10 R20; do
+                        ip -n "$resource" -6 neigh add 2001:db8:1::21 lladdr "${mac[A]}" dev eth0 nud permanent
+                    done
+                    ;;
                 remove-a-10) bridge vlan del dev a0 vid 10 ;;
                 finish) break ;;
             esac

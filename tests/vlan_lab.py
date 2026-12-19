@@ -1,4 +1,4 @@
-"""A05, A06, A09 and A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
+"""A05, A06, A09, A10 and A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
 import argparse
 import json
 import os
@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 
+import diagnostics
 import enforcement
 import m1
 import m1_lab as lab
@@ -21,7 +22,7 @@ B = ("lab", m2.SESSION + b"-b")
 
 
 def transition(control, command):
-    # Only the three fixed bridge transitions in the parent script are valid.
+    # Only the four fixed link transitions in the parent script are valid.
     print(command, file=control, flush=True)
     if sys.stdin.readline(16) != "ok\n":
         raise RuntimeError("Bridge transition not confirmed")
@@ -69,6 +70,24 @@ def exercise(binary, root, control):
         assert b"permission denied" in m3.revoke(binary, root / "test.db", m3.VIEWER)[1]
         vlan_probes.check("admitted")
 
+        # Preserve the old TCP stream and use a second IPv6 address for new
+        # traffic. A late report of the first address must retain the grant.
+        original = "2001:db8:1::11"
+        rotated = vlan_probes.ROTATED
+        transition(control, "rotate-a")
+        with m2.accounting(lab.V6) as send:
+            update = m2.request(m2.INTERIM, slots[A], session=A[1], addresses=(rotated,))
+            m2.fail_then_retry(db, send, update, "INSERT ON session_addresses")
+            late = m2.request(m2.INTERIM, slots[A], session=A[1], addresses=(original,))
+            m2.acknowledge(send, late)
+        enforcement.owners(db, slots)
+        event = diagnostics.event(db, slots[A], "lab", 6, 10, "TLS1.3")
+        for address in (original, rotated):
+            assert diagnostics.audit(binary, db, address) == [event]
+        m2.addresses(db, slots[A], "192.0.2.11", original, rotated)
+        vlan_probes.check("rotated")
+        print("IPv6 rotation preserved one grant through a failed update and a late report.", flush=True)
+
         m3.revoke(binary, root / "test.db", expected=2)
         print("A revocation committed. Verifying the synthetic NAS independently.", flush=True)
         with enforcement.attempt(binary, root, A, slots[A], token=m3.VIEWER) as proc:
@@ -96,6 +115,10 @@ def exercise(binary, root, control):
         enforcement.owners(db, slots)
         enforcement.record(lab.V6, A, m2.STOP, slots[A])
         enforcement.owners(db, peer.slots)
+        m2.addresses(db, slots[A], "192.0.2.11", original, rotated, expired=True)
+        event.update(closed=True, revoked=True)
+        for address in (original, rotated):
+            assert diagnostics.audit(binary, db, address) == [event]
         m2.addresses(db, slots[B], "192.0.2.12", "2001:db8:1::12")
         print("Separate Stop closed only A. Full reauthentication denied A and accepted B.", flush=True)
     vlan_probes.finish()

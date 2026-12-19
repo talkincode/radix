@@ -142,15 +142,18 @@ Check for `Read-only MCP, role changes, independent policy approval and outage r
 
 ## Verify each stack without fallback
 
-Use a disposable Linux runner as a non-root user with sudo. Install iproute2, util-linux, procps, GCC, OpenSSL 3.5 or later with development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The resolver test expects glibc, `/var/run` pointing to `/run`, veth support and permission to create network, mount and PID namespaces. Both scripts drop privileges before running Radix and its clients.
+Use a disposable Linux runner as a non-root user with sudo. Install iproute2, util-linux, procps, GCC, OpenSSL 3.5 or later with development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The resolver test expects glibc, `/var/run` pointing to `/run`, veth support and permission to create network, mount and PID namespaces. All three scripts drop privileges before running Radix and its clients.
 
 ```sh
 cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-loopback.sh target/debug/radix-server
 bash tests/isolated-resolver.sh target/debug/radix-server
+bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
 The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+
+The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 
 ## Test virtual VLANs
 
@@ -161,4 +164,4 @@ cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
+A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
