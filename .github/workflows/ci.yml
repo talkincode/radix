@@ -41,6 +41,10 @@ jobs:
         run: python3 tests/m2.py target/debug/radix-server
       - name: M2 RadSec over mutual TLS (IPv4, IPv6, dual stack)
         run: python3 tests/radsec.py target/debug/radix-server
+      - name: M3 local revocation, issuer rotation and restart recovery
+        run: python3 tests/m3.py target/debug/radix-server
+      - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
+        run: python3 tests/enrollment.py target/debug/radix-server
 
   hybrid:
     runs-on: ubuntu-26.04
@@ -58,3 +62,5 @@ jobs:
         run: /usr/bin/python3 tests/m1.py target/debug/radix-server --require-hybrid
       - name: Require hybrid RadSec over TCP
         run: /usr/bin/python3 tests/radsec.py target/debug/radix-server --require-hybrid
+      - name: Require hybrid HTTPS enrollment
+        run: /usr/bin/python3 tests/enrollment.py target/debug/radix-server --require-hybrid

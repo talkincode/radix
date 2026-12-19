@@ -4,8 +4,12 @@
 mod config;
 #[path = "../src/eap.rs"]
 mod eap;
+#[path = "../src/enrollment.rs"]
+mod enrollment;
 #[path = "../src/fragments.rs"]
 mod fragments;
+#[path = "../src/issuer.rs"]
+mod issuer;
 #[path = "../src/radsec.rs"]
 mod radsec;
 #[allow(dead_code)] // This example does not start the production socket loop.

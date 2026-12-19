@@ -67,3 +67,25 @@ python3 tests/radsec.py target/debug/radix-server
 UDP 实验检查 VLAN 10 和 20、地址轮换、迟到的计费报文和写入失败后的恢复。RadSec 实验中，A 是已绑定证书的 NAS，B 是已登记的终端。A 尝试以终端身份认证时必须被拒绝。实验还会检查服务器身份校验，以及同一 TLS 连接上的计费收发。
 
 验证 RadSec 混合密钥交换时，使用链接 OpenSSL 3.5 或更高版本的 Python，并在最后一条命令加上 `--require-hybrid`。旧版本默认报告验证缺口。证据范围见 [M2 验证说明](../m2.md)。RouterOS 实际执行效果和终端流量仍需实机验证。
+
+## 验证本地撤权
+
+沿用上述 Linux 依赖和双栈回环环境。测试使用 UDP 18120–18121 和 TCP 18208 端口，在独立数据库里创建临时操作员和设备。
+
+```sh
+python3 tests/m3.py target/debug/radix-server
+```
+
+测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
+
+## 验证证书登记和轮换
+
+沿用上述实验依赖，确保 TCP 18443、UDP 18120–18121 和 RadSec 使用的 TCP 18208 端口空闲。测试自动创建临时签发密钥、邀请和设备密钥。请勿使用生产凭据。
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/enrollment.py target/debug/radix-server
+python3 tests/m3.py target/debug/radix-server
+```
+
+三种网络配置均应输出 `Enrollment, renewal, rollback, retry and revocation passed`，随后应看到 `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`。如果 Python 链接的 OpenSSL 版本为 3.5 或更高，可在登记测试命令末尾加上 `--require-hybrid`。详见[部署说明](deployment.md#登记和续期设备证书)与[验证范围](../enrollment.md#evidence-and-gaps)。

@@ -206,13 +206,16 @@ class Fragments:
 def authenticate(root, db, ip, version, *, cert="a", outer=b"anonymous", groups=CLASSICAL,
                  expected="accept", mode="preferred", revoke=False, write_failure=False,
                  disable_before_ack=False, expected_vlan=10, change_before_ack=False,
-                 invalidate_replay=False, send_fn=None):
+                 invalidate_replay=False, send_fn=None, before_ack=None):
     before = count(db)
     channel = transport(ip) if send_fn is None else nullcontext(send_fn)
     with channel as send, peer(root, version, groups, cert) as tls:
         packet = request(254, b"\x01" + outer, None, outer)
         fragments = Fragments(tls)
         for _ in range(100):
+            if tls.msk and before_ack is not None:
+                before_ack()
+                before_ack = None
             if tls.msk and disable_before_ack:
                 with db:
                     db.execute("UPDATE users SET status='disabled' WHERE id='a'")

@@ -18,11 +18,11 @@ fragment_size = 900
 timeout_secs = 30
 ```
 
-提供单个 PEM 格式客户端 CA、服务器证书链和匹配的未加密 PEM 私钥。服务器和客户端叶证书须分别显式包含 `serverAuth` 和 `clientAuth` 用途。客户端须校验服务器名称和 CA。仅支持该 CA 直接签发的客户端证书。撤权检查使用本地数据库，暂不支持 OCSP 装订、CRL 分发、会话恢复或自动登记。
+提供包含 1–8 个密钥各异的客户端直接签发 CA 的 PEM 文件、服务器证书链和匹配的未加密 PEM 私钥。服务器和客户端叶证书须分别显式包含 `serverAuth` 和 `clientAuth` 用途。客户端须校验服务器名称和 CA。仅支持这些 CA 直接签发的客户端证书。撤权检查使用本地数据库，暂不支持 OCSP 装订、CRL 分发或会话恢复。
 
 后三项展示默认值。[密钥交换模式](../post-quantum.md#key-exchange-policy)可选 `preferred`、`required` 和 `disabled`。分片数据上限为 256–1200 字节，整次交换有效期为 1–300 秒。查看启动事件中的 `ready.eap_tls`。配置无效时服务不会就绪。
 
-授权前需登记证书指纹和设备策略。测试数据格式见[合成登记示例](../../tests/m1_lab.py)。移除 `[eap_tls]` 并重启可停止新授权，已在线的设备不会因此断开。
+授权前需登记证书指纹和设备策略。测试数据格式见[合成登记示例](../../tests/m1_lab.py)。移除 `[enrollment]` 和 `[eap_tls]` 并重启可停止新授权，已在线的设备不会因此断开。
 
 ## 监听地址
 
@@ -63,7 +63,7 @@ key_file = "radsec-server.key"
 post_quantum = "preferred"
 ```
 
-PEM 格式和证书用途要求同上。将 NAS 配置为校验 RadSec 服务器名称和 CA。两层 TLS 的密钥交换模式可分别设置。
+RadSec 仅接受单个 PEM 格式的 NAS CA，叶证书用途要求同上。将 NAS 配置为校验 RadSec 服务器名称和 CA。两层 TLS 的密钥交换模式可分别设置。
 
 为每台使用 RadSec 的 NAS 在对应的 `[[nas]]` 表内添加 `radsec_fingerprint = "<digest>"`。将 `<digest>` 替换为下方命令输出的 64 个十六进制字符。
 
@@ -77,9 +77,81 @@ openssl x509 -in nas.pem -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':'
 
 EAP-TLS 的 `Access-Accept` 携带策略指定的 VLAN（1–4094）和不透明的 `Class`。请让 NAS 在每次计费请求中原样回传该标识。匹配的 Start 会将授权与 NAS 和 `Acct-Session-Id` 绑定。Interim-Update 可追加地址和前缀，匹配的 Stop 会结束会话。即使没有匹配的授权，计费观测提交后也可收到 `Accounting-Response`。详见 [M2 验证说明](../m2.md)。VLAN 实际执行效果和终端连通性尚未经过实机验证。
 
+## 登记和续期设备证书
+
+先启用 `[eap_tls]`，[创建实验操作员](../m3.md#provision-a-lab-operator)，并[预置设备及其策略](../enrollment.md#provision-a-test-device)。加入下列可选配置后重启。使用 EAP 已信任的专用临时 P-256 签发 CA 及其匹配的未加密 PEM 私钥。禁止使用生产根密钥。只在隔离的引导网络上绑定需要的地址族。检查 `ready.enrollment`。省略本配置段即可关闭 HTTPS 登记服务。
+
+```toml
+[enrollment]
+bind = ["127.0.0.1:18443", "[::1]:18443"]
+cert_file = "https.pem"
+key_file = "https.key"
+issuer_file = "ca.pem"
+issuer_key_file = "ca.key"
+post_quantum = "preferred"
+```
+
+在终端的私有目录生成新请求，私钥始终留在终端。每次生成密钥都使用新文件名。执行下列示例前关闭 shell 命令跟踪，遇到错误立即停止。
+
+```sh
+umask 077
+mkdir -p data
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+  -keyout data/device.key -subj /CN=lab -outform DER -out data/device.csr
+openssl dgst -sha256 data/device.csr
+```
+
+管理员主机只接收 CSR，通过可信渠道与设备所有人核对摘要。将 `lab-a` 换成准确的设备 ID。邀请有效期为 1–3600 秒。按示例重定向输入和输出，仅将邀请文件通过私密渠道交给终端。
+
+```sh
+umask 077
+digest="$(openssl dgst -sha256 -r data/device.csr | cut -d' ' -f1)"
+target/debug/radix-server invite-device --database radix.db --device lab-a \
+  --csr-sha256 "$digest" --ttl-secs 600 < data/operator.token > data/invite.token
+```
+
+在终端使用实际服务名和可信的 HTTPS CA。示例中 `radix.test` 解析到实验监听地址，并与服务器证书匹配。`ca.pem` 是设备签发 CA 的证书。操作员令牌和邀请令牌均不得出现在命令参数和日志中。
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/invite.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/device.csr --output data/device.der \
+    https://radix.test:18443/v1/enroll
+openssl x509 -inform DER -in data/device.der -out data/device.pem
+openssl verify -purpose sslclient -CAfile ca.pem data/device.pem
+```
+
+续期时保留当前凭据。重复前面的密钥生成和邀请步骤，改用 `next.key`、`next.csr` 和 `renew.token`。通过双向 TLS 出示当前证书并证明持有对应私钥。
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --cert data/device.pem --key data/device.key \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/next.csr --output data/next.der \
+    https://radix.test:18443/v1/renew
+```
+
+按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
+
+## 撤销单台设备的访问权限
+
+先启动一次服务，初始化或升级 `radix.db`。数据库架构 v6 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
+
+把 `lab-a` 替换为已登记测试设备的准确 ID。执行前请核对 ID，该设备绑定的所有证书都会永久失效。撤权原因可选 `lost`、`compromised` 或 `retired`。通过标准输入重定向传入由 64 个十六进制字符组成的令牌。
+
+```sh
+target/debug/radix-server revoke-device --database radix.db --device lab-a --reason lost < data/operator.token
+```
+
+事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
+
 ## 升级与恢复
 
-`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。即使关闭 TLS，迁移 003 和 004 也会新增 EAP-TLS 授权、传输记录和计费绑定。
+`database` 使用相对路径时，以配置文件所在目录为准。升级前停止写入并制作 SQLite 一致性备份，在配置里登记所有仍需使用的旧 NAS。迁移 002 会把单地址转换为端点。旧地址非法或有歧义时，整个迁移事务回滚，修正后可重试。即使关闭 TLS，迁移 003 和 004 也会新增 EAP-TLS 授权、传输记录和计费绑定。迁移 005 新增本地操作员，迁移 006 新增邀请摘要与包含公开证书的签发回执。请备份并限制这些记录的访问权限。
 
 回退程序时须恢复兼容的数据库快照，并在恢复服务前核对和补齐备份后的全部撤权。禁止用旧程序直接写入新库。
 

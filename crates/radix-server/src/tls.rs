@@ -1,9 +1,12 @@
-//! Mutual TLS for EAP and RadSec. Each exchange gets a fresh rustls connection.
+//! TLS for EAP, RadSec and enrollment. Each exchange gets a fresh rustls connection.
 use rustls::{
     CertificateError, Error, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
-    crypto::aws_lc_rs::{default_provider, kx_group},
+    crypto::{
+        CryptoProvider,
+        aws_lc_rs::{default_provider, kx_group},
+    },
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
-    server::{NoServerSessionStorage, WebPkiClientVerifier},
+    server::{NoServerSessionStorage, WebPkiClientVerifier, danger::ClientCertVerifier},
     version::{TLS12, TLS13},
 };
 use sha2::{Digest, Sha256};
@@ -20,15 +23,25 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Service {
+    RadSec,
+    Eap,
+    Enrollment,
+}
+
+#[derive(Clone)]
 pub(crate) struct Server {
     config: Arc<ServerConfig>,
-    issuer: Arc<Issuer>,
+    issuers: Arc<[Issuer]>,
+    validity: Window,
 }
 
 struct Issuer {
     ca: CertificateDer<'static>,
     id: String,
     validity: Window,
+    verifier: Arc<dyn ClientCertVerifier>,
 }
 
 pub(crate) struct Peer {
@@ -40,7 +53,7 @@ pub(crate) struct Peer {
 
 pub(crate) struct Session {
     conn: ServerConnection,
-    issuer: Arc<Issuer>,
+    server: Server,
     validity: Option<Window>,
     success_sent: bool,
 }
@@ -95,14 +108,14 @@ impl Window {
     }
 }
 
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_file_iter(path)
         .map_err(|_| "tls_certificate_file")?
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| "tls_certificate_pem")
 }
 
-fn parse(der: &CertificateDer<'_>) -> Result<TbsCertificate> {
+pub(crate) fn parse(der: &CertificateDer<'_>) -> Result<TbsCertificate> {
     Certificate::from_der(der)
         .map(|c| c.tbs_certificate)
         .map_err(|_| "reject_invalid_certificate")
@@ -132,30 +145,24 @@ fn check_leaf(cert: &TbsCertificate, client: bool) -> Result<()> {
     Ok(())
 }
 
-impl Server {
-    pub(crate) fn config(&self) -> Arc<ServerConfig> {
-        self.config.clone()
+// The handshake trusts the full set. Keep a single-anchor verifier for each
+// issuer so credentials with identical issuer names and serials stay distinct.
+fn load_issuers(
+    path: &Path,
+    service: Service,
+    provider: &Arc<CryptoProvider>,
+) -> Result<(Vec<Issuer>, RootCertStore)> {
+    let cas = certificates(path)?;
+    if service == Service::RadSec && cas.len() != 1 {
+        return Err("tls_single_ca_required");
     }
-
-    pub(crate) fn validity(&self) -> Window {
-        self.issuer.validity
+    if !(1..=8).contains(&cas.len()) {
+        return Err("tls_invalid_ca_count");
     }
-
-    pub fn load(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
-        let mut provider = default_provider();
-        // Pin the allowlist so provider default changes cannot broaden the policy.
-        let mut groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
-        match mode {
-            "preferred" => groups.insert(0, kx_group::X25519MLKEM768),
-            "disabled" => {}
-            "required" => groups = vec![kx_group::X25519MLKEM768],
-            _ => return Err("tls_invalid_mode"),
-        }
-        provider.kx_groups = groups;
-        let provider = Arc::new(provider);
-        let [ca]: [_; 1] = certificates(ca)?
-            .try_into()
-            .map_err(|_| "tls_single_ca_required")?;
+    let mut issuers = Vec::new();
+    let mut roots = RootCertStore::empty();
+    let mut keys = Vec::new();
+    for ca in cas {
         let anchor = parse(&ca).map_err(|_| "tls_ca_invalid")?;
         if !anchor
             .get::<BasicConstraints>()
@@ -168,21 +175,97 @@ impl Server {
         {
             return Err("tls_ca_invalid");
         }
+        let validity = Window::from_cert(&anchor);
+        let key = anchor.subject_public_key_info.subject_public_key;
+        if keys.contains(&key) {
+            return Err("tls_duplicate_ca_key");
+        }
+        keys.push(key);
+        let mut single = RootCertStore::empty();
+        single.add(ca.clone()).map_err(|_| "tls_ca_invalid")?;
+        roots.roots.extend_from_slice(&single.roots);
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(single), provider.clone())
+                .build()
+                .map_err(|_| "tls_verifier")?;
+        issuers.push(Issuer {
+            id: format!("{:x}", Sha256::digest(&ca)),
+            ca,
+            validity,
+            verifier,
+        });
+    }
+    if !issuers.iter().any(|i| i.validity.check().is_ok()) {
+        return Err("tls_certificate_validity");
+    }
+    Ok((issuers, roots))
+}
+
+impl Server {
+    pub(crate) fn config(&self) -> Arc<ServerConfig> {
+        self.config.clone()
+    }
+
+    pub(crate) fn validity(&self) -> Window {
+        self.validity
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.validity.check()
+    }
+
+    pub(crate) fn trusts(&self, issuer_id: &str) -> bool {
+        self.issuers
+            .iter()
+            .any(|i| i.id == issuer_id && i.validity.check().is_ok())
+    }
+
+    pub fn load(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
+        Self::build(ca, cert, key, mode, Service::RadSec)
+    }
+
+    pub(crate) fn eap(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
+        Self::build(ca, cert, key, mode, Service::Eap)
+    }
+
+    pub(crate) fn enrollment(ca: &Path, cert: &Path, key: &Path, mode: &str) -> Result<Self> {
+        Self::build(ca, cert, key, mode, Service::Enrollment)
+    }
+
+    fn build(ca: &Path, cert: &Path, key: &Path, mode: &str, service: Service) -> Result<Self> {
+        let mut provider = default_provider();
+        // Pin the allowlist so provider default changes cannot broaden the policy.
+        let mut groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+        match mode {
+            "preferred" => groups.insert(0, kx_group::X25519MLKEM768),
+            "disabled" => {}
+            "required" => groups = vec![kx_group::X25519MLKEM768],
+            _ => return Err("tls_invalid_mode"),
+        }
+        provider.kx_groups = groups;
+        let provider = Arc::new(provider);
+        let (issuers, roots) = load_issuers(ca, service, &provider)?;
         let chain = certificates(cert)?;
         let leaf = parse(chain.first().ok_or("tls_server_certificate_missing")?)
             .map_err(|_| "tls_server_certificate_invalid")?;
         check_leaf(&leaf, false).map_err(|_| "tls_server_certificate_purpose")?;
-        let validity = Window::from_cert(&anchor)
-            .intersect(Window::from_cert(&leaf))
+        let mut validity = Window::from_cert(&leaf)
             .with_chain(&chain[1..])
             .map_err(|_| "tls_server_certificate_invalid")?;
+        // RadSec pins one root for the full connection. Device authentication
+        // and renewal bind each peer to its own root after the handshake.
+        if service == Service::RadSec {
+            validity = validity.intersect(issuers[0].validity);
+        }
         validity.check().map_err(|_| "tls_certificate_validity")?;
-        let mut roots = RootCertStore::empty();
-        roots.add(ca.clone()).map_err(|_| "tls_ca_invalid")?;
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|_| "tls_verifier")?;
+        let mut builder =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+        if service == Service::Enrollment {
+            // The initial enrollment request authenticates with an invitation.
+            // The renewal handler also requires a verified client identity.
+            builder = builder.allow_unauthenticated();
+        }
+        let verifier = builder.build().map_err(|_| "tls_verifier")?;
         let versions: &[_] = if mode == "required" {
             &[&TLS13]
         } else {
@@ -199,18 +282,56 @@ impl Server {
         config.send_tls13_tickets = 0;
         config.require_ems = true;
 
-        let id = format!("{:x}", Sha256::digest(&ca));
         Ok(Self {
             config: Arc::new(config),
-            issuer: Arc::new(Issuer { ca, id, validity }),
+            issuers: issuers.into(),
+            validity,
         })
     }
 
+    /// Only call after rustls has verified CertificateVerify on this connection.
+    pub(crate) fn client(&self, chain: &[CertificateDer<'_>]) -> Result<Peer> {
+        self.resolve(chain).map(|(peer, _)| peer)
+    }
+
+    fn resolve(&self, chain: &[CertificateDer<'_>]) -> Result<(Peer, Window)> {
+        let (leaf, root) = match chain {
+            [leaf] => (leaf, None),
+            [leaf, root] => (leaf, Some(root)),
+            _ => return Err("reject_untrusted"),
+        };
+        let cert = parse(leaf)?;
+        check_leaf(&cert, true)?;
+        let validity = self.validity.intersect(Window::from_cert(&cert));
+        validity.check()?;
+
+        // Verify the leaf directly, excluding any supplied chain. An appended
+        // root may confirm the unique signer, but can never select one.
+        let now = UnixTime::now();
+        let mut signers = self
+            .issuers
+            .iter()
+            .filter(|issuer| issuer.verifier.verify_client_cert(leaf, &[], now).is_ok());
+        let issuer = signers.next().ok_or("reject_untrusted")?;
+        if signers.next().is_some() || root.is_some_and(|r| *r != issuer.ca) {
+            return Err("reject_untrusted");
+        }
+        let validity = validity.intersect(issuer.validity);
+        validity.check()?;
+        let peer = Peer {
+            issuer_id: issuer.id.clone(),
+            serial: serial(cert.serial_number.as_bytes())?,
+            fingerprint: Sha256::digest(leaf).into(),
+            not_after: validity.end,
+        };
+        Ok((peer, validity))
+    }
+
     pub fn start(&self) -> Result<Session> {
-        self.issuer.validity.check()?;
+        self.check()?;
         Ok(Session {
             conn: ServerConnection::new(self.config.clone()).map_err(|_| "reject_tls_failed")?,
-            issuer: self.issuer.clone(),
+            server: self.clone(),
             validity: None,
             success_sent: false,
         })
@@ -304,25 +425,13 @@ impl Session {
         if !self.ready() {
             return Err("reject_tls_state");
         }
-        // Rustls has verified the path and CertificateVerify. A direct client may
-        // append the configured root, but no intermediate can share its issuer ID.
-        let leaf = match self.conn.peer_certificates() {
-            Some([leaf]) => leaf,
-            Some([leaf, root]) if *root == self.issuer.ca => leaf,
-            _ => return Err("reject_untrusted"),
-        };
-        let cert = parse(leaf)?;
-        check_leaf(&cert, true)?;
-        let validity = self.issuer.validity.intersect(Window::from_cert(&cert));
-        validity.check()?;
-        let serial = serial(cert.serial_number.as_bytes())?;
+        let chain = self
+            .conn
+            .peer_certificates()
+            .ok_or("reject_missing_certificate")?;
+        let (peer, validity) = self.server.resolve(chain)?;
         self.validity = Some(validity);
-        Ok(Peer {
-            issuer_id: self.issuer.id.clone(),
-            serial,
-            fingerprint: Sha256::digest(leaf).into(),
-            not_after: validity.end,
-        })
+        Ok(peer)
     }
 
     pub fn valid_now(&self) -> bool {

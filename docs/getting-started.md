@@ -67,3 +67,25 @@ python3 tests/radsec.py target/debug/radix-server
 The UDP lab checks VLANs 10 and 20, address rotation, late reports and recovery after a failed write. In the RadSec lab, A is the pinned NAS and B is the enrolled device. A must fail device authentication. The lab checks server verification and accounting over the same TLS connection.
 
 For RadSec hybrid offers, use Python linked to OpenSSL 3.5 or later and add `--require-hybrid` to the last command. Older versions report a gap by default. See [M2 verification](m2.md) for evidence limits. RouterOS enforcement and endpoint traffic still require a hardware trial.
+
+## Test local revocation
+
+Reuse the Linux dependencies and both loopback families above. The test uses UDP ports 18120–18121 and TCP port 18208 and creates temporary operators and devices in isolated databases.
+
+```sh
+python3 tests/m3.py target/debug/radix-server
+```
+
+The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
+
+## Test enrollment and rotation
+
+Use the same lab dependencies. Leave TCP port 18443 and UDP ports 18120–18121 free, along with TCP port 18208 for RadSec. The tests create disposable signing keys, invitations and device keys. Do not use production credentials.
+
+```sh
+cargo build --locked --bin radix-server
+python3 tests/enrollment.py target/debug/radix-server
+python3 tests/m3.py target/debug/radix-server
+```
+
+Check for `Enrollment, renewal, rollback, retry and revocation passed` on all three stacks, then `Equal serials, issuer retirement, trust rollback and final ACK revocation passed`. Add `--require-hybrid` to the enrollment command with Python linked to OpenSSL 3.5 or later. See [deployment](deployment.md#enroll-and-renew-a-device) and [evidence limits](enrollment.md#evidence-and-gaps).

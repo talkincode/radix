@@ -1,0 +1,155 @@
+//! Local, single-device administration. No NAS credentials or listeners are needed.
+use crate::config::hex32;
+use radix_store::{EnrollmentError, RevocationReason, RevokeError, Store};
+use serde_json::json;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+use zeroize::Zeroizing;
+
+pub const INVITE: &str =
+    "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS";
+pub const REVOKE: &str =
+    "revoke-device --database PATH --device ID --reason lost|compromised|retired";
+
+fn read_token(input: impl Read) -> Option<Zeroizing<[u8; 32]>> {
+    // Accept one hex token, with optional LF or CRLF. Bound memory even
+    // when the redirected input contains more than one line.
+    let mut raw = Zeroizing::new(Vec::with_capacity(67));
+    input.take(67).read_to_end(&mut raw).ok()?;
+    let bytes = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(&raw);
+    hex32(bytes).map(Zeroizing::new)
+}
+
+enum Operation {
+    Revoke(RevocationReason),
+    Invite { csr_hash: [u8; 32], ttl: u32 },
+}
+
+fn execute(database: &Path, device: &str, operation: Operation) -> Result<(), &'static str> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err("provide the operator token through redirected standard input");
+    }
+    let token = read_token(stdin.lock()).ok_or("invalid operator token format")?;
+    let mut store = Store::open_existing(database).map_err(|_| "current database unavailable")?;
+    let reason = match operation {
+        Operation::Invite { csr_hash, ttl } => {
+            let mut out = io::stdout().lock();
+            if out.is_terminal() {
+                return Err("redirect the invitation to a private file");
+            }
+            let mut invite = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *invite).map_err(|_| "entropy unavailable")?;
+            store
+                .invite(&token, device, &csr_hash, &invite, ttl)
+                .map_err(|error| match error {
+                    EnrollmentError::Forbidden => "permission denied",
+                    EnrollmentError::Storage => "cannot commit invitation",
+                })?;
+            let mut line = Zeroizing::new(Vec::with_capacity(65));
+            for byte in invite.iter() {
+                write!(&mut *line, "{byte:02x}").expect("writing to memory");
+            }
+            line.push(b'\n');
+            return out
+                .write_all(&line)
+                .and_then(|_| out.flush())
+                .map_err(|_| "invitation committed but output failed");
+        }
+        Operation::Revoke(reason) => reason,
+    };
+    let result = store
+        .revoke_device(&token, device, reason)
+        .map_err(|e| match e {
+            RevokeError::Forbidden => "permission denied",
+            RevokeError::NotFound => "device not found",
+            RevokeError::Storage => "cannot commit revocation",
+        })?;
+    println!(
+        "{}",
+        json!({
+            "changed": result.changed,
+            "revoked_certificates": result.revoked_certificates,
+            "enforcement": "unknown"
+        })
+    );
+    Ok(())
+}
+
+pub fn run(invite: bool, args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {}", if invite { INVITE } else { REVOKE });
+        ExitCode::from(2)
+    };
+    let [database, path, device, id, rest @ ..] = args else {
+        return usage();
+    };
+    if database != "--database" || device != "--device" || path.is_empty() {
+        return usage();
+    }
+    let Some(id) = id
+        .to_str()
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+    else {
+        return usage();
+    };
+    let action = match rest {
+        [reason, value] if !invite && reason == "--reason" => {
+            Operation::Revoke(match value.to_str() {
+                Some("lost") => RevocationReason::Lost,
+                Some("compromised") => RevocationReason::Compromised,
+                Some("retired") => RevocationReason::Retired,
+                _ => return usage(),
+            })
+        }
+        [digest, value, seconds, ttl]
+            if invite && digest == "--csr-sha256" && seconds == "--ttl-secs" =>
+        {
+            let Some(csr_hash) = hex32(value.as_encoded_bytes()) else {
+                return usage();
+            };
+            let Some(ttl @ 1..=3600) = ttl.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                return usage();
+            };
+            Operation::Invite { csr_hash, ttl }
+        }
+        _ => return usage(),
+    };
+    match execute(Path::new(path), id, action) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            let name = if invite { "invitation" } else { "revocation" };
+            eprintln!("{name} failed: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_framing_is_exact() {
+        for ending in ["", "\n", "\r\n"] {
+            let input = format!("{}{ending}", "Af".repeat(32));
+            assert_eq!(*read_token(input.as_bytes()).unwrap(), [0xaf; 32]);
+        }
+        for input in [
+            "ab".repeat(31),
+            "zz".repeat(32),
+            "00".repeat(33),
+            format!("{}\n\n", "00".repeat(32)),
+            format!("{}\nX", "00".repeat(32)),
+        ] {
+            assert!(read_token(input.as_bytes()).is_none());
+        }
+    }
+}

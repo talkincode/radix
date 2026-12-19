@@ -12,6 +12,8 @@
 - Verify packet integrity, replay a cached response on retransmission and inspect redacted decisions in SQLite.
 - [Test certificate authentication](docs/getting-started.md#test-eap-tls) with TLS 1.2, TLS 1.3 and optional hybrid key exchange. Compare two clients sharing an anonymous outer identity.
 - Return a policy VLAN and an opaque grant reference in `Class`. Follow the session through accounting Start, Interim-Update and Stop when the NAS echoes that reference.
+- [Enroll and renew a device](docs/deployment.md#enroll-and-renew-a-device) using an administrator-approved signing request over HTTPS. Test a replacement issuer while the previous CA is still trusted.
+- [Revoke one device locally](docs/deployment.md#revoke-one-device). Radix denies new authentication with its certificates, including after restart. Existing NAS sessions may stay connected.
 
 ## Try it locally
 
@@ -34,6 +36,8 @@ The self-check runs offline after the build. To start a loopback server or test 
 | Review trust boundaries and identity | [Architecture](docs/architecture.md) · [IPv6 and dual stack](docs/ipv6.md) |
 | Check EAP-TLS behavior and limits | [M1 verification](docs/m1.md) · [Post-quantum migration](docs/post-quantum.md) |
 | Test RadSec, VLAN assignment and accounting | [M2 verification](docs/m2.md) |
+| Test HTTPS issuance and rotate client CAs | [M3 enrollment](docs/enrollment.md) |
+| Verify revocation, permissions and recovery | [M3 local revocation](docs/m3.md) |
 | Plan a hardware trial | [RouterOS pilot](docs/routeros.md) · [Acceptance criteria](docs/roadmap.md#acceptance-scenarios) |
 | Contribute or report a concern | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) |
 

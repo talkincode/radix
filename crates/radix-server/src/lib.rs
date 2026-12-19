@@ -1,7 +1,10 @@
 //! Shared application entry point. Certificate authentication requires explicit configuration.
+mod admin;
 mod config;
 mod eap;
+mod enrollment;
 mod fragments;
+mod issuer;
 mod radsec;
 mod service;
 mod tls;
@@ -48,11 +51,18 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     }
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
+    if let Some(command @ ("revoke-device" | "invite-device")) =
+        flag.as_deref().and_then(|v| v.to_str())
+    {
+        return admin::run(command == "invite-device", &args.collect::<Vec<_>>());
+    }
     match (flag.as_deref().and_then(|v| v.to_str()), args.next()) {
         (Some("--version" | "-V"), None) => println!("{name} {package_version} (core {VERSION})"),
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: {name} --version | --self-check | --config PATH\nWithout [eap_tls], all verified authentication requests are rejected."
+                "Usage: {name} --version | --self-check | --config PATH\n       {name} {}\n       {name} {}\nRead the local operator token from redirected stdin. Redirect invitations to a private file.\nWithout [eap_tls], all verified authentication requests are rejected.",
+                admin::REVOKE,
+                admin::INVITE
             )
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
@@ -71,7 +81,11 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
             );
         }
         _ => {
-            eprintln!("Usage: {name} --version | --self-check | --config PATH | --help");
+            eprintln!(
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {}",
+                admin::REVOKE,
+                admin::INVITE
+            );
             return ExitCode::from(2);
         }
     }

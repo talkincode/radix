@@ -165,7 +165,7 @@ impl Exchange {
 impl Engine {
     pub fn new(opts: &EapConfig) -> Result<Self> {
         Ok(Self {
-            server: tls::Server::load(
+            server: tls::Server::eap(
                 &opts.ca_file,
                 &opts.cert_file,
                 &opts.key_file,

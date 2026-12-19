@@ -12,6 +12,8 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 校验报文完整性，重传时复用响应，在 SQLite 里查看脱敏决策记录。
 - 用两台外层匿名身份相同的客户端[验证证书认证](docs/zh-CN/getting-started.md#验证-eap-tls)，覆盖 TLS 1.2、TLS 1.3 和可选的混合密钥交换。
 - 按策略返回 VLAN，并在 `Class` 中携带不透明的授权标识。NAS 原样回传该标识时，可通过计费报文 Start、Interim-Update 和 Stop 跟踪会话。
+- 使用管理员批准的签名请求，通过 HTTPS [登记和续期设备证书](docs/zh-CN/deployment.md#登记和续期设备证书)。保留对旧 CA 的信任时，可先验证新 CA 签发的凭据。
+- [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。
 
@@ -31,6 +33,8 @@ cargo run --locked --bin radix-server -- --self-check
 - [系统架构](docs/architecture.md) · [IPv6 与双栈](docs/ipv6.md) · [RouterOS 试点](docs/routeros.md)
 - [M1 验证与限制](docs/m1.md) · [后量子迁移计划](docs/post-quantum.md)
 - [M2 验证：RadSec、VLAN 分配与计费](docs/m2.md)
+- [M3 证书登记、续期与 CA 轮换](docs/enrollment.md)
+- [M3 本地撤权、权限检查与故障恢复](docs/m3.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ## 协议规范与 RouterOS 手册

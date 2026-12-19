@@ -2,6 +2,8 @@
 
 Radix is an experimental build for isolated labs. There is no production release. EAP-TLS can return a signed acceptance when explicitly configured. Keep the RADIUS/UDP hop isolated. Review [certificate authentication](docs/m1.md) and [deployment limits](docs/deployment.md).
 
+Protect the [local operator token](docs/m3.md#provision-a-lab-operator) and SQLite files with OS permissions. The local CLI assumes a trusted host and database. Direct database writers can change operator permissions. [Enrollment](docs/enrollment.md) loads a dedicated online signing key. Restrict its use to disposable lab credentials. Protect invitation files, approve CSR digests through an independent channel and never share a production root key.
+
 ## Report privately
 
 Check the [repository security page](https://github.com/talkincode/radix/security) for a private reporting option. If one is unavailable, ask for a private contact in a general issue without disclosing the vulnerability. Wait for a private channel before sharing details.

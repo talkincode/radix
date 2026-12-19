@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import select
+import signal
 import sqlite3
 import ssl
 import subprocess
@@ -52,7 +53,7 @@ def fixtures(root):
                                     "subjectAltName=DNS:radix.test\n")
     (root / "client.ext").write_text(common + "extendedKeyUsage=clientAuth\n")
     for name, serial in [("server", 10), ("a", SERIAL_A), ("b", 2),
-                         ("mismatch", SERIAL_A), ("untrusted", 3)]:
+                         ("mismatch", SERIAL_A), ("untrusted", SERIAL_A)]:
         issuer = "other" if name == "untrusted" else "ca"
         request(name, name, "-out", "leaf.csr")
         openssl("x509", "-req", "-in", "leaf.csr", "-CA", f"{issuer}.pem",
@@ -101,7 +102,7 @@ def enroll(root, db, name="a", vlan=10):
 
 @contextmanager
 def server(binary, root, ips, mode="preferred", port=PORT, fragment_size=900, timeout_secs=30,
-           separate_nas=False):
+           separate_nas=False, crash=False, ca_file="ca.pem"):
     """Run Radix against the same database on each restart within this lab."""
     global _pipe
     pipe_mode = os.getenv("RADIX_TEST_PIPE") == "1"
@@ -126,7 +127,7 @@ enabled = true
 endpoints = {json.dumps([V4] if separate_nas else ips)}
 secret_env = "RADIX_TEST_SECRET"
 {extra}[eap_tls]
-ca_file = "ca.pem"
+ca_file = "{ca_file}"
 cert_file = "server.pem"
 key_file = "server.key"
 post_quantum = "{mode}"
@@ -149,16 +150,23 @@ timeout_secs = {timeout_secs}
             time.sleep(0.02)
         with closing(sqlite3.connect(root / "test.db")) as db:
             db.execute("PRAGMA foreign_keys=ON")
-            assert db.execute("PRAGMA user_version").fetchone() == (4,)
+            assert db.execute("PRAGMA user_version").fetchone() == (6,)
             yield db
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        if pipe_mode:
-            proc.stdin.close()
+        if crash:
+            # Kill only this test's child, after the inspection connection is
+            # closed. The next process must recover the committed WAL itself.
+            proc.kill()
+            assert proc.wait(timeout=5) == -signal.SIGKILL
         else:
-            proc.terminate()
-        assert proc.wait(timeout=5) == 0
+            if pipe_mode:
+                proc.stdin.close()
+            else:
+                proc.terminate()
+            assert proc.wait(timeout=5) == 0
         logs = log.read_bytes()
-        assert b'"stopped"' in logs and KEY not in logs and b"PRIVATE KEY" not in logs
+        assert (b'"stopped"' in logs) == (not crash)
+        assert KEY not in logs and b"PRIVATE KEY" not in logs
     finally:
         if proc.poll() is None:
             proc.kill()

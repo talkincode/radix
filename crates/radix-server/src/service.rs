@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     eap::{Engine, Replay},
-    radsec,
+    enrollment, radsec,
 };
 use hmac::{Hmac, Mac};
 use radix_radius::{Code, verify_request};
@@ -96,6 +96,10 @@ impl Handler {
         wire: &[u8],
     ) -> Option<(i64, Vec<u8>)> {
         self.process(listener, expected, peer, wire, None)
+    }
+
+    pub(crate) fn enroll(&mut self, job: enrollment::Job) {
+        job.process(&mut self.db);
     }
 
     pub(crate) fn frame(&mut self, frame: radsec::Frame) {
@@ -334,11 +338,36 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(sock.into())
 }
 
-async fn accept_radsec(
+#[derive(Clone)]
+enum TcpService {
+    RadSec(Arc<radsec::Transport>, mpsc::Sender<radsec::Frame>),
+    Enrollment(Arc<enrollment::Transport>, mpsc::Sender<enrollment::Job>),
+}
+
+fn start_listeners(
+    listeners: &mut JoinSet<std::io::Result<()>>,
+    addresses: &[SocketAddr],
+    service: TcpService,
+    limit: usize,
+) -> Result<(), &'static str> {
+    let slots = Arc::new(Semaphore::new(limit));
+    for &addr in addresses {
+        let listener = listen(addr).map_err(|err| {
+            eprintln!(
+                "{}",
+                json!({"event":"bind_failed","listener":addr,"error":err.kind().to_string()})
+            );
+            "required listener unavailable"
+        })?;
+        listeners.spawn(accept_tcp(listener, service.clone(), slots.clone()));
+    }
+    Ok(())
+}
+
+async fn accept_tcp(
     listener: TcpListener,
-    transport: Arc<radsec::Transport>,
+    service: TcpService,
     slots: Arc<Semaphore>,
-    tx: mpsc::Sender<radsec::Frame>,
 ) -> std::io::Result<()> {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -358,12 +387,19 @@ async fn accept_radsec(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let transport = transport.clone();
-        let tx = tx.clone();
+        let service = service.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(reason) = transport.serve(stream, peer, tx).await {
-                eprintln!("{}", json!({"event":"radsec_closed","reason":reason}));
+            let (event, result) = match service {
+                TcpService::RadSec(transport, tx) => {
+                    ("radsec_closed", transport.serve(stream, peer, tx).await)
+                }
+                TcpService::Enrollment(transport, tx) => {
+                    ("enrollment_closed", transport.serve(stream, peer, tx).await)
+                }
+            };
+            if let Err(reason) = result {
+                eprintln!("{}", json!({"event":event,"reason":reason}));
             }
         });
     }
@@ -409,28 +445,26 @@ async fn serve(config: Config) -> Result<(), &'static str> {
     let mut listeners = JoinSet::new();
     let (tx, mut frames) = mpsc::channel(64);
     if let Some(transport) = radsec_transport(&config)? {
-        let transport = Arc::new(transport);
-        let slots = Arc::new(Semaphore::new(64));
-        for &addr in &config.radsec.as_ref().unwrap().bind {
-            let listener = listen(addr).map_err(|err| {
-                eprintln!(
-                    "{}",
-                    json!({"event":"bind_failed","listener":addr,"error":err.kind().to_string()})
-                );
-                "required listener unavailable"
-            })?;
-            listeners.spawn(accept_radsec(
-                listener,
-                transport.clone(),
-                slots.clone(),
-                tx.clone(),
-            ));
-        }
+        start_listeners(
+            &mut listeners,
+            &config.radsec.as_ref().unwrap().bind,
+            TcpService::RadSec(Arc::new(transport), tx),
+            64,
+        )?;
+    }
+    let (requests, mut jobs) = mpsc::channel(16);
+    if let Some(opts) = &config.enrollment {
+        start_listeners(
+            &mut listeners,
+            &opts.bind,
+            TcpService::Enrollment(enrollment::Transport::new(&config)?, requests),
+            16,
+        )?;
     }
     let mut handler = Handler::new(config)?;
     eprintln!(
         "{}",
-        json!({"event":"ready","radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
+        json!({"event":"ready","enrollment":handler.config.enrollment.as_ref().map(|o| &o.bind),"radsec":handler.config.radsec.as_ref().map(|o| &o.bind),"auth":handler.config.auth_bind,"acct":handler.config.acct_bind,"eap_tls":handler.eap.is_some()})
     );
     let mut cursor = 0;
     let mut buf = [0; 65535];
@@ -448,7 +482,8 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         });
         let (i, peer, n) = tokio::select! {
             _=&mut shutdown=>break,
-            _=listeners.join_next(), if !listeners.is_empty()=>return Err("RadSec listener failed"),
+            _=listeners.join_next(), if !listeners.is_empty()=>return Err("TCP listener failed"),
+            Some(job)=jobs.recv()=>{handler.enroll(job);continue;},
             Some(frame)=frames.recv()=>{handler.frame(frame);continue;},
             result=next=>result.map_err(|_|"UDP receive failed")?,
         };

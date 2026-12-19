@@ -18,11 +18,11 @@ fragment_size = 900
 timeout_secs = 30
 ```
 
-Supply a single PEM client CA, the server certificate chain and its matching unencrypted PEM key. Require explicit `serverAuth` and `clientAuth` purposes on their respective leaf certificates. Configure clients to verify the server name and CA. Only directly issued client certificates are supported. Revocation checks use the local database. No OCSP stapling, CRL distribution, resumption or automated enrollment is available.
+Supply a PEM bundle of 1–8 direct client CAs with distinct keys, the server certificate chain and its matching unencrypted PEM key. Require explicit `serverAuth` and `clientAuth` purposes on their respective leaf certificates. Configure clients to verify the server name and CA. Only directly issued client certificates are supported. Revocation checks use the local database. No OCSP stapling, CRL distribution, or session resumption is available.
 
 The last three values show defaults. [Key exchange modes](post-quantum.md#key-exchange-policy) are `preferred`, `required` and `disabled`. The fragment data limit is 256–1200 bytes. The exchange lifetime is 1–300 seconds. Check `ready.eap_tls` in the startup event. Invalid settings prevent readiness.
 
-Authorization requires a registered certificate fingerprint and device policy. See [synthetic enrollment](../tests/m1_lab.py) for the fixture format. To disable new admissions, remove `[eap_tls]` and restart. This does not disconnect live devices.
+Authorization requires a registered certificate fingerprint and device policy. See [synthetic enrollment](../tests/m1_lab.py) for the fixture format. To disable new admissions, remove `[enrollment]` and `[eap_tls]` and restart. This does not disconnect live devices.
 
 ## Listeners
 
@@ -63,7 +63,7 @@ key_file = "radsec-server.key"
 post_quantum = "preferred"
 ```
 
-Use the same PEM and certificate purpose requirements as above. Configure the NAS to verify the RadSec server name and CA. Set the key exchange mode independently for each TLS layer.
+RadSec requires exactly one NAS CA in PEM format. Use the same leaf certificate purpose requirements as above. Configure the NAS to verify the RadSec server name and CA. Set the key exchange mode independently for each TLS layer.
 
 For each RadSec NAS, add `radsec_fingerprint = "<digest>"` inside its `[[nas]]` table. Replace `<digest>` with the 64 hexadecimal digits printed by this command.
 
@@ -77,9 +77,81 @@ At least one pinned NAS must be enabled. Keep a stable, private `secret_env` val
 
 An EAP-TLS `Access-Accept` includes the policy VLAN (1–4094) and an opaque `Class`. Have the NAS echo that value unchanged on each accounting request. A matching Start binds a grant to the NAS and `Acct-Session-Id`. Interim-Update can add addresses and prefixes, and a matching Stop ends the session. An `Accounting-Response` confirms a committed observation even if no grant matched. See [M2 verification](m2.md). VLAN enforcement and endpoint connectivity remain unverified on hardware.
 
+## Enroll and renew a device
+
+Enable `[eap_tls]` first. [Provision a lab operator](m3.md#provision-a-lab-operator) and [a device with a policy](enrollment.md#provision-a-test-device). Add this optional table and restart. Use a dedicated disposable P-256 issuing CA already in the EAP trust bundle and its matching unencrypted PEM key. Never use a production root key. Bind only the required families on the isolated bootstrap network. Check `ready.enrollment`. Omitting this table disables the HTTPS service.
+
+```toml
+[enrollment]
+bind = ["127.0.0.1:18443", "[::1]:18443"]
+cert_file = "https.pem"
+key_file = "https.key"
+issuer_file = "ca.pem"
+issuer_key_file = "ca.key"
+post_quantum = "preferred"
+```
+
+On the endpoint, generate a fresh request in a private working directory. Keep the key on that device. Use new filenames for each key. Run the shell examples with tracing off and stop on any error.
+
+```sh
+umask 077
+mkdir -p data
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+  -keyout data/device.key -subj /CN=lab -outform DER -out data/device.csr
+openssl dgst -sha256 data/device.csr
+```
+
+On the administrator host, obtain only the CSR and verify its digest with the intended owner through a trusted channel. Replace `lab-a` with the exact device ID. The invitation lifetime must be 1–3600 seconds. Redirect both streams as shown and deliver only the invitation file to the endpoint through a private channel.
+
+```sh
+umask 077
+digest="$(openssl dgst -sha256 -r data/device.csr | cut -d' ' -f1)"
+target/debug/radix-server invite-device --database radix.db --device lab-a \
+  --csr-sha256 "$digest" --ttl-secs 600 < data/operator.token > data/invite.token
+```
+
+On the endpoint, use the actual service name and trusted HTTPS CA. In this example `radix.test` resolves to the lab listener and matches the server certificate. `ca.pem` is the device issuer certificate. Keep both tokens out of command arguments and logs.
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/invite.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/device.csr --output data/device.der \
+    https://radix.test:18443/v1/enroll
+openssl x509 -inform DER -in data/device.der -out data/device.pem
+openssl verify -purpose sslclient -CAfile ca.pem data/device.pem
+```
+
+For renewal, keep the current credential. Repeat the key and invitation steps with `next.key`, `next.csr` and `renew.token`. Present the current certificate and key over mutual TLS.
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
+  curl --fail --silent --show-error --http1.1 --cacert https-ca.pem \
+    --cert data/device.pem --key data/device.key \
+    --header @- --header 'Content-Type: application/pkcs10' \
+    --data-binary @data/next.csr --output data/next.der \
+    https://radix.test:18443/v1/renew
+```
+
+Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS before retiring the old trust. After a lost response, use the same invitation, exact CSR, current credential and issuer before the invitation expires to recover the same certificate. An expired or revoked credential cannot renew. See [failure recovery and issuer rotation](enrollment.md#recovery-and-trust-changes).
+
+## Revoke one device
+
+Start the service once to initialize or upgrade `radix.db`. Schema v6 has no default administrators. [Provision a lab operator](m3.md#provision-a-lab-operator) with the `admin` role and restrict OS access to the database and token. Anyone with direct database write access can change operator roles.
+
+Replace `lab-a` with the exact ID of an enrolled test device. Check the ID before running the command. Revocation permanently invalidates every certificate bound to that device. Choose `lost`, `compromised` or `retired` and supply the 64 hexadecimal token digits through redirected standard input.
+
+```sh
+target/debug/radix-server revoke-device --database radix.db --device lab-a --reason lost < data/operator.token
+```
+
+After commit, Radix disables the device and denies new authentication. The JSON field `revoked_certificates` counts newly revoked certificates. On a retry with no changes, `changed` is `false`. Live enforcement remains `unknown` because the command queues enforcement work without sending a Disconnect request.
+
 ## Upgrade and recover
 
-The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled.
+The `database` path is relative to the configuration file unless absolute. Stop writers and take a consistent SQLite backup before upgrading. Include every required legacy NAS in the new configuration. Migration 002 converts single addresses to endpoints. Invalid or ambiguous legacy addresses roll back the migration. Correct the records and retry. Migrations 003 and 004 add EAP-TLS grants, transport evidence and accounting bindings even if TLS is disabled. Migration 005 adds local operators. Migration 006 adds hashed invitations and issuance receipts containing public certificates. Back up and restrict access to these records.
 
 If reverting the binary, restore a compatible database snapshot and reconcile all later revocations before restoring access. Never point an old writer at the upgraded schema.
 

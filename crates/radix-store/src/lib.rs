@@ -1,17 +1,26 @@
 //! Local SQLite writer. Call from one serialized application worker.
-use rusqlite::{Connection, Result, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Result, Transaction, TransactionBehavior, params,
+};
+use sha2::{Digest, Sha256};
 use std::{net::IpAddr, path::Path, time::Duration};
 
 mod accounting;
 pub use accounting::Accounting;
+mod revocation;
+pub use revocation::{Revocation, RevocationReason, RevokeError};
 mod eap;
 pub use eap::{EapTrace, Identity, PolicySnapshot};
+mod enrollment;
+pub use enrollment::{EnrollmentError, IssuedCertificate};
 
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_eap.sql");
-
 const MIGRATION_004: &str = include_str!("../migrations/004_accounting.sql");
+const MIGRATION_005: &str = include_str!("../migrations/005_local_operators.sql");
+const MIGRATION_006: &str = include_str!("../migrations/006_enrollment.sql");
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Store(Connection);
 
@@ -137,6 +146,25 @@ fn migrate_v3(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_004)
 }
 
+fn migrate_v4(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_005)
+}
+
+fn migrate_v5(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_006)
+}
+
+// Check permissions before resolving a device, under the same lock as the write.
+fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT id FROM local_operators
+         WHERE token_hash=?1 AND role='admin' AND enabled=1",
+        [&Sha256::digest(token)[..]],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 fn migrate_schema(db: &mut Connection, sql: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(sql)?;
@@ -148,16 +176,31 @@ fn migrate_schema(db: &mut Connection, sql: &str) -> Result<()> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        Self::initialize(Connection::open(path)?, true)
+    }
+
+    /// Open an existing, current database without provisioning or upgrading it.
+    /// Local administration never rewrites the running service's NAS snapshot.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::initialize(
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?,
+            false,
+        )
+    }
+
+    fn initialize(mut db: Connection, upgrade: bool) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
         // REPLACE must not bypass the immutable enrollment and revocation triggers.
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !upgrade && version != SCHEMA_VERSION {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         match version {
             0 => db.execute_batch(MIGRATION_001)?,
-            1..=4 => {}
+            1..=SCHEMA_VERSION => {}
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         if version < 2 {
@@ -169,7 +212,18 @@ impl Store {
         if version < 4 {
             migrate_v3(&mut db)?;
         }
-        let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if version < 5 {
+            migrate_v4(&mut db)?;
+        }
+        if version < 6 {
+            migrate_v5(&mut db)?;
+        }
+        let pragma = if upgrade {
+            "PRAGMA journal_mode=WAL"
+        } else {
+            "PRAGMA journal_mode"
+        };
+        let journal: String = db.query_row(pragma, [], |r| r.get(0))?;
         if journal != "wal" || db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, u8>(0))? != 1
         {
             return Err(rusqlite::Error::InvalidQuery);
@@ -180,6 +234,9 @@ impl Store {
         )?;
         db.prepare("SELECT * FROM eap_enrollments LIMIT 0")?;
         db.prepare("SELECT * FROM accounting_bindings LIMIT 0")?;
+        db.prepare("SELECT id,token_hash,role,enabled FROM local_operators LIMIT 0")?;
+        db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
+        db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
         Ok(Self(db))
     }
 

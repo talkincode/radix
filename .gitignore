@@ -8,6 +8,9 @@
 *.db-wal
 *.sqlite*
 *.key
+*.token
+*.csr
+*.der
 *.crt
 *.pem
 *.p12

@@ -47,6 +47,9 @@ int main(int argc, char **argv) {
           SSL_CTX_set1_groups_list(ctx, argv[2]), "version and groups");
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     check(SSL_CTX_load_verify_locations(ctx, "ca.pem", NULL) == 1, "trust anchor");
+    /* The server CA may share its subject with a different device issuer.
+     * Send the direct client leaf without an inferred server trust anchor. */
+    SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
     if (strcmp(argv[3], "-") != 0) {
         check(SSL_CTX_use_certificate_file(ctx, argv[3], SSL_FILETYPE_PEM) == 1 &&
               SSL_CTX_use_PrivateKey_file(ctx, argv[4], SSL_FILETYPE_PEM) == 1 &&

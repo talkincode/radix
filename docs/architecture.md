@@ -8,8 +8,8 @@ The first complete workflow starts with a new device requesting credentials and 
 | --- | --- | --- |
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings and address observations | Background jobs and retention |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state and client validation | Enrollment and management UI |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, invitations and issuance receipts | Background jobs and retention |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance and local administration CLI | Management UI |
 
 ## Address families and identity
 
@@ -19,11 +19,11 @@ Migration 002 converts legacy single-address registrations. See the [IPv6 design
 
 ## TLS and credential lifecycle
 
-M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. M2 applies it to RadSec independently. The NAS certificate pin selects the transport identity. An EAP State cannot cross between UDP and RadSec. Enrollment and administration will select policies separately. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
+M1 applies the [post-quantum migration plan](post-quantum.md) to EAP-TLS. M2 applies it to RadSec independently. The NAS certificate pin selects the transport identity. An EAP State cannot cross between UDP and RadSec. M3 selects the [enrollment HTTPS policy](enrollment.md) separately. Management HTTPS remains planned. Key exchange remains separate from certificate signatures and authorization. A verified issuer ID and serial select an enrollment. An immutable leaf fingerprint must match before a grant can be issued. See [M1 limits](m1.md#what-the-server-checks).
 
 ## Admission flow
 
-M1 implements steps 2–3. M2 adds step 4 and records both TLS layers. Enrollment and hardware evidence remain open.
+M1 implements steps 2–3. M2 adds step 4 and records both TLS layers. M3 implements step 1 for a pre-provisioned lab device. Off-network bootstrap and hardware evidence remain open.
 
 1. **Enroll off the protected network.** Redeem a single-use invitation. Prefer device-held keys and a certificate signing request. Verify the person and device binding on the server. Separate the offline root from the online issuing intermediate CA. Clients verify server name and certificate purpose.
 2. **Validate each exchange.** Check NAS identity, integrity, lengths and EAP state before advancing. Replay a challenge only while its State is current. Recheck grant validity before replaying an acceptance. In-flight duplicates must never advance state twice. Bound fragment storage and expire incomplete exchanges.
@@ -33,7 +33,7 @@ M1 implements steps 2–3. M2 adds step 4 and records both TLS layers. Enrollmen
 
 ## Revocation and failure handling
 
-SQLite uses WAL, foreign keys and FULL synchronization on every writer. Commit revocation, audit and pending enforcement together. The planned service must publish the in-memory authorization version before reporting effective revocation. On publication failure, block affected stale grants and rebuild the snapshot. Restore revocations before accepting requests after a restart.
+SQLite uses WAL, foreign keys and FULL synchronization on every writer. [Local device revocation](m3.md) authorizes the operator, disables one device and commits revocation, audit and pending enforcement together. Current authorization and replay consult SQLite directly. A future in-memory authorization cache must publish the committed version or block affected stale grants while rebuilding. Restore revocations before accepting requests after a restart.
 
 Verify loss of live access separately. Failed enforcement can be retried. Never disconnect users in bulk by username. Use one consistent snapshot per decision. Directory, AI, operations platform and extension failures must never broaden access.
 
@@ -41,11 +41,11 @@ The planned management UI uses Rust server-side rendering, separate enrollment a
 
 ## Builds and compatibility
 
-Use a shared workspace version and toolchain. Public builds have no private dependencies. Downstream binaries call the `radix-server` library, pin a Git commit and verify compatibility. Release tags follow the workspace version as `vX.Y.Z`. Add protocol, PKI and management components when they have runnable use cases.
+Use a shared workspace version and toolchain. Public builds have no private dependencies. Downstream binaries call the `radix-server` library, pin a Git commit and verify compatibility. Schema v6 adds invitation and receipt tables. Downstream callers can use `Store::invite` and `Store::issue` with a trusted signing callback. Existing single-CA EAP configurations remain valid. Enrollment listeners are opt-in. A downstream operator command requires the current schema and never upgrades a database. Release tags follow the workspace version as `vX.Y.Z`. Add protocol, PKI and management components when they have runnable use cases.
 
 The first deployment targets a separate Linux host. For amd64 and arm64, measure compressed and unpacked image sizes, idle memory and peak memory during authentication. Record hardware, versions, time from an empty directory to readiness and time from invitation to authorized access. Keep targets separate from measurements.
 
 ## Interoperability references
 
-- [RFC 5080 §2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) and [RFC 9190 §5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
+- [RFC 5080 `2.2.2](https://www.rfc-editor.org/rfc/rfc5080.html#section-2.2.2) and [RFC 9190 `5.6](https://www.rfc-editor.org/rfc/rfc9190.html#section-5.6)
 - [ToughRADIUS external client tests](https://github.com/talkincode/toughradius/blob/c883d64f537d9e60460ecedfb69cc942aac812e0/test/integration/eap_external_acceptance_test.go#L109-L141) inform scenario selection. Record independent results for Radix.

@@ -1,6 +1,6 @@
 # Post-quantum migration
 
-**EAP-TLS and [RadSec](m2.md#configure-radsec-in-an-isolated-lab) each have a key exchange policy in the public core.** See [configuration](deployment.md#optional-certificate-authentication) and [handler evidence](m1.md#evidence-and-gaps). The default UDP sample has no TLS settings. Track remaining services and issuer rotation in [A12 and A13](roadmap.md#acceptance-scenarios).
+**EAP-TLS, [RadSec](m2.md#configure-radsec-in-an-isolated-lab) and [enrollment HTTPS](enrollment.md) each have a key exchange policy in the public core.** See [configuration](deployment.md#optional-certificate-authentication) and [handler evidence](m1.md#evidence-and-gaps). The default UDP sample has no TLS settings. Track remaining services and issuer rotation in [A12 and A13](roadmap.md#acceptance-scenarios).
 
 ## What each handshake protects
 
@@ -17,7 +17,7 @@ A switch can forward a hybrid EAP-TLS exchange over ordinary RADIUS/UDP. The UDP
 
 Use [rustls with the aws-lc-rs provider](https://docs.rs/rustls/latest/rustls/manual/_04_features/index.html) for the initial implementation. Select groups explicitly and check the provider at startup. The first hybrid group is [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html), combining X25519 with [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final). Use the library's implementation.
 
-Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. Set `post_quantum` separately under `[eap_tls]` and `[radsec]`, then restart. Omitting `[eap_tls]` keeps authentication in rejection-only mode. Omitting `[radsec]` disables TCP listeners.
+Choose a policy independently for each TLS service before processing the handshake. Apply it consistently across address families. Set `post_quantum` separately under `[eap_tls]`, `[radsec]` and `[enrollment]`, then restart. Omitting `[eap_tls]` keeps authentication in rejection-only mode. Omitting `[radsec]` disables the RadSec listeners. Omitting `[enrollment]` disables issuance and renewal. HTTPS enrollment requires EAP-TLS.
 
 | Mode | Peer offers hybrid and classical shares | Classical-only peer |
 | --- | --- | --- |
@@ -44,4 +44,4 @@ For each run record the build, TLS provider version, peer version, service, tran
 - **A08–A11 hardware.** Run IPv4 only, IPv6 only and both forced paths on dual stack. Repeat isolation, address rotation and revocation checks under the selected policies. Record the [RouterOS pilot](routeros.md) separately from software interoperability.
 - **A13 issuer rotation.** Test overlapping trust with equal serials from distinct issuers. Reject an unauthorized rotation. Interrupt renewal, restart and retry without duplicate issuance. Retire the old issuer, verify rejection, then roll back trust and confirm revoked credentials remain denied while an unaffected device still works.
 
-[M1 evidence](m1.md#evidence-and-gaps) covers classical EAP-TLS over UDP and hybrid negotiation through the handler. [M2 evidence](m2.md#evidence-and-gaps) separates RadSec results from the inner handshake. The Linux hybrid job requires X25519MLKEM768 over both UDP-carried EAP-TLS and RadSec on TCP. Other services, role checks, issuer rotation and hardware remain open. Add executable end-to-end tests with each implementation and link the results in the [acceptance matrix](roadmap.md#acceptance-matrix).
+[M1 evidence](m1.md#evidence-and-gaps) covers classical EAP-TLS over UDP and hybrid negotiation through the handler. [M2 evidence](m2.md#evidence-and-gaps) separates RadSec results from the inner handshake. The Linux hybrid job requires X25519MLKEM768 for UDP-carried EAP-TLS, RadSec on TCP and HTTPS enrollment. [M3 pipe tests](enrollment.md#evidence-and-gaps) cover HTTPS negotiation, issuer rotation and trust rollback. Management roles, the remaining services and hardware remain open. Add executable end-to-end tests with each implementation and link the results in the [acceptance matrix](roadmap.md#acceptance-matrix).

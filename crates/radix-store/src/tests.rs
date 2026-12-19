@@ -376,3 +376,101 @@ fn replay_requires_unchanged_policy_and_active_bindings() {
         assert!(store.grant_valid("n", "new").unwrap());
     }
 }
+
+#[test]
+fn operator_upgrade_preserves_revocations_and_requires_explicit_provisioning() {
+    let mut db = setup();
+    migrate_v1(&mut db).unwrap();
+    migrate_v2(&mut db).unwrap();
+    migrate_v3(&mut db).unwrap();
+    db.execute_batch("CREATE TABLE local_operators(legacy TEXT)")
+        .unwrap();
+    assert!(migrate_v4(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    db.execute_batch("DROP TABLE local_operators").unwrap();
+    migrate_v4(&mut db).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM local_operators")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM certificate_revocations r JOIN revocation_outbox o
+                        ON o.cert_id=r.cert_id WHERE r.cert_id='c' AND r.revoked_at=7"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap()
+    );
+    for sql in [
+        "INSERT INTO local_operators VALUES ('viewer',zeroblob(31),'viewer',1)",
+        "INSERT INTO local_operators VALUES ('',zeroblob(32),'admin',1)",
+        "INSERT INTO local_operators VALUES ('other',zeroblob(32),'owner',1)",
+    ] {
+        assert!(db.execute(sql, []).is_err());
+    }
+}
+
+#[test]
+fn local_administration_cannot_upgrade_or_create_the_service_database() {
+    let root = std::env::temp_dir().join(format!("radix-admin-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("lab.db");
+    assert!(Store::open_existing(&path).is_err());
+    assert!(!path.exists());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(MIGRATION_001)
+        .unwrap();
+    assert!(Store::open_existing(&path).is_err());
+    let version = Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    drop(Store::open(&path).unwrap());
+    drop(Store::open_existing(&path).unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_issuance_upgrade_preserves_v5_then_retries() -> Result<()> {
+    let mut db = setup();
+    migrate_v1(&mut db)?;
+    migrate_v2(&mut db)?;
+    migrate_v3(&mut db)?;
+    migrate_v4(&mut db)?;
+    db.execute_batch(
+        "INSERT INTO local_operators VALUES ('viewer',zeroblob(32),'viewer',1);
+         CREATE TABLE certificate_issuances(legacy TEXT);",
+    )?;
+    assert!(migrate_v5(&mut db).is_err());
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        5
+    );
+    assert!(db.prepare("SELECT 1 FROM enrollment_invitations").is_err());
+    db.execute_batch("DROP TABLE certificate_issuances")?;
+    migrate_v5(&mut db)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        6
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM local_operators WHERE id='viewer' AND role='viewer'")?
+            .exists([])?
+    );
+    assert!(db.prepare("SELECT 1 FROM certificate_revocations JOIN revocation_outbox USING(cert_id) WHERE cert_id='c'")?.exists([])?);
+    Ok(())
+}

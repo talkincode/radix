@@ -15,6 +15,19 @@ struct File {
     nas: Vec<Registration>,
     eap_tls: Option<EapConfig>,
     radsec: Option<RadSecConfig>,
+    enrollment: Option<EnrollmentConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentConfig {
+    pub bind: Vec<SocketAddr>,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub issuer_file: PathBuf,
+    pub issuer_key_file: PathBuf,
+    #[serde(default = "preferred")]
+    pub post_quantum: String,
 }
 
 #[derive(Deserialize)]
@@ -52,10 +65,10 @@ fn default_timeout() -> u64 {
     30
 }
 
-fn resolve_tls(
+fn resolve_tls<const N: usize>(
     base: &Path,
     mode: &str,
-    files: [&mut PathBuf; 3],
+    files: [&mut PathBuf; N],
     error: &'static str,
 ) -> Result<(), &'static str> {
     if !matches!(mode, "preferred" | "required" | "disabled") {
@@ -84,17 +97,15 @@ fn validate_binds<'a>(addresses: impl Iterator<Item = &'a SocketAddr>) -> Result
     Ok(())
 }
 
-fn fingerprint(hex: &str) -> Result<[u8; 32], &'static str> {
-    const ERROR: &str = "invalid RadSec fingerprint";
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ERROR);
+pub(crate) fn hex32(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
     }
-    let mut pin = [0; 32];
-    for (i, byte) in pin.iter_mut().enumerate() {
-        let pair = &hex[i * 2..i * 2 + 2];
-        *byte = u8::from_str_radix(pair, 16).map_err(|_| ERROR)?;
+    let mut value = [0; 32];
+    for (out, pair) in value.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
-    Ok(pin)
+    Some(value)
 }
 
 #[derive(Deserialize)]
@@ -114,6 +125,7 @@ pub struct Config {
     pub devices: Vec<Nas>,
     pub eap_tls: Option<EapConfig>,
     pub radsec: Option<RadSecConfig>,
+    pub enrollment: Option<EnrollmentConfig>,
     pub radsec_pins: HashMap<[u8; 32], String>,
     sources: HashMap<IpAddr, usize>,
     secrets: HashMap<String, String>,
@@ -160,7 +172,6 @@ impl Config {
                 return Err("missing RadSec listener");
             }
             // TCP and UDP can occupy the same numeric port independently.
-            validate_binds(opts.bind.iter())?;
             resolve_tls(
                 base,
                 &opts.post_quantum,
@@ -168,6 +179,28 @@ impl Config {
                 "invalid RadSec settings",
             )?;
         }
+        if let Some(opts) = &mut file.enrollment {
+            if opts.bind.is_empty() || file.eap_tls.is_none() {
+                return Err("enrollment requires a listener and EAP-TLS");
+            }
+            resolve_tls(
+                base,
+                &opts.post_quantum,
+                [
+                    &mut opts.cert_file,
+                    &mut opts.key_file,
+                    &mut opts.issuer_file,
+                    &mut opts.issuer_key_file,
+                ],
+                "invalid enrollment settings",
+            )?;
+        }
+        validate_binds(
+            file.radsec
+                .iter()
+                .flat_map(|r| &r.bind)
+                .chain(file.enrollment.iter().flat_map(|e| &e.bind)),
+        )?;
         if let Some(opts) = &mut file.eap_tls {
             if !(256..=1200).contains(&opts.fragment_size)
                 || !(1..=300).contains(&opts.timeout_secs)
@@ -206,7 +239,7 @@ impl Config {
                 if file.radsec.is_none() {
                     return Err("RadSec fingerprint requires RadSec listener");
                 }
-                let pin = fingerprint(&hex)?;
+                let pin = hex32(hex.as_bytes()).ok_or("invalid RadSec fingerprint")?;
                 if !all_pins.insert(pin) {
                     return Err("duplicate RadSec fingerprint");
                 }
@@ -246,6 +279,7 @@ impl Config {
         Ok(Self {
             eap_tls: file.eap_tls,
             radsec: file.radsec,
+            enrollment: file.enrollment,
             radsec_pins,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
@@ -333,6 +367,40 @@ radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
         let legacy = parse(&udp).unwrap();
         assert!(legacy.radsec.is_none() && legacy.radsec_pins.is_empty());
         assert!(legacy.lookup("::1".parse().unwrap()).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn enrollment_needs_eap_trust_and_its_own_tcp_endpoints() {
+        let settings = r#"
+[enrollment]
+bind = ["[::1]:8443", "127.0.0.1:8443"]
+cert_file = "web.pem"
+key_file = "web.key"
+issuer_file = "issuer.pem"
+issuer_key_file = "issuer.key"
+"#;
+        let tls = r#"
+[eap_tls]
+ca_file = "clients.pem"
+cert_file = "eap.pem"
+key_file = "eap.key"
+"#;
+        assert!(parse(&format!("{RADSEC}{settings}")).is_err());
+        let valid = format!("{RADSEC}{tls}{settings}");
+        let options = parse(&valid).unwrap().enrollment.unwrap();
+        assert_eq!(options.post_quantum, "preferred");
+        assert_eq!(options.issuer_file, Path::new("lab/issuer.pem"));
+        assert_eq!(options.issuer_key_file, Path::new("lab/issuer.key"));
+        for invalid in [
+            valid.replace(":8443", ":2083"),
+            valid.replace("[::1]:8443", "127.0.0.1:8443"),
+            valid.replace("127.0.0.1:8443", "0.0.0.0:8443"),
+            valid.replace("issuer.key", ""),
+            valid.replace("issuer.pem", ""),
+            valid.replace("[enrollment]", "[enrollment]\npost_quantum = 'invalid'"),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]
