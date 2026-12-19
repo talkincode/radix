@@ -48,7 +48,7 @@ The [operator RadSec command](m3.md#send-one-radsec-disconnect) uses the pinned 
 
 The [resolver runner](../tests/isolated-resolver.sh) creates separate client and server namespaces connected by a veth pair. Each run has a single address family and no default route. The script isolates resolver files and sockets in a private mount namespace. The unprivileged DNS fixture listens on UDP 53 in the server namespace. [Clients](../tests/resolver.py) call `getaddrinfo` for `radix.test.` with the selected family. The peer expects one A or AAAA query per lookup, including failures.
 
-Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. A08 still requires off-host DNS and routing, a physical NAS and dynamic authorization. A09 and A11 require physical endpoint tests on both families.
+Missing and wrong-family answers must leave issuance and policy state unchanged. With the record restored, clients verify the HTTPS server name, enroll, renew, change a VLAN and roll it back. The two namespaces share a test directory for setup and inspection. The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50497308918/job/155812715050) recorded 19 queries per family, blocked writes during both failures and passed enrollment, renewal and policy rollback on both links. The [A08 field record](field-evidence/a08-ipv6-2026-12-19.md) covers routed DNS, management and enrollment HTTPS, and physical IPv6 UDP Disconnect. Physical IPv6 RadSec and native browser certificate selection on an isolated IPv6-only network remain open. A09 and A11 require physical endpoint tests on both families.
 
 The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
 
@@ -73,6 +73,8 @@ For A10 the runner keeps the original IPv6 address assigned with zero preferred 
 ## Evidence
 
 Follow [A08–A11](roadmap.md#acceptance-scenarios) and the [hardware pilot](routeros.md). Record NAS transport family, application family, service, device, version, redacted grant reference and probe results for each test.
+
+Use the [A08 pilot runbook](a08-pilot.md) for the IPv6-only field procedure, rollback and evidence collection.
 
 In a [wired pilot record](routeros.md#offline-record-checks), `nas_family` describes the NAS link. Enter the two application families independently for each device. Keep unused or unobserved fields null in a single-stack rehearsal. Dual-stack results remain unknown without both sets of required observations. Investigate any reported failure even when the other family is unknown.
 
