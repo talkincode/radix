@@ -169,7 +169,7 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
 
-仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
+仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。若 NAS 返回的授权记录已变，即使本地计费仍指向 A，也要停止操作。不得用迟到的 ACK 确认新的操作。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
 
 [虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
 

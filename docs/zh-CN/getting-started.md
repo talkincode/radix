@@ -78,6 +78,8 @@ python3 tests/m3.py target/debug/radix-server
 python3 tests/enforcement.py target/debug/radix-server
 ```
 
+检查输出是否包含 `Duplicate Disconnect and delayed ACK preserved B after session reuse`。合成 NAS 在 B 的计费 Start 到达前把旧会话号分配给 B。测试再次投递 A 的原请求，并检查迟到的 ACK 无法让另一次操作成功。
+
 第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
