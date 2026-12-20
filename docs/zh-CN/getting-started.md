@@ -200,9 +200,11 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 测试前后另有两次查询超时。每种单栈环境约多用 22 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 控制和重启测试各有两次额外的查询超时。每种单栈环境约多用 26 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
 
 第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。在 `DNS SERVFAIL resolver results` 中分别汇总 UDP 和 TCP 的错误计数，每种传输应各有 9 次失败。两条隔离链路均应输出 `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.`。恢复后待确认的撤权应只提交一次，再次提交返回 HTTP 409。
+
+每种单栈环境的 `DNS NXDOMAIN resolver results` 中，UDP 和 TCP 应各有 9 次 `EAI_NONAME`。在 `DNS short TCP frame resolver results` 中，TCP 重试应累计失败 9 次。对端在发送地址的最后一个字节前关闭连接。预期输出 `NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.`。
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 

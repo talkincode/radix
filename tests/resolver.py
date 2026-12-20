@@ -35,6 +35,7 @@ ROOT = Path("/run/radix-lab")
 SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
 PHASES = ("initial", "renewal", "retry", "retired", "restored")
+RCODES = {"servfail": 2, "nxdomain": 3}
 
 
 def check_link(family, role):
@@ -131,12 +132,12 @@ def read_exact(stream, size):
 
 
 def dns_answer(dns, request, record):
-    dns.record = None if record in ("timeout", "servfail") else int(record) or None
+    dns.record = None if record == "timeout" or record in RCODES else int(record) or None
     reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-    if record == "servfail":
-        # RCODE 2 with the original question and no answers.
+    if record in RCODES:
+        # Keep the question intact and distinguish name errors from empty NOERROR.
         assert reply[6:12] == bytes(6) and reply[12:] == request[12:]
-        return reply[:3] + b"\x02" + reply[4:]
+        return reply[:3] + bytes([RCODES[record]]) + reply[4:]
     return reply
 
 
@@ -163,9 +164,13 @@ def respond(dns, tcp_dns, udp, listener, request, source):
         assert size == len(request)
         repeated = read_exact(stream, size)
         assert repeated[2:] == request[2:]
-        answer = dns_answer(tcp_dns, repeated, mode.removeprefix("tcp:"))
+        record = mode.removeprefix("tcp:")
+        short = record == "short"
+        answer = dns_answer(tcp_dns, repeated, tcp_dns.family if short else record)
         counts.write_text(f"{dns.queries} {tcp_dns.queries}")
-        stream.sendall(len(answer).to_bytes(2, "big") + answer)
+        # Keep the full length prefix but close before the final address byte.
+        frame = len(answer).to_bytes(2, "big") + answer
+        stream.sendall(frame[:-1] if short else frame)
 
 
 def peer(binary, family):
@@ -223,7 +228,7 @@ class SystemResolver:
         self.family = self.record = family
         self.queries = 0
         self.tcp_queries = 0
-        self.servfail_errors = {}
+        self.errors = {fault: {} for fault in (*RCODES, "short")}
         self.truncate = False
 
     def __call__(self, name):
@@ -248,15 +253,19 @@ class SystemResolver:
         try:
             operation()
         except socket.gaierror as error:
-            if self.record == "servfail":
-                # Linux can map the same RCODE to EAI_NONAME after a TCP retry.
+            if self.record in self.errors:
                 transport = "TCP" if self.truncate else "UDP"
-                allowed = {socket.EAI_AGAIN: "EAI_AGAIN"}
-                if self.truncate:
-                    allowed[socket.EAI_NONAME] = "EAI_NONAME"
-                assert error.errno in allowed, (transport, error.errno)
-                counts = self.servfail_errors.setdefault(transport, {})
-                name = allowed[error.errno]
+                if self.record == "nxdomain":
+                    allowed = (socket.EAI_NONAME,)
+                elif self.truncate:
+                    # Linux can report a failed TCP retry as a negative lookup.
+                    allowed = (socket.EAI_AGAIN, socket.EAI_NONAME)
+                else:
+                    assert self.record == "servfail"
+                    allowed = (socket.EAI_AGAIN,)
+                assert error.errno in allowed, (transport, self.record, error.errno)
+                counts = self.errors[self.record].setdefault(transport, {})
+                name = "EAI_AGAIN" if error.errno == socket.EAI_AGAIN else "EAI_NONAME"
                 counts[name] = counts.get(name, 0) + 1
             elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
@@ -280,10 +289,10 @@ class SystemResolver:
         before = snapshot()
         other = 6 if self.family == 4 else 4
         try:
-            for self.record in (0, other, "timeout", "servfail"):
+            for self.record in (0, other, "timeout", *RCODES):
                 self.expect_failure(operation)
                 assert snapshot() == before
-            for self.record in (0, other, "servfail"):
+            for self.record in (0, other, *RCODES, "short"):
                 self.truncated(lambda: self.expect_failure(operation))
                 assert snapshot() == before
         finally:
@@ -753,10 +762,13 @@ def client(binary, family):
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
-    assert resolve.servfail_errors.keys() == {"UDP", "TCP"}
-    assert all(sum(counts.values()) == 9 for counts in resolve.servfail_errors.values())
-    print("DNS SERVFAIL resolver results", resolve.servfail_errors)
+    for fault, results in resolve.errors.items():
+        assert results.keys() == ({"TCP"} if fault == "short" else {"UDP", "TCP"})
+        assert all(sum(counts.values()) == 9 for counts in results.values())
+        label = "short TCP frame" if fault == "short" else fault.upper()
+        print(f"DNS {label} resolver results", results)
     print("UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.")
+    print("NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")
