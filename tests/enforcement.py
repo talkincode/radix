@@ -181,6 +181,29 @@ def interrupt_after_removal(proc, peer, ip, survivors):
     assert proc.wait(timeout=5) == -signal.SIGKILL
 
 
+def reauthenticate(root, db, ip, nas, slots):
+    """Require a fresh terminal trace for each independent EAP exchange."""
+    family = 6 if ip == lab.V6 else 4
+    for cert in ("a", "renewed", "b"):
+        before, = db.execute("SELECT max(id) FROM auth_traces").fetchone()
+        expected = "accept" if cert == "b" else "reject_revoked"
+        grant = m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected=expected,
+                                expected_vlan=20 if cert == "b" else 10)
+        # The control peer may use RadSec. These EAP exchanges always use
+        # the UDP handler, including when the harness uses pipes.
+        rows = db.execute("""SELECT t.nas_id, t.family, t.transport, t.decision, g.id, g.nas_id
+                             FROM auth_traces t LEFT JOIN grants g ON g.trace_id = CAST(t.id AS TEXT)
+                             WHERE t.id > ? AND t.eap = 1 ORDER BY t.id""",
+                          (before,)).fetchall()
+        assert len(rows) >= 2, cert
+        assert all(row == (nas, family, "udp", "challenge", None, None) for row in rows[:-1]), cert
+        binding = (grant.decode(), nas) if cert == "b" else (None, None)
+        assert rows[-1] == (nas, family, "udp", expected, *binding), cert
+        owners(db, slots)
+    print(f"IPv{family} fresh traces denied both A credentials and matched B's VLAN 20 grant.")
+    return grant
+
+
 def crash_recovery(binary, root, ip, *, radsec):
     """Crash after the peer removes A, before the driver receives its ACK."""
     root.mkdir()
@@ -254,9 +277,7 @@ def crash_recovery(binary, root, ip, *, radsec):
         m2.addresses(db, a, *SHARED, expired=True)
         for grant in (b, fresh):
             m2.addresses(db, grant, *SHARED)
-        m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
-        accepted = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
-        owners(db, peer.slots)
+        accepted = reauthenticate(root, db, ip, "lab", peer.slots)
         assert m3.snapshot(db)[:4] == pending[:4]
     check_log(root, [a, b, fresh, accepted])
     print("Post-removal crash preserved B and separated revocation from closure")
@@ -453,9 +474,8 @@ def scenario(binary, root, ips, *, radsec):
         with start(AMBIGUOUS) as proc:
             result(proc, "ineligible")
         for ip in ips:
-            for cert in ("a", "renewed"):
-                m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
-            grants.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20))
+            nas = "other" if len(ips) == 2 and ip == lab.V6 else "lab"
+            grants.append(reauthenticate(root, db, ip, nas, peer.slots))
         assert peer.slots[sibling] == slots[sibling]
         if channel:
             channel.interim(sibling, slots[sibling])

@@ -29,7 +29,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [在 DNS 中断期间重启](docs/ipv6.md#restart-during-a-dns-outage)，确认待提交的撤权操作随旧控制台会话失效。恢复后比对本地 MCP 和 HTTPS 中设备 B 的会话记录。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。分别在 IPv6 UDP 迟到应答、匹配的 NAK、A 会话仍在时的 ACK、移除会话和移除端口后核对双栈流量。
 - [演练计费 Stop 写入失败](docs/ipv6.md#traffic-after-a-failed-accounting-stop)。服务再次重启时，分别检查 A 在原 IPv6 地址和轮换地址上的长连接，以及 B 的双栈流量。
-- [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
+- [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话、重新认证的 EAP-TLS 决策和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
 - 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。
 - 在本地或通过双向 TLS [按 IP 地址或前缀查询脱敏授权记录](docs/zh-CN/deployment.md#审计查询与策略管理)。通过管理 HTTPS 接口按设备 ID 核对当前 VLAN 和版本。管理员可以修改或回滚设备的 VLAN 策略，新策略在下次完整认证时生效。
 - [启用浏览器管理台](docs/zh-CN/deployment.md#启用浏览器管理台)，使用密码或 Passkey 登录，为每位操作员分配权限，分页查看设备、会话和审计记录。获得相应授权的操作员可以审核 VLAN 修改、创建邀请和提交本地设备撤权。

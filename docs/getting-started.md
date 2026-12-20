@@ -84,6 +84,8 @@ Look for `Duplicate Disconnect and delayed ACK preserved B after session reuse`.
 
 The same test also kills the driver and server after the peer removes A. Expect `Post-removal crash preserved B and separated revocation from closure`. After restart, a fresh observation must stop a retry before B’s Start reaches accounting.
 
+Look for `IPv4 fresh traces denied both A credentials and matched B's VLAN 20 grant.` and the corresponding IPv6 line. The test checks each session owner after each exchange, including the two separate attempts with A’s original and renewed credentials.
+
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
 The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. Keep UDP ports 18146–18147 free. It tests ACK, NAK, timeout and refusal before dispatch. Expect `IPv4 restart and reassignment preserved B without a second Disconnect` and the same message for IPv6. The [single-stack runner](#verify-each-stack-without-fallback) repeats this test without a fallback route.
@@ -265,6 +267,8 @@ mkdir -p data
 Fill in [one run](routeros.md#offline-record-checks) using anonymous numeric aliases for ports, grants and sessions. Keep unknown values as `null`. Exclude private identifiers, credentials and packet captures. Never commit real records.
 
 For each device and family, verify delivery on the same open connection before (`held_before`) and after (`held`) revocation. Check new connections separately in `fresh`. Record the observed `port`, `grant` and `session` under `revocation.target` just before control and `revocation.survivor` afterward, before reauthentication. Expect A and B respectively. Older records without these observations leave A06 and A11 `unknown`. Never fill gaps from the expected result.
+
+After testing traffic, run full EAP-TLS again on both devices. Assign four distinct numeric aliases (1–65535) to the initial and new decision traces in `initial_trace` and `reauth_trace`. Record `full_eap`, the server’s `reauth_decision` and the endpoint’s `reauthenticated` result separately. Expect `reject_revoked` for A and `accept` for B. A `timeout` or missing evidence leaves A06 and A11 `unknown`. Do not copy raw trace IDs.
 
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json

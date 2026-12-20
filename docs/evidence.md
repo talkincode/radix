@@ -38,6 +38,8 @@ A [follow-up hardware trial](field-evidence/a06-routeros-2026-12-19.md) on the s
 
 [Linux CI](https://github.com/talkincode/radix/actions/runs/50499977068) passed all four jobs for [37fa8ef](https://github.com/talkincode/radix/commit/37fa8ef21bcf8532f0382282ffa56c2f534c27e4) with the original offline checks. Run `python3 tests/routeros_pilot.py` for the extended checks. The `revocation_evidence` cases require A's target and B's original session even with an ACK. The `observations` cases vary pre-action delivery on each device and family. Missing revocation evidence leaves A06 and A11 unknown without invalidating independent A05 and A09 results.
 
+For A06 and A11, run `python3 tests/routeros_pilot.py`. The `reauthentication` cases check all six pairs of trace aliases for collisions and distinguish an unrelated rejection or cached result (exit 1) from a timeout or missing decision (exit 3 in isolation). A collision remains visible during a timeout. The corrected record exits 0. A05 and A09 remain independent.
+
 For A05, A06, A09 and A11, [offline record checks](routeros.md#offline-record-checks) separate the server decision, installed VLANs, control reply, NAS ownership and dual-stack traffic. [CLI tests](../tests/routeros_pilot.py) use only invented inputs, including those marked as hardware to exercise the manual review path. A consistent report cannot establish admission.
 
 | ID | Reproducible software evidence | Remaining evidence |
@@ -113,3 +115,7 @@ For A03–A06 and A09–A11, run `bash tests/isolated-vlans.sh target/debug/radi
 The [Linux bridge job](https://github.com/talkincode/radix/actions/runs/50659856722/job/156319992408) at `a899ce1` observed five TCP receipts for A after ACK. While the service was offline after Stop rollback, A had zero TCP and UDP deliveries and B retained four TCP and two UDP deliveries. The retry closed only A without another Disconnect.
 
 For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on the [disposable Linux runner](getting-started.md#verify-each-stack-without-fallback). Require `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.` and its `IPv4` counterpart. Check the [seven CLI attempts](m3.md#udp-disconnect-across-a-single-stack-link), the failed and retried Start and the two grants in the recovered history. A09 and A11 endpoint traffic remain unknown.
+
+The [Linux job](https://github.com/talkincode/radix/actions/runs/50666209748/job/156339827575) at `6c62d20` recorded 177 UDP queries and 59 same-family TCP retries on each isolated stack. Both runs ignored the late NAK and retained B’s reused session during DNS loss.
+
+For A03, A04, A06, A08, A10 and A11, run `python3 tests/enforcement.py target/debug/radix-server` after the [lab build](getting-started.md#test-local-revocation). Require `IPv4 fresh traces denied both A credentials and matched B's VLAN 20 grant.` and its IPv6 counterpart after reassignment and [crash recovery](m3.md#crash-after-peer-removal). The test compares every session with the independent peer after each exchange. These are synthetic traces and ownership checks only. Endpoint traffic and physical admission remain unknown.

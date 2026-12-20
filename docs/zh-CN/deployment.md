@@ -201,7 +201,7 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 若 [Stop 写入失败](../ipv6.md#traffic-after-a-failed-accounting-stop)，请分别记录尚未关闭的计费记录和实际转发结果。重试控制请求前，重新核对 NAS 会话清单和对应授权。若会话已不存在，应阻止再次发出 Disconnect。请在资源端分别核对原 IPv6 地址和轮换地址的连接，并确认 B 的 IPv4、IPv6 访问均正常。
 
-RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。核对撤权目标是否属于 A、B 的原会话是否仍在，并确认撤权前每条既有连接都有流量送达。合成记录不能证明实机准入。
+RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。核对撤权目标是否属于 A、B 的原会话是否仍在，并确认撤权前每条既有连接都有流量送达。对照私下保存的原始记录，核实四条认证决策记录各不相同。重新认证检查要求两台设备都执行完整的 EAP-TLS 认证，A 得到 `reject_revoked`，B 得到新的 `accept`。其他拒绝原因记为 `reject_other`。超时不能证明拒绝。合成记录不能证明实机准入。
 
 [单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。实验中保留唯一的 DNS 服务器和 `attempts:1 timeout:2`。应答丢失后必须阻止写入，不得再次查询。恢复后客户端用原邀请、原策略版本或待提交的控制台确认值重试。实验仅在建连前解析失败时复用确认值。若无法确定请求是否送达，先检查审计记录和设备状态。
 

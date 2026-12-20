@@ -84,6 +84,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 测试还会在对端移除 A 后终止驱动和服务进程。预期输出包含 `Post-removal crash preserved B and separated revocation from closure`。重启后，即使 B 的计费 Start 尚未到达，重新查询对端也必须阻止重试。
 
+检查输出是否包含 `IPv4 fresh traces denied both A credentials and matched B's VLAN 20 grant.` 和对应的 IPv6 记录。测试分别使用 A 的原凭据和续期凭据重新认证，每次认证后都核对各会话的归属。
+
 第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
 第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。请留出 UDP 18146–18147 端口。预期输出为 `IPv4 restart and reassignment preserved B without a second Disconnect`，IPv6 也应有对应输出。[单栈测试](#验证单栈无回退)在无回退路由时重复验证。
@@ -265,6 +267,8 @@ mkdir -p data
 按[单次试验记录说明](../routeros.md#offline-record-checks)填写模板，用仅在本次试验中有效的匿名数字代号表示端口、授权和会话。未观测的字段保留 `null`。不要写入私有标识、凭据或抓包内容，也不要将真实记录提交到仓库。
 
 对两台设备分别验证 IPv4 和 IPv6，用 `held_before` 和 `held` 记录同一连接在撤权前后能否传输数据，用 `fresh` 记录新连接的结果。在执行控制前核对目标，在控制后、重新认证前核对保留的会话。将实测的 `port`、`grant`、`session` 分别填入 `revocation.target` 和 `revocation.survivor`，预期依次对应 A 和 B。旧记录缺少这些证据时，A06 和 A11 保持 `unknown`。切勿按预期结果补填。
+
+完成流量测试后，让两台设备分别重新执行完整的 EAP-TLS 认证。为初次和本次认证的四条决策记录分配互不重复的数字代号（1–65535），填入各自的 `initial_trace` 和 `reauth_trace`。分别记录是否完整认证（`full_eap`）、服务端决策（`reauth_decision`）和终端认证结果（`reauthenticated`）。预期 A 为 `reject_revoked`，B 为 `accept`。出现 `timeout` 或证据缺失时，A06 和 A11 保持 `unknown`。切勿抄录原始追踪 ID。
 
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json
