@@ -134,6 +134,7 @@ def dns_answer(dns, request, record):
     reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
     if record == "servfail":
         # RCODE 2 with the original question and no answers.
+        assert reply[6:12] == bytes(6) and reply[12:] == request[12:]
         return reply[:3] + b"\x02" + reply[4:]
     return reply
 
@@ -221,6 +222,7 @@ class SystemResolver:
         self.family = self.record = family
         self.queries = 0
         self.tcp_queries = 0
+        self.servfail_errors = {}
         self.truncate = False
 
     def __call__(self, name):
@@ -245,7 +247,17 @@ class SystemResolver:
         try:
             operation()
         except socket.gaierror as error:
-            if self.record in ("timeout", "servfail"):
+            if self.record == "servfail":
+                # Linux can map the same RCODE to EAI_NONAME after a TCP retry.
+                transport = "TCP" if self.truncate else "UDP"
+                allowed = {socket.EAI_AGAIN: "EAI_AGAIN"}
+                if self.truncate:
+                    allowed[socket.EAI_NONAME] = "EAI_NONAME"
+                assert error.errno in allowed, (transport, error.errno)
+                counts = self.servfail_errors.setdefault(transport, {})
+                name = allowed[error.errno]
+                counts[name] = counts.get(name, 0) + 1
+            elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
             else:
                 assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
@@ -678,6 +690,9 @@ def client(binary, family):
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
+    assert resolve.servfail_errors.keys() == {"UDP", "TCP"}
+    assert all(sum(counts.values()) == 9 for counts in resolve.servfail_errors.values())
+    print("DNS SERVFAIL resolver results", resolve.servfail_errors)
     print("UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
