@@ -22,6 +22,7 @@ NAS = "lab"
 NAS_IDENTIFIER = "lab"
 PRIMARY = b"synthetic-session-a"
 LOST = b"synthetic-session-a-lost"
+RACE = b"synthetic-session-a-race\x00\xff"
 BOUND_PORT = b"synthetic-session-a-bound-port"
 SIBLING = b"synthetic-session-b"
 PORT = "ether3"
@@ -135,6 +136,7 @@ def check_accounting_selectors(binary, config, peer, grant):
 
 
 def scenario(binary, root, ip):
+    assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
     lab.fixtures(root)
     family = socket.AF_INET6 if ip == lab.V6 else socket.AF_INET
@@ -143,14 +145,18 @@ def scenario(binary, root, ip):
     with patch.object(lab, "PORT", auth_port), socket.socket(family, socket.SOCK_DGRAM) as control:
         control.bind((ip, 0))
         control.settimeout(4)
-        with lab.server(binary, root, [ip], port=auth_port, fragment_size=300) as db:
+        with lab.server(binary, root, [ip], port=auth_port, fragment_size=300, crash=True) as db:
             m3.enroll(root, db)
             slots = {}
             for session, cert, vlan in ((PRIMARY, "a", 10), (LOST, "a", 10),
+                                        (RACE, "renewed", 10),
                                         (BOUND_PORT, "a", 10), (SIBLING, "b", 20)):
                 grant = slots[session] = m1.authenticate(root, db, ip, "TLS1.2", cert=cert,
                                                          expected_vlan=vlan)
                 enforcement.record(ip, (NAS, session), m2.START, grant)
+            # Accept B's additional grants now but delay both accounting Starts.
+            replacements = {key: m1.authenticate(root, db, ip, "TLS1.2", cert="b",
+                                                   expected_vlan=20) for key in (LOST, RACE)}
             peer = Peer(control, ip, slots)
             config = root / "disconnect.toml"
             config.write_text((root / "radix.toml").read_text() + f"""
@@ -203,11 +209,26 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 db.execute("UPDATE local_operators SET role='admin' WHERE id='owner'")
 
             with start(LOST) as proc:
-                enforcement.send(proc, peer.observe(proc, LOST))
+                prior = peer.observe(proc, LOST)
+                enforcement.send(proc, prior)
                 peer.reply(LOST, drop=True)
                 enforcement.result(proc, "unknown")
             peer.expect_no_datagram()
             assert LOST not in peer.slots and peer.slots[SIBLING] == slots[SIBLING]
+            with start(LOST) as proc:
+                enforcement.send(proc, peer.observe(proc, LOST))
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+
+        # The server died without a Stop. B took the slot while it was down.
+        peer.slots[LOST] = replacements[LOST]
+        with lab.server(binary, root, [ip], port=auth_port, fragment_size=300) as db:
+            assert m3.snapshot(db) == committed
+            with start(LOST) as proc:
+                peer.observe(proc, LOST)
+                enforcement.send(proc, prior)
+                enforcement.result(proc, "unknown")
+            peer.expect_no_datagram()
             with start(LOST) as proc:
                 enforcement.send(proc, peer.observe(proc, LOST))
                 enforcement.result(proc, "ineligible")
@@ -224,20 +245,46 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 peer.reply(PRIMARY)
                 enforcement.result(proc, "ack")
             peer.expect_no_datagram()
-            assert peer.slots == {BOUND_PORT: slots[BOUND_PORT], SIBLING: slots[SIBLING]}
+            survivors = {SIBLING: slots[SIBLING], LOST: replacements[LOST], RACE: slots[RACE]}
+            assert peer.slots == {**survivors, BOUND_PORT: slots[BOUND_PORT]}
 
             enriched = root / "disconnect-accounting.toml"
             enriched.write_text(config.read_text() + "require_accounting_selectors = true\n")
             check_accounting_selectors(binary, enriched, peer, slots[BOUND_PORT])
-            assert peer.slots == {SIBLING: slots[SIBLING]}
+            assert peer.slots == survivors
             assert m3.snapshot(db) == committed, "CLI altered accounting state without a NAS Stop"
-            for session in (LOST, PRIMARY, BOUND_PORT):
+            for session in (PRIMARY, BOUND_PORT):
                 enforcement.record(ip, (NAS, session), m2.STOP, slots[session])
-            m2.owners(db, (NAS, slots[SIBLING]))
+            enforcement.record(ip, (NAS, LOST), m2.START, replacements[LOST])
+
+            # A valid observation becomes stale while the controller is waiting.
+            # Even matching port selectors cannot override the newer binding.
+            with attempt(binary, enriched, RACE, slots[RACE], selectors=SELECTORS) as proc:
+                observed = peer.observe(proc, RACE)
+                peer.slots[RACE] = replacements[RACE]
+                enforcement.record(ip, (NAS, RACE), m2.START, replacements[RACE])
+                enforcement.send(proc, {**observed, "selectors": SELECTORS})
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+            expected = {SIBLING: slots[SIBLING], **replacements}
+            assert peer.slots == expected
+            for session in replacements:
+                for status in (m2.STOP, m2.START):
+                    enforcement.record(ip, (NAS, session), status, slots[session])
+                    m2.owners(db, *((NAS, grant) for grant in expected.values()))
+                with start(session) as proc:
+                    enforcement.result(proc, "ineligible")
+                peer.expect_no_datagram()
+                m2.addresses(db, slots[session], *enforcement.SHARED, expired=True)
+            for grant in expected.values():
+                m2.addresses(db, grant, *enforcement.SHARED)
+            assert m3.snapshot(db)[:4] == committed[:4]
             m1.authenticate(root, db, ip, "TLS1.2", expected="reject_revoked")
+            m1.authenticate(root, db, ip, "TLS1.2", cert="renewed", expected="reject_revoked")
             m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
     stack = "IPv6" if ip == lab.V6 else "IPv4"
     print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
+    print(f"{stack} restart and reassignment preserved B without a second Disconnect")
 
 
 if __name__ == "__main__":

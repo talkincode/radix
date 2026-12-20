@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
 
+[隔离轮换实验](../ipv6.md#isolated-system-resolver)只更换设备签发 CA 和 EAP 信任配置。保留原数据库、管理端和 RadSec 的信任配置。恢复旧 EAP 信任包后，用两张已撤销的证书分别执行完整认证，确认都被拒绝。另行核对 B 的 VLAN 和计费绑定，并独立观测终端连通性。
+
 ## 撤销单台设备的访问权限
 
 先启动一次服务，初始化或升级 `radix.db`。Radix 没有默认管理员。请[创建实验操作员](../m3.md#provision-a-lab-operator)，授予 `admin` 角色，并通过操作系统限制数据库和令牌文件的访问权限。能直接写入数据库的人也能修改操作员角色。
@@ -169,19 +171,29 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 事务提交后，Radix 禁用该设备并拒绝其后续认证。JSON 字段 `revoked_certificates` 表示本次新撤销的证书数。若重试时状态未变，`changed` 为 `false`。命令只将执行任务入队，尚未发送 Disconnect 请求，在线会话是否断开仍为 `unknown`。
 
-如需在兼容的 NAS 上尝试立即移除会话，请配置 [UDP 控制端点](../m3.md#send-one-udp-disconnect)，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。使用 [RadSec 控制套接字](../m3.md#send-one-radsec-disconnect)时，配置 `[radsec_disconnect]`，并以守护进程的操作系统用户运行 `radix-server disconnect-session --config radix.toml --transport radsec`。套接字的父目录须已存在，归守护进程用户所有，权限为 `0700`。目标会话的 Accounting Start 须已在当前经过证书指纹校验的 RadSec 连接上提交。
+如需在兼容的 NAS 上尝试立即移除会话，请配置 [UDP 控制端点](../m3.md#send-one-udp-disconnect)，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。使用 [RadSec 控制套接字](../m3.md#send-one-radsec-disconnect)时，配置 `[radsec_disconnect]`，并以守护进程的操作系统用户运行 `radix-server disconnect-session --config radix.toml --transport radsec`。套接字的父目录须已存在，归守护进程用户所有，权限为 `0700`。目标会话的 Accounting Start 须已在当前经过证书指纹校验的 RadSec 连接上提交。重启后，新连接上的 Interim-Update 无法恢复原控制路径。收到 `unavailable` 时应停止操作，独立核对当前会话归属。
+
+如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
+
+DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
 
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
 
-仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
+仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。若 NAS 返回的授权记录已变，即使本地计费仍指向 A，也要停止操作。不得用迟到的 ACK 确认新的操作。重启后丢弃旧观测结果。即使端口等条件仍匹配，新到达的计费 Start 也可能使观测结果失效。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
 
-[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
+[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。模拟停机时，逐一比对资源端的接收记录和客户端探针。重启后丢弃崩溃前的观察结果，重新核对当前会话归属再尝试。移除端口后复查原 IPv6 地址和轮换后的地址。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
 
-RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。合成记录不能证明实机准入。
+RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。核对撤权目标是否属于 A、B 的原会话是否仍在，并确认撤权前每条既有连接都有流量送达。合成记录不能证明实机准入。
 
-[单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。
+[单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。实验中保留唯一的 DNS 服务器和 `attempts:1 timeout:2`。应答丢失后必须阻止写入，不得再次查询。恢复后客户端用原邀请、原策略版本或待提交的控制台确认值重试。实验仅在建连前解析失败时复用确认值。若无法确定请求是否送达，先检查审计记录和设备状态。
+
+若较小的 DNS 应答正常、截断后却无法解析，检查实验客户端到 DNS 对端的 TCP 53 和 UDP 53。遇到 `TC` 标志后，客户端会在原地址族上通过 TCP 重复同一查询。TCP 应答无记录或地址族错误时，邀请、策略和撤权状态都应保持不变。解析恢复后，在新建的 TLS 连接上再次核验服务端名称。
+
+在 [RadSec 隔离测试](../ipv6.md#isolated-system-resolver)中，仅在实验环境内使用 TCP 18208。分别核验服务器名称和 NAS 证书指纹，检查审计结果中传输层和 EAP 的 TLS 协商组。如果重连前 DNS 解析失败，先核实仍打开的绑定，再对准确的计费会话重试 Stop。上报地址和计费绑定关闭均无法证明终端连通状态。
+
+在隔离解析实验中，将**审计（Audit）**的筛选范围设为设备停用事件发生的 UTC 分钟。前后相邻分钟均不应出现该事件。DNS 恢复后，分别查询复用的地址、所在前缀以及 A 的第二个地址。只有前两项应包含 B。计费记录关闭或重新认证的结果均无法单独证明终端断网。
 
 ## 审计查询与策略管理
 
@@ -191,7 +203,7 @@ RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-
 target/debug/radix-server audit-search --database radix.db --address 2001:db8:10::/64 --limit 20 < data/operator.token
 ```
 
-命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。
+命令按从新到旧的顺序返回匹配的授权记录，格式为 JSON 数组。空数组表示没有匹配的观测记录。地址复用时可能匹配多台设备，不能仅凭查询结果判定设备身份或实际连通性。崩溃恢复后，即使对端已移除会话，记录也可能同时显示 `revoked=true` 和 `closed=false`。重试前应重新核对 NAS 的当前会话归属。即使未收到 Stop，新授权的 Start 也可能关闭旧计费绑定。
 
 如需远程管理，在隔离的管理网络中添加独立的 TCP 监听地址并重启。使用单个操作员专用 CA，与设备和 NAS 的 CA 分开。每次 `/v1` 请求均需提供该 CA 直接签发的 `clientAuth` 证书和本地操作员令牌。检查 `ready.management`。省略本配置段即可关闭管理 HTTPS 服务。
 
@@ -264,6 +276,8 @@ origins = ["https://radix.test:19443"]
 
 重启后检查 `ready.management`。确保浏览器能将 `radix.test` 解析到管理监听地址，并信任服务端 CA。在浏览器或系统证书存储中安装操作员客户端证书及其私钥，再打开 `https://radix.test:19443/console/`。缺少受信任的客户端证书时，登录页可能无法加载。在 **Sign in** 页面输入现有的本地操作员令牌。
 
+如果始终看不到登录表单，先核对服务端信任、完整来源地址和操作员证书，再重试令牌。[Chrome 实验](getting-started.md#验证浏览器管理台)在私有挂载命名空间内按测试来源地址、签发者和证书主体限制自动选证。不要把实验凭据或策略导入实际部署的浏览器。
+
 已启用的 `viewer` 可以查看记录并使用 **Diagnostics** 查询。已启用的 `admin` 还可以在 **Policies** 审核并确认 VLAN 修改和回滚，在 **Credentials** 创建绑定 CSR 的邀请，并在 **Enforcement** 执行本地设备撤权。证书签发和续期由登记监听器处理。写入报错或响应丢失后，先在 **Audit** 核对记录，再发起新的审核。审核确认有效期为五分钟，只可使用一次。请在创建成功的页面复制邀请令牌，通过私密渠道交给对应的设备持有人。
 
 会话空闲 15 分钟、总时长达到四小时或服务重启后，需要重新登录。删除 `[console]` 并重启可关闭浏览器访问。保留 `[management]` 时 `/v1` 管理 API 继续可用。请保留本地操作员恢复通道。撤权后分别核查真实 NAS 状态及各地址族的终端流量。Disconnect、TLS 审批和备份恢复沿用主机操作流程。详见[管理台工作流与范围](../m4.md#browser-console)。
@@ -301,7 +315,9 @@ python3 tests/container.py "target/$TARGET/release/radix-server"
 
 容器测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
 
-恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。演练脚本能识别预先准备的过期副本，服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
+恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。重新开放管理台或登记服务前，依据独立保管的可信记录核对操作员账号版本、权限、Passkey 注册记录、待使用的邀请和签发回执。即使 SQLite 完整性检查通过且审计记录一致，也可能多出权限或缺少邀请。[操作员恢复测试](../../tests/operator_console.py)在内存中保留参考数据来验证这两种情况。数据库和参考数据均须保密。
+
+即使吊销记录齐全，旧备份也可能接受已停用的只读令牌。启动 MCP 前，使用单独保管的最新记录核对读取账号的凭据摘要。演练脚本在创建目标数据库前拒绝过期副本。服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
 
 ## 可选的只读 MCP 接口
 
@@ -311,4 +327,4 @@ python3 tests/container.py "target/$TARGET/release/radix-server"
 target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
 ```
 
-仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。轮换令牌后重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。
+仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。若原令牌摘要仍有效，仅替换令牌文件不会撤销现有进程的权限。恢复数据库后，先核对只读账号的当前授权，再接入客户端。提交新摘要后，确认旧进程已失去访问权限，再用匹配的文件重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。

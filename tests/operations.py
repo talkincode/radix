@@ -1,12 +1,15 @@
 """M6. Verify least-privilege MCP access and local decisions during an outage."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import copy
+import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import signal
+import sqlite3
 import subprocess
 import tempfile
 
@@ -109,9 +112,13 @@ def private_credentials(test):
         assert all(item not in out.stderr for item in test.private)
 
 
-@contextmanager
 def session(test, token=m3.VIEWER):
-    args = command(test, token_file(test, token))
+    return file_session(test, token_file(test, token))
+
+
+@contextmanager
+def file_session(test, path):
+    args = command(test, path)
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
@@ -171,12 +178,70 @@ def check_access(test, db, reader, event, change):
     assert management.snapshot(db) == before
 
 
+def restore_reader(isolated, db, stale, credential, event, denial):
+    """Both backups contain the revocation. Only the reader digest changed."""
+    expected = recovery.checkpoint(db)
+    latest = isolated.root / "after-rotation.db"
+    recovery.backup(db, latest)
+    restored = copy(isolated)
+    restored.path = isolated.root / "restored-reader.db"
+    assert not recovery.restore(stale, restored.path, expected)
+    assert not restored.path.exists()
+    assert recovery.restore(latest, restored.path, expected)
+    with session(restored) as old, session(restored, m3.ADMIN) as admin:
+        assert old.search(denied=True) == admin.search(denied=True) == denial
+    with file_session(restored, credential) as current:
+        for address in (m2.FIRST, m2.V4_HOST):
+            assert current.search(address) == [event]
+    with closing(sqlite3.connect(restored.path.as_uri() + "?mode=ro", uri=True)) as check:
+        assert recovery.checkpoint(check) == expected
+    print("Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.")
+
+
+def rotate_viewer(isolated, credential, running, event, denial):
+    """Rotate only the recovered reader copy. Its original process stays up."""
+    replacement = secrets.token_bytes(32)
+    isolated.private.append(replacement.hex().encode())
+    update = """UPDATE local_operators SET token_hash=?
+                WHERE id='reader' AND token_hash=? AND role='viewer' AND enabled=1"""
+    digests = (hashlib.sha256(replacement).digest(), hashlib.sha256(m3.VIEWER).digest())
+    with closing(sqlite3.connect(isolated.path.as_uri() + "?mode=rw", uri=True)) as db:
+        before = management.snapshot(db)
+        # Simulate an interrupted rotation after file replacement. The original
+        # reader retains its startup token. A new process cannot use the file yet.
+        token_file(isolated, replacement).replace(credential)
+        changed = db.execute(update, digests)
+        assert changed.rowcount == 1
+        db.rollback()
+        with file_session(isolated, credential) as early:
+            assert early.search(denied=True) == denial
+        assert running.search() == [event]
+        prior_backup = isolated.root / "before-rotation.db"
+        recovery.backup(db, prior_backup)
+        with db:
+            changed = db.execute(update, digests)
+            assert changed.rowcount == 1
+
+        # The old process must neither serve cached rows nor silently reload.
+        for address in (m2.FIRST, m2.V4_HOST, "198.51.100.1"):
+            assert running.search(address, denied=True) == denial
+        with session(isolated) as stale, session(isolated, m3.ADMIN) as admin:
+            assert stale.search(denied=True) == admin.search(denied=True) == denial
+        with file_session(isolated, credential) as restarted:
+            for address in (m2.FIRST, m2.V4_HOST):
+                assert restarted.search(address) == [event]
+        restore_reader(isolated, db, prior_backup, credential, event, denial)
+        assert management.snapshot(db) == before
+    print("Recovered MCP viewer rotation, rollback and restart passed")
+
+
 @contextmanager
 def storage_outage(test, db, event):
     # Only the optional reader sees the disposable copy. Never move the live database.
     isolated = copy(test)
     isolated.path = test.root / "reader-only" / "snapshot.db"
-    with session(isolated) as reader:
+    credential = token_file(isolated, m3.VIEWER)
+    with file_session(isolated, credential) as reader:
         error = reader.search(denied=True)
         assert not isolated.path.exists()
         with session(test, test.unknown) as other:
@@ -189,6 +254,9 @@ def storage_outage(test, db, event):
         assert reader.search(denied=True) == error
         assert not isolated.path.exists()
         yield reader, isolated.path
+        source = recovery.bindings(db)
+        rotate_viewer(isolated, credential, reader, event, error)
+        assert recovery.bindings(db) == source
 
 
 def exercise(binary, root, ips):

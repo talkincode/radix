@@ -1,4 +1,4 @@
-"""A05, A06, A09, A10 and A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
+"""A03–A06 and A09–A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
 import argparse
 import json
 import os
@@ -55,12 +55,36 @@ def admit(root, db, ip, key, cert, vlan, host, control):
     return grant
 
 
+def reuse_after_stop(binary, root, db, peer, slots, replacement):
+    # B takes the opaque ID in the NAS inventory, never A's bridge port.
+    # Its original session remains open on the same NAS throughout.
+    a, b = slots[A], slots[B]
+    assert replacement not in (a, b) and peer.slots == {B: b}
+    peer.slots[A] = replacement
+    addresses = ("192.0.2.12", "2001:db8:1::12")
+    with m2.accounting(lab.V4) as send:
+        m2.acknowledge(send, m2.request(m2.START, replacement, session=A[1], addresses=addresses))
+    enforcement.owners(db, peer.slots)
+    with m2.accounting(lab.V6) as send:
+        for status in (m2.START, m2.INTERIM, m2.STOP):
+            m2.acknowledge(send, m2.request(status, a, session=A[1], addresses=(vlan_probes.ROTATED,)))
+            enforcement.owners(db, peer.slots)
+    with enforcement.attempt(binary, root, A, a) as proc:
+        enforcement.result(proc, "ineligible")
+    for grant in (b, replacement):
+        m2.addresses(db, grant, *addresses)
+    history = [diagnostics.event(db, grant, "lab", 4, 20, "TLS1.3") for grant in (replacement, b)]
+    for address in addresses:
+        assert diagnostics.audit(binary, db, address) == history
+
+
 def exercise(binary, root, control):
     m1.build_peer(root)
     lab.fixtures(root)
     membership(None, None)
     vlan_probes.check("isolated")
-    with lab.server(binary, root, [lab.V4, lab.V6], fragment_size=300) as db:
+    config = dict(ips=[lab.V4, lab.V6], fragment_size=300)
+    with lab.server(binary, root, **config, crash=True) as db:
         m3.enroll(root, db)
         slots = {A: admit(root, db, lab.V6, A, "a", 10, 11, control),
                  B: admit(root, db, lab.V4, B, "b", 20, 12, control)}
@@ -89,9 +113,33 @@ def exercise(binary, root, control):
         print("IPv6 rotation preserved one grant through a failed update and a late report.", flush=True)
 
         m3.revoke(binary, root / "test.db", expected=2)
+        committed = m3.snapshot(db)
         print("A revocation committed. Verifying the synthetic NAS independently.", flush=True)
+        # Withhold delivery after the driver asks for a comparison. Its
+        # timeout must not change the independent inventory or the bridge.
+        with enforcement.attempt(binary, root, A, slots[A]) as proc:
+            stale = peer.observe(proc, A)
+            enforcement.send(proc, stale)
+            peer.phase(proc, "compare_remove")
+            enforcement.result(proc, "unknown")
+        assert peer.slots == slots and m3.snapshot(db) == committed
+
+    # Only the lab server was killed. Keep the witnesses and sockets alive.
+    membership(10, 20)
+    vlan_probes.check("offline")
+    with lab.server(binary, root, **config) as db:
+        assert m3.snapshot(db) == committed
+        m3.revoke(binary, root / "test.db", expected=0)
         with enforcement.attempt(binary, root, A, slots[A], token=m3.VIEWER) as proc:
             enforcement.result(proc, "denied")
+        with enforcement.attempt(binary, root, A, slots[A]) as proc:
+            peer.observe(proc, A)
+            enforcement.send(proc, stale)
+            enforcement.result(proc, "unknown")
+        assert peer.slots == slots and m3.snapshot(db) == committed
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, lab.V6, "TLS1.3", cert=cert, expected="reject_revoked")
+        print("Both devices passed traffic while Radix was offline. Stale observation rejected.", flush=True)
         with enforcement.attempt(binary, root, A, slots[A]) as proc:
             observed = peer.observe(proc, A)
             enforcement.send(proc, observed)
@@ -108,19 +156,24 @@ def exercise(binary, root, control):
         vlan_probes.check("revoked")
         transition(control, "remove-a-10")
         membership(None, 20)
+        replacements = {}
         for ip in (lab.V4, lab.V6):
             m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
-            m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+            replacements[ip] = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
         vlan_probes.check("removed")
         enforcement.owners(db, slots)
         enforcement.record(lab.V6, A, m2.STOP, slots[A])
         enforcement.owners(db, peer.slots)
+        reuse_after_stop(binary, root, db, peer, slots, replacements[lab.V4])
+        assert m3.snapshot(db)[:4] == committed[:4]
+        membership(None, 20)
+        vlan_probes.check("late")
         m2.addresses(db, slots[A], "192.0.2.11", original, rotated, expired=True)
         event.update(closed=True, revoked=True)
         for address in (original, rotated):
             assert diagnostics.audit(binary, db, address) == [event]
         m2.addresses(db, slots[B], "192.0.2.12", "2001:db8:1::12")
-        print("Separate Stop closed only A. Full reauthentication denied A and accepted B.", flush=True)
+        print("Late accounting preserved both B bindings and dual-stack isolation.", flush=True)
     vlan_probes.finish()
     print("finish", file=control, flush=True)
 

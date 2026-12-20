@@ -37,9 +37,13 @@ def bindings(db):
 
 
 def checkpoint(db):
-    # This small independent oracle stays in the test process, outside both backups.
+    # Keep credential state in memory only. A matching audit tail cannot
+    # establish that the restored permissions and invitation bindings match.
+    tables = ("policy_history", "auth_traces", "grants", "tls_approvals",
+              "browser_operators", "operator_passkeys", "enrollment_invitations",
+              "certificate_issuances")
     return bindings(db) + [db.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()
-                            for name in ("policy_history", "auth_traces", "grants", "tls_approvals")]
+                            for name in tables]
 
 
 def failed_start(driver, root, reason, **kwargs):

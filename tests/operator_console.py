@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -23,6 +25,7 @@ import m1
 import m2
 import m3
 import management
+import recovery
 
 
 PORT = 20443
@@ -455,6 +458,55 @@ def test_delegated_access(fixture, db, ip):
     operator.login(OPERATOR, OPERATOR_CHANGED, expect=403)
 
 
+def restore_candidates(db, root, target):
+    expected = recovery.checkpoint(db)
+    current = root / "current.db"
+    recovery.backup(db, current)
+    # Isolate one mismatch per copy. The audit log, account revision and
+    # revocations remain current, and both copies pass SQLite checks.
+    for name, statement, args in (
+        ("extra-audit", """UPDATE browser_operators SET capabilities=3
+                           WHERE username=? AND access_level='viewer' AND capabilities=1""", (VIEWER,)),
+        ("missing-invite", "DELETE FROM enrollment_invitations WHERE device_id=?", (console.NEW_DEVICE,)),
+    ):
+        candidate = root / f"{name}.db"
+        recovery.backup(db, candidate)
+        with closing(sqlite3.connect(candidate)) as altered:
+            altered.execute("PRAGMA foreign_keys=ON")
+            with altered:
+                assert altered.execute(statement, args).rowcount == 1
+            assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not altered.execute("PRAGMA foreign_key_check").fetchall()
+            assert m3.snapshot(altered) == m3.snapshot(db)
+        assert not recovery.restore(candidate, target, expected) and not target.exists()
+    assert recovery.restore(current, target, expected)
+    assert recovery.checkpoint(db) == expected
+
+
+def test_restored_access(fixture):
+    root = fixture.root / "restored"
+    root.mkdir(mode=0o700)
+    restored = Fixture(fixture.binary, root, fixture.ips)
+    with closing(sqlite3.connect(fixture.path.as_uri() + "?mode=ro", uri=True)) as db:
+        restore_candidates(db, root, restored.path)
+    for name in ("radix.toml", "ca.pem", "ca.key", "other.pem", "server.pem",
+                 "server.key", "browser.pem"):
+        shutil.copy(fixture.root / name, root)
+    with restored.service() as db:
+        for ip in restored.ips:
+            viewer = Client(restored, ip)
+            viewer.login(VIEWER, VIEWER_CHANGED)
+            viewer.request("/console/diagnostics")
+            viewer.request("/console/audit", expect=403)
+            Client(restored, ip).login(OPERATOR, OPERATOR_CHANGED, expect=403)
+            admin = Client(restored, ip)
+            admin.login(OWNER, OWNER_RECOVERED)
+            admin.request("/console/audit")
+        assert db.execute("SELECT count(*) FROM revocation_outbox").fetchone() == (2,)
+        assert db.execute("SELECT device_id FROM enrollment_invitations").fetchall() == [(console.NEW_DEVICE,)]
+    print("Restore rejected extra audit access and a missing invitation. Operator roles preserved.", fixture.ips)
+
+
 def pagination_link(page, relation):
     for attributes in re.findall(r"<a\b([^>]+)>", page):
         link = dict(re.findall(r'([\w-]+)="([^"]+)"', attributes))
@@ -707,6 +759,7 @@ def exercise(fixture):
     with fixture.service() as db:
         test_delegated_access(fixture, db, ip)
         test_record_pagination(fixture, db, ip, trace_ids)
+    test_restored_access(fixture)
     print("Managed console access, delegation, pagination and recovery passed", fixture.ips)
 
 

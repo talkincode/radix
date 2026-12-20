@@ -1,25 +1,39 @@
-"""A08. Run via isolated-resolver.sh with two disposable Linux namespaces."""
+"""A03, A04, A06–A08, A10, A12–A13. Run via isolated-resolver.sh in disposable namespaces."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
+import hashlib
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
+import subprocess
 import sys
+import tempfile
 import time
+from unittest.mock import patch
+from urllib.parse import urlencode
 
+import console
+import diagnostics
 import enrollment
+import enforcement
+import lab_disconnect
 from lab_dns import LabDNS, LOOPBACK
 import m1
 import m1_lab as lab
+import m2
 import m3
 import management
+import radsec
+import radsec_disconnect as control
 
 
 ROOT = Path("/run/radix-lab")
 SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
+PHASES = ("initial", "renewal", "retry", "retired", "restored")
 
 
 def check_link(family, role):
@@ -41,9 +55,26 @@ def check_link(family, role):
             raise SystemExit(f"Unexpected route to {fallback} in {role} namespace")
 
 
-def configure(service, family):
+def device_issuers(root):
+    # Same subject, different keys. B, the NAS and the server keep their
+    # original certificates while only A migrates from prior.pem to ca.pem.
+    subprocess.run([
+        "openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:P-256", "-nodes", "-days", "3", "-subj", "/CN=Radix Lab CA",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout", "prior.key", "-out", "prior.pem",
+    ], cwd=root, capture_output=True, check=True, timeout=10)
+    (root / "overlap.pem").write_bytes((root / "prior.pem").read_bytes()
+                                       + (root / "ca.pem").read_bytes())
+
+
+def configure(service, family, phase):
+    issuer = "prior" if phase == "initial" else "ca"
+    trust = "ca.pem" if phase == "retired" else "overlap.pem"
     address = SERVER[family][1]
     host = f"[{address}]" if family == 6 else address
+    leaf = ssl.PEM_cert_to_DER_cert((service.root / "a.pem").read_text())
     service.config.write_text(f"""database = "test.db"
 auth_bind = ["{host}:{lab.PORT}"]
 acct_bind = ["{host}:{lab.PORT + 1}"]
@@ -52,14 +83,28 @@ id = "lab"
 enabled = true
 endpoints = ["{CLIENT[family]}"]
 secret_env = "RADIX_TEST_SECRET"
-[eap_tls]
+radsec_fingerprint = "{hashlib.sha256(leaf).hexdigest()}"
+[radsec]
+bind = ["{host}:{radsec.PORT}"]
 ca_file = "ca.pem"
 cert_file = "server.pem"
 key_file = "server.key"
+post_quantum = "required"
+[radsec_disconnect]
+nas = "lab"
+nas_identifier = "lab"
+socket = "control.sock"
+require_accounting_selectors = true
+[eap_tls]
+ca_file = "{trust}"
+cert_file = "server.pem"
+key_file = "server.key"
+fragment_size = 300
+post_quantum = "required"
 [enrollment]
 bind = ["{host}:{enrollment.PORT}"]
-issuer_file = "ca.pem"
-issuer_key_file = "ca.key"
+issuer_file = "{issuer}.pem"
+issuer_key_file = "{issuer}.key"
 cert_file = "server.pem"
 key_file = "server.key"
 post_quantum = "required"
@@ -69,90 +114,522 @@ ca_file = "other.pem"
 cert_file = "server.pem"
 key_file = "server.key"
 post_quantum = "required"
+[console]
+origins = ["{console.ORIGIN}"]
 """)
 
 
+def read_exact(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            raise EOFError("Incomplete DNS query")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def respond(dns, tcp_dns, udp, listener, request, source):
+    mode = (ROOT / "record").read_text()
+    # Count and validate even a deliberately unanswered question. Silence
+    # must not trigger a TCP retry. Only a truncated response requests one.
+    truncated = mode.startswith("tcp:")
+    dns.record = None if truncated or mode == "timeout" else int(mode) or None
+    reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
+    counts = ROOT / "queries"
+    if not truncated:
+        counts.write_text(f"{dns.queries} {tcp_dns.queries}")
+        if mode != "timeout":
+            udp.sendto(reply, source)
+        return
+
+    # Set TC on a response containing only the original question.
+    udp.sendto(reply[:2] + bytes([reply[2] | 0x02]) + reply[3:], source)
+    stream, client = listener.accept()
+    with stream:
+        stream.settimeout(3)
+        assert client[0] == source[0]
+        size = int.from_bytes(read_exact(stream, 2), "big")
+        assert size == len(request)
+        repeated = read_exact(stream, size)
+        assert repeated[2:] == request[2:]
+        tcp_dns.record = int(mode.removeprefix("tcp:")) or None
+        answer = tcp_dns.answer(repeated, addresses=SERVER, recursion_desired=True)
+        counts.write_text(f"{dns.queries} {tcp_dns.queries}")
+        stream.sendall(len(answer).to_bytes(2, "big") + answer)
+
+
 def peer(binary, family):
-    management.fixtures(ROOT)
+    console.certificates(ROOT)
+    device_issuers(ROOT)
+    # The two Python processes generate independent defaults. Exchange only
+    # this run's NAS key inside the runner's private tmpfs before readiness.
+    key = ROOT / "nas.key"
+    key.touch(mode=0o600, exist_ok=False)
+    key.write_bytes(lab.KEY)
     af, address = SERVER[family]
     service = enrollment.Lab(binary, ROOT, [address])
-    configure(service, family)
     dns = LabDNS(family, pipe=False)
-    with socket.socket(af, socket.SOCK_DGRAM) as udp, service.process() as process:
+    tcp_dns = LabDNS(family, pipe=False)
+    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp:
+        tcp.bind((address, 53))
+        tcp.listen(1)
+        tcp.settimeout(3)
         udp.bind((address, 53))
         udp.settimeout(0.2)
-        (ROOT / "ready").touch()
         deadline = time.monotonic() + 90
-        while not (ROOT / "done").exists():
-            assert process.poll() is None and time.monotonic() < deadline
-            try:
-                request, source = udp.recvfrom(1024)
-            except socket.timeout:
-                continue
-            assert source[0] == CLIENT[family]
-            dns.record = int((ROOT / "record").read_text()) or None
-            reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-            (ROOT / "queries").write_text(str(dns.queries))
-            udp.sendto(reply, source)
-        assert dns.queries == int((ROOT / "expected").read_text())
+        for phase in PHASES:
+            configure(service, family, phase)
+            service.log = ROOT / f"{phase}.log"
+            with service.process() as process:
+                (ROOT / f"ready-{phase}").touch()
+                while not (ROOT / f"done-{phase}").exists():
+                    assert process.poll() is None and time.monotonic() < deadline
+                    try:
+                        request, source = udp.recvfrom(1024)
+                    except socket.timeout:
+                        continue
+                    assert source[0] == CLIENT[family]
+                    respond(dns, tcp_dns, udp, tcp, request, source)
+        assert (ROOT / "expected").read_text() == f"{dns.queries} {tcp_dns.queries}"
+        (ROOT / "finished").touch()
+
+
+def wait_for(marker):
+    deadline = time.monotonic() + 15
+    while not (ROOT / marker).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Resolver peer failed to reach {marker}")
+        time.sleep(0.05)
+
+
+def restart(phase):
+    previous = PHASES[PHASES.index(phase) - 1]
+    (ROOT / f"done-{previous}").touch()
+    wait_for(f"ready-{phase}")
 
 
 class SystemResolver:
     def __init__(self, family):
         self.family = self.record = family
         self.queries = 0
+        self.tcp_queries = 0
+        self.truncate = False
 
     def __call__(self, name):
         assert name == "radix.test"
         af, address = SERVER[self.family]
-        (ROOT / "record").write_text(str(self.record))
+        prefix = "tcp:" if self.truncate else ""
+        (ROOT / "record").write_text(prefix + str(self.record))
+        if self.truncate:
+            self.tcp_queries += 1
         self.queries += 1
         try:
             # The absolute name suppresses search suffixes. Require an actual
             # question at the peer, including for retries after negative data.
             answers = socket.getaddrinfo(name + ".", None, af, socket.SOCK_STREAM)
         finally:
-            assert int((ROOT / "queries").read_text()) == self.queries
+            assert (ROOT / "queries").read_text() == f"{self.queries} {self.tcp_queries}"
         assert [(item[0], item[4][0]) for item in answers] == [(af, address)]
         return answers[0][4][0]
 
+    def expect_failure(self, operation):
+        prior = self.queries
+        try:
+            operation()
+        except socket.gaierror as error:
+            if self.record == "timeout":
+                assert error.errno == socket.EAI_AGAIN
+            else:
+                assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+        else:
+            raise AssertionError("Operation succeeded without a matching DNS record")
+        assert self.queries == prior + 1
+
+    def truncated(self, operation):
+        prior = self.tcp_queries
+        self.truncate = True
+        try:
+            result = operation()
+            assert self.tcp_queries == prior + 1
+            return result
+        finally:
+            self.truncate = False
+
     def interrupt(self, operation, snapshot):
         before = snapshot()
-        for self.record in (0, 6 if self.family == 4 else 4):
-            try:
-                operation()
-            except socket.gaierror as error:
-                assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
-            else:
-                raise AssertionError("Operation succeeded without a matching DNS record")
-            assert snapshot() == before
-        self.record = self.family
+        other = 6 if self.family == 4 else 4
+        try:
+            for self.record in (0, other, "timeout"):
+                self.expect_failure(operation)
+                assert snapshot() == before
+            for self.record in (0, other):
+                self.truncated(lambda: self.expect_failure(operation))
+                assert snapshot() == before
+        finally:
+            self.record = self.family
+
+    @contextmanager
+    def silence(self):
+        def reconnect():
+            with radsec_socket(self):
+                raise AssertionError("Unexpected reconnect during DNS loss")
+
+        self.record = "timeout"
+        try:
+            self.expect_failure(reconnect)
+            count = self.queries
+            yield
+            assert self.queries == count
+            self.expect_failure(reconnect)
+        finally:
+            self.record = self.family
+
+
+def audit_window(admin, db, resolve):
+    # Use the persisted UTC instant even if the test crosses a minute boundary.
+    stamp, = db.execute("SELECT created_at FROM audit_logs WHERE action='device_disabled'").fetchone()
+
+    def page(instant):
+        minute = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(instant))
+        query = urlencode({"action": "device_disabled", "from": minute, "to": minute, "limit": 10})
+        return admin.request("/console/audit?" + query)[1]
+
+    assert m3.DEVICE not in page(stamp - 60)
+    resolve.interrupt(lambda: page(stamp), lambda: m3.snapshot(db))
+    assert m3.DEVICE in resolve.truncated(lambda: page(stamp))
+    assert m3.DEVICE not in page(stamp + 60)
+
+
+def console_revocation(root, db, address, resolve):
+    viewer = console.Client(root, address, resolve=resolve)
+    viewer.login(m3.VIEWER)
+    _, result = viewer.post("/console/diagnostics", address=address, limit=1)
+    assert "0 matching grants returned" in result and m3.DEVICE not in result
+    fields = dict(device=m3.DEVICE, reason="retired")
+    before = m3.snapshot(db)
+    viewer.post("/console/enforcement/review", expect=403, **fields)
+    viewer.apply("enforcement", "0" * 64, expect=403)
+    assert m3.snapshot(db) == before
+
+    admin = console.Client(root, address, resolve=resolve)
+    admin.login(m3.ADMIN)
+    confirmation, _ = admin.review("enforcement", **fields)
+    issued = db.execute("SELECT cert_id FROM certificate_issuances ORDER BY cert_id").fetchall()
+    assert len(issued) == 2 and m3.snapshot(db) == before
+
+    # A failed lookup cannot consume a pending confirmation. Only a request
+    # that reaches the server may commit it, and then only once.
+    def apply():
+        return admin.apply("enforcement", confirmation, expect=303)
+
+    resolve.interrupt(apply, lambda: m3.snapshot(db))
+    headers, _ = resolve.truncated(apply)
+    assert headers["Location"] == f"/console/enforcement?device={m3.DEVICE}"
+    _, page = admin.request(headers["Location"])
+    assert "Revocation committed" in page and "Unknown" in page
+    assert dict(db.execute("SELECT id,status FROM devices")) == {m3.DEVICE: "disabled", "b": "active"}
+    assert db.execute("SELECT cert_id FROM revocation_outbox ORDER BY cert_id").fetchall() == issued
+    expected = [(key, "owner", "retired") for (key,) in issued]
+    assert db.execute("""SELECT cert_id,actor,reason FROM certificate_revocations
+                         ORDER BY cert_id""").fetchall() == expected
+    assert db.execute("""SELECT target_id,actor,reason FROM audit_logs
+                         WHERE action='certificate_revoked' ORDER BY target_id""").fetchall() == expected
+    assert db.execute("""SELECT target_id FROM audit_logs
+                         WHERE action='device_disabled'""").fetchall() == [(m3.DEVICE,)]
+    committed = m3.snapshot(db)
+    admin.apply("enforcement", confirmation, expect=409)
+    audit_window(admin, db, resolve)
+    assert m3.snapshot(db) == committed
+    return [confirmation.encode(), *(v.encode() for client in (viewer, admin)
+                                     for v in (client.cookie.split("=", 1)[1], client.csrf))]
+
+
+@contextmanager
+def radsec_socket(resolve):
+    # Resolve on every connection. Never use the UDP peer as a fallback.
+    host = resolve("radix.test")
+    with socket.create_connection((host, radsec.PORT), timeout=5) as wire, \
+            patch.object(lab, "KEY", b"radsec"):
+        assert wire.family == SERVER[resolve.family][0]
+        assert wire.getsockname()[0] == CLIENT[resolve.family]
+        wire.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        yield wire
+
+
+@contextmanager
+def radsec_link(resolve):
+    with radsec_socket(resolve) as wire:
+        yield wire.sendall, lambda: wire.recv(65536)
+
+
+def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
+    """Keep one authenticated stream while new connections cannot resolve the server name."""
+    family = resolve.family
+    host = SERVER[family][1]
+    shared = "192.0.2.30" if family == 4 else "2001:db8:30::1"
+    slots = control.Inventory()
+    config = admin.root / "enrollment.toml"
+
+    def row(grant, vlan):
+        event = diagnostics.event(db, grant, "lab", family, vlan, "TLS1.3")
+        event.update(transport="radsec", tls_group=m1.HYBRID,
+                     transport_tls_version="TLS1.3", transport_tls_group=m1.HYBRID)
+        return event
+
+    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve) as wire:
+        nas = radsec.Nas(admin.root, (wire.sendall, lambda: wire.recv(65536)), groups=m1.BOTH)
+        nas.run(nas.tls.do_handshake)
+        assert nas.tls.version() == "TLSv1.3"
+
+        def authenticate(name, **options):
+            return m1.authenticate(peer_dir, db, host, "TLS1.3", cert=name, send_fn=nas.send,
+                                   mode="required", groups=m1.BOTH, **options)
+
+        a = authenticate(cert)
+        b = authenticate("b", expected_vlan=20)
+        admin.private.extend((a, b, shared.encode()))
+        slots.grants = {control.HELD: a, control.SIBLING: b}
+        for session, grant in slots.grants.items():
+            control.account(nas, m2.START, session, grant, (shared,))
+        old, survivor = row(a, 10), row(b, 20)
+        old["policy_version"] = 3
+        assert search(shared) == [survivor, old]
+        admin.private.extend(console_revocation(admin.root, db, host, resolve))
+        old["revoked"] = True
+        assert search(shared) == [survivor, old]
+        committed = m3.snapshot(db)
+
+        def attempt(token=m3.ADMIN):
+            return control.operator(admin.binary, config, control.HELD, a, token=token)
+
+        with resolve.silence():
+            with attempt(m3.VIEWER) as proc:
+                control.expect_result(proc, "denied")
+            control.check_no_request(wire)
+            for code, outcome in ((lab_disconnect.NAK, "nak"), (lab_disconnect.ACK, "ack")):
+                with attempt() as proc:
+                    observed = slots.observe(proc, control.HELD)
+                    enforcement.send(proc, observed)
+                    request = control.received_request(nas, slots, control.HELD, observed)
+                    if code == lab_disconnect.ACK:
+                        assert slots.grants.pop(control.HELD) == a
+                    control.answer(nas, request, code)
+                    control.expect_result(proc, outcome)
+                control.account(nas, m2.INTERIM, control.SIBLING, b)
+                assert m3.snapshot(db) == committed
+            assert slots.grants == {control.SIBLING: b}
+        assert m3.snapshot(db) == committed
+
+        # Neither the ACK nor the independent inventory update closes accounting.
+        assert search(shared, m3.ADMIN) == [survivor, old]
+        m2.owners(db, ("lab", udp_grant), ("lab", a), ("lab", b))
+        control.account(nas, m2.STOP, control.HELD, a)
+        old["closed"] = True
+        assert search(shared) == [survivor, old]
+        m2.owners(db, ("lab", udp_grant), ("lab", b))
+        m2.addresses(db, a, shared, expired=True)
+        m2.addresses(db, b, shared)
+        authenticate(cert, expected="reject_revoked")
+        admin.private.append(authenticate("b", expected_vlan=20))
+        assert m3.snapshot(db)[:4] == committed[:4]
+        # Close only the extra lab session after proving B survived.
+        control.account(nas, m2.STOP, control.SIBLING, b)
+        m2.owners(db, ("lab", udp_grant))
+        nas.close()
+
+
+def radsec_history(root, peer_dir, db, resolve, certs, udp_grant, search, private):
+    family = resolve.family
+    host = SERVER[family][1]
+    # The opposite family exists only in accounting data, never as a route.
+    reported = m2.FIRST if family == 4 else m2.V4_HOST
+    session = m2.SESSION + b"-radsec"
+
+    def connect(stream):
+        nas = radsec.Nas(root, stream, groups=m1.BOTH)
+        nas.run(nas.tls.do_handshake)
+        assert nas.tls.version() == "TLSv1.3"
+        return nas
+
+    with radsec_link(resolve) as stream:
+        nas = connect(stream)
+        for cert in certs:
+            m1.authenticate(peer_dir, db, host, "TLS1.3", cert=cert, send_fn=nas.send,
+                            mode="required", groups=m1.BOTH, expected="reject_revoked")
+        grant = m1.authenticate(peer_dir, db, host, "TLS1.3", cert="b", send_fn=nas.send,
+                                mode="required", groups=m1.BOTH, expected_vlan=20)
+        private.extend((grant, session))
+        m2.acknowledge(nas.send, m2.request(m2.START, grant, session=session, addresses=(reported,)))
+        nas.close()
+    m2.owners(db, ("lab", udp_grant), ("lab", grant))
+    row = diagnostics.event(db, grant, "lab", family, 20, "TLS1.3")
+    row.update(transport="radsec", tls_group=m1.HYBRID,
+               transport_tls_version="TLS1.3", transport_tls_group=m1.HYBRID)
+    assert search(reported) == [row]
+
+    def stop():
+        with radsec_link(resolve) as stream:
+            nas = connect(stream)
+            m2.acknowledge(nas.send, m2.request(m2.STOP, grant, session=session))
+            nas.close()
+
+    resolve.interrupt(stop, lambda: db.execute("PRAGMA data_version").fetchone())
+    m2.owners(db, ("lab", udp_grant), ("lab", grant))
+    m2.addresses(db, grant, reported)
+    assert search(reported, m3.ADMIN) == [row]
+    resolve.truncated(stop)
+    m2.owners(db, ("lab", udp_grant))
+    m2.addresses(db, grant, reported, expired=True)
+    row["closed"] = True
+    assert search(reported) == [row]
+
+
+def session_history(root, db, resolve, post, certs, admin):
+    private = admin.private
+    family = resolve.family
+    address = SERVER[family][1]
+    shared, rotated, prefix = ((m2.V4_HOST, "192.0.2.11", "192.0.2.10/31") if family == 4
+                               else (m2.FIRST, m2.ROTATED, m2.PREFIX))
+
+    def search(value, token=m3.VIEWER, **options):
+        return post(management.SEARCH, dict(address=value, limit=10), token=token, **options)
+
+    # /run is mounted noexec. Build the peer in a private temporary directory
+    # and link only the lab trust anchor and client credentials it needs.
+    with tempfile.TemporaryDirectory() as tmp, m2.accounting(address, source=CLIENT[family]) as send:
+        peer_dir = Path(tmp)
+        assert m1.build_peer(peer_dir)
+        (peer_dir / "ca.pem").symlink_to(root / "ca.pem")
+        for cert in (*certs, "b"):
+            for suffix in (".pem", ".key"):
+                (peer_dir / (cert + suffix)).symlink_to(root / (cert + suffix))
+
+        def authenticate(cert, **options):
+            with m1.transport(address, source=CLIENT[family]) as transmit:
+                return m1.authenticate(peer_dir, db, address, "TLS1.3", cert=cert,
+                                       mode="required", groups=m1.BOTH, send_fn=transmit, **options)
+
+        for invalid in (dict(name="wrong.test"), dict(cert="b")):
+            with radsec_link(resolve) as stream:
+                radsec.deny(root, stream, db, groups=m1.BOTH, **invalid)
+        private.append(authenticate(certs[0]))
+        a = authenticate(certs[-1])
+        private.append(a)
+        old = diagnostics.event(db, a, "lab", family, 10, "TLS1.3")
+        old.update(policy_version=3, tls_group=m1.HYBRID)
+        m2.acknowledge(send, m2.request(m2.START, a, addresses=(shared,)))
+        m2.acknowledge(send, m2.request(m2.INTERIM, a, addresses=(rotated,)))
+        m2.owners(db, ("lab", a))
+        assert search(shared) == search(rotated) == [old]
+        radsec_outage(admin, peer_dir, db, resolve, certs[-1], a, search)
+        old["revoked"] = True
+        assert search(shared) == [old]
+        m2.owners(db, ("lab", a))
+        for cert in certs:
+            authenticate(cert, expected="reject_revoked")
+
+        # Reuse the NAS session ID and address. A late report must neither
+        # give B the rotated address nor close B's accounting binding.
+        b = authenticate("b", expected_vlan=20)
+        private.append(b)
+        current = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
+        current["tls_group"] = m1.HYBRID
+        m2.acknowledge(send, m2.request(m2.START, b, addresses=(shared,)))
+        old["closed"] = True
+        for status in (m2.START, m2.INTERIM, m2.STOP):
+            m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
+            m2.owners(db, ("lab", b))
+            m2.addresses(db, a, shared, rotated, expired=True)
+            m2.addresses(db, b, shared)
+        search(shared, m3.DISABLED, expected=403)
+        resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
+        assert resolve.truncated(lambda: search(shared)) == [current, old]
+        for token in (m3.VIEWER, m3.ADMIN):
+            assert search(shared, token) == search(prefix, token) == [current, old]
+            assert search(rotated, token) == [old]
+        radsec_history(root, peer_dir, db, resolve, certs, b, search, private)
+        assert search(shared) == [current, old]
+
+        # The UDP accounting session must outlive both changes to EAP trust.
+        committed = m3.snapshot(db)
+        for phase, reason in (("retired", "reject_untrusted"), ("restored", "reject_revoked")):
+            restart(phase)
+            admin.log = root / f"{phase}.log"
+            authenticate(certs[0], expected=reason)
+            authenticate(certs[1], expected="reject_revoked")
+            private.append(authenticate("b", expected_vlan=20))
+            assert search(shared) == [current, old]
+            m2.owners(db, ("lab", b))
+            m2.addresses(db, b, shared)
+            assert m3.snapshot(db) == committed
+
+
+def rotate_issuer(issuer, db, address, resolve):
+    root = issuer.root
+    issuer.log = root / "initial.log"
+    first = enrollment.csr(root, "first")
+    first_token = issuer.invite(first)
+
+    def issue(**options):
+        return issuer.post(address, first_token, first, groups=m1.BOTH, **options)
+
+    resolve.interrupt(issue, lambda: enrollment.snapshot(db))
+    issue(name="wrong.test", expected=None)
+    original = resolve.truncated(issue)
+    assert issue() == original
+    old = enrollment.install(root, "first", original, "prior")
+    issued = enrollment.snapshot(db)
+    restart("renewal")
+    issuer.log = root / "renewal.log"
+    issue(expected=403)
+    assert enrollment.snapshot(db) == issued
+
+    second = enrollment.csr(root, "second")
+    token = issuer.invite(second)
+
+    def renew(cert=old, **options):
+        return issuer.post(address, token, second, renew=True, cert=cert, groups=m1.BOTH, **options)
+
+    pending = enrollment.snapshot(db)
+    renew(cert="b", expected=403)
+    renew(name="wrong.test", expected=None)
+    resolve.interrupt(renew, lambda: enrollment.snapshot(db))
+    assert enrollment.snapshot(db) == pending
+    replacement = resolve.truncated(renew)
+    committed = enrollment.snapshot(db)
+
+    # Model a lost response. Reuse the original proof only after restarting
+    # with the same signer and recovering DNS. Never create a third receipt.
+    restart("retry")
+    issuer.log = root / "retry.log"
+    resolve.interrupt(renew, lambda: enrollment.snapshot(db))
+    assert resolve.truncated(renew) == replacement and enrollment.snapshot(db) == committed
+    new = enrollment.install(root, "second", replacement, "ca")
+
+    def issuer_id(name):
+        der = ssl.PEM_cert_to_DER_cert((root / f"{name}.pem").read_text())
+        return hashlib.sha256(der).hexdigest()
+
+    assert old != new and issuer_id("prior") != issuer_id("ca")
+    assert db.execute("""SELECT c.id,c.issuer_id,c.user_id,c.device_id,i.prior_cert_id
+                         FROM certificate_issuances i JOIN certificates c ON c.id=i.cert_id
+                         ORDER BY i.rowid""").fetchall() == [
+        (old, issuer_id("prior"), "alice", m3.DEVICE, None),
+        (new, issuer_id("ca"), "alice", m3.DEVICE, old)]
+    return old, new
 
 
 def exercise(binary, root, family, resolve):
     address = SERVER[family][1]
     issuer = enrollment.Lab(binary, root, [address], resolve=resolve)
     admin = management.Management(binary, root, [address], resolve=resolve)
-    admin.log = issuer.log
     admin.mode = issuer.mode = "required"
     with closing(sqlite3.connect(issuer.path)) as db:
         db.execute("PRAGMA foreign_keys=ON")
         enrollment.provision(root, db)
-        previous = None
-        for name in ("first", "second"):
-            request = enrollment.csr(root, name)
-            token = issuer.invite(request)
-
-            def issue(**options):
-                return issuer.post(address, token, request, renew=previous is not None,
-                                   cert=previous, groups=m1.BOTH, **options)
-
-            resolve.interrupt(issue, lambda: enrollment.snapshot(db))
-            issue(name="wrong.test", expected=None)
-            leaf = issue()
-            assert issue() == leaf
-            previous = enrollment.install(root, name, leaf, "ca")
-        assert db.execute("SELECT count(*) FROM certificate_issuances").fetchone() == (2,)
+        certs = rotate_issuer(issuer, db, address, resolve)
+        admin.log = issuer.log
 
         def post(route, data, **options):
             return admin.post(address, route, data, groups=m1.BOTH, **options)
@@ -160,31 +637,46 @@ def exercise(binary, root, family, resolve):
         key = dict(device=m3.DEVICE)
         change = dict(key, expected_version=1, vlan=30)
         post(management.GET, key, cert=None, expected=None)
-        post(management.SET, change, token=m3.VIEWER, expected=403)
+        before = management.snapshot(db)
+        resolve.truncated(lambda: post(management.SET, change, token=m3.VIEWER, expected=403))
+        assert management.snapshot(db) == before
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=1)
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
-        assert post(management.SET, change) == dict(vlan=30, policy_version=2)
+        assert resolve.truncated(lambda: post(management.SET, change)) == dict(vlan=30, policy_version=2)
         undo = dict(key, expected_version=2, restore_version=1)
-        assert post(management.ROLLBACK, undo) == dict(vlan=10, policy_version=3)
+        resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
+        restored = resolve.truncated(lambda: post(management.ROLLBACK, undo))
+        assert restored == dict(vlan=10, policy_version=3)
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
+        session_history(root, db, resolve, post, certs, admin)
+        assert post(management.GET, dict(device="b"), token=m3.VIEWER) == dict(vlan=20, policy_version=1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    logs = issuer.log.read_bytes()
-    assert all(value not in logs for value in issuer.private + admin.private)
+    (root / "expected").write_text(f"{resolve.queries} {resolve.tcp_queries}")
+    (root / "done-restored").touch()
+    wait_for("finished")
+    for phase in PHASES:
+        logs = (root / f"{phase}.log").read_bytes()
+        assert all(value not in logs for value in issuer.private + admin.private)
 
 
 def client(binary, family):
-    deadline = time.monotonic() + 15
-    while not (ROOT / "ready").exists():
-        if time.monotonic() > deadline:
-            raise TimeoutError("Resolver peer failed to become ready")
-        time.sleep(0.05)
+    wait_for("ready-initial")
+    key = ROOT / "nas.key"
+    lab.KEY = key.read_bytes()
+    key.unlink()
+    assert len(lab.KEY) == 48
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
-    (ROOT / "expected").write_text(str(resolve.queries))
-    (ROOT / "done").touch()
-    print(f"IPv{family} system DNS across veth: {resolve.queries} single-family queries.")
-    print("Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.")
+    print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
+          f"{resolve.tcp_queries} same-family TCP retries.")
+    print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
+    print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
+    print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
+    print("Console revocation committed once. B stayed active. Live enforcement unknown.")
+    print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
+    print("RadSec Disconnect used the original stream during DNS loss. B kept its binding.")
+    print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
 
 
 if __name__ == "__main__":

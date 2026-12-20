@@ -16,11 +16,14 @@ SUFFIX = {"A": 11, "B": 12, "R10": 110, "R20": 120}
 TARGET = {"A": "R10", "B": "R20"}
 FAMILIES = {4: socket.AF_INET, 6: socket.AF_INET6}
 ROTATED = "2001:db8:1::21"
-PHASES = ("isolated", "admitted", "rotated", "revoked", "removed")
+PHASES = ("isolated", "admitted", "rotated", "offline", "revoked", "removed", "late")
+CUT_OFF = ("removed", "late")
 
 
 def address(role, version, phase=None):
-    if role == "A" and version == 6 and phase in ("rotated", "revoked", "removed"):
+    # After late accounting, explicitly bind new probes to the deprecated
+    # address again. Both addresses remain assigned throughout removal.
+    if role == "A" and version == 6 and phase in ("rotated", "offline", "revoked", "removed"):
         return ROTATED
     prefix = {4: "192.0.2.", 6: "2001:db8:1::"}[version]
     return prefix + str(SUFFIX[role])
@@ -85,7 +88,7 @@ def resource(role):
                     version = listeners[sock]
                     if source[0] != address(owner, version, phase):
                         raise AssertionError(f"{role} accepted an unexpected IPv{version} source")
-                    connections[conn] = (version, source[0])
+                    connections[conn] = (version, source[0], source[1])
                     continue
                 payload = sock.recv(16)
                 if not payload:
@@ -126,7 +129,7 @@ def echo(sock, version, replies):
         reply.extend(data)
     if reply != nonce:
         raise AssertionError("Unrelated TCP reply")
-    replies.append([version, sock.getsockname()[0], nonce.hex()])
+    replies.append([version, *sock.getsockname()[:2], nonce.hex()])
 
 
 def blocked(role, target, version, phase):
@@ -168,7 +171,7 @@ def client(role):
                 # including during the final write that should be blocked.
                 if phase != "isolated" and held[version].getsockname()[0] != address(role, version):
                     raise AssertionError(f"Changed source on {role}'s held IPv{version} flow")
-                if phase == "removed" and role == "A":
+                if phase in CUT_OFF and role == "A":
                     # Require a write on the original connection and a read
                     # timeout. The resource independently reports delivery.
                     sock = held[version]
@@ -214,17 +217,23 @@ def check(phase):
     for sender, receiver in TARGET.items():
         replies, denied, sent = json.loads(marker(f"{phase}-{sender}").read_text())
         receipts, delivered = json.loads(marker(f"{phase}-{receiver}").read_text())
-        allowed = phase != "isolated" and not (phase == "removed" and sender == "A")
+        allowed = phase != "isolated" and not (phase in CUT_OFF and sender == "A")
         # Check the held and fresh peer addresses seen by the resource in order.
         expected = [(v, address(sender, v, when)) for v in (4, 6)
                     for when in ("admitted", phase)] if allowed else []
         paths = ["cross"] if allowed else ["fresh", "cross"]
-        if phase == "removed" and sender == "A":
+        if phase in CUT_OFF and sender == "A":
             paths.insert(0, "held")
         if denied != [[v, path] for v in (4, 6) for path in paths]:
             raise AssertionError(f"Incomplete isolation checks for {sender} during {phase}")
-        if replies != receipts or [(v, source) for v, source, _ in receipts] != expected:
+        if replies != receipts or [(v, source) for v, source, _, _ in receipts] != expected:
             raise AssertionError(f"Incomplete or unexpected traffic for {sender} during {phase}")
+        if allowed:
+            baseline, _ = json.loads(marker(f"admitted-{receiver}").read_text())
+            for index in (0, 2):
+                held, fresh = receipts[index:index + 2]
+                if held[:3] != baseline[index][:3] or fresh[:3] == held[:3]:
+                    raise AssertionError(f"Unexpected TCP connection for {sender} during {phase}")
         if [(v, r) for v, r, _ in sent] != [(v, r) for v in (4, 6) for r in TARGET.values()]:
             raise AssertionError(f"Incomplete UDP probes from {sender} during {phase}")
         expected_udp = [[v, nonce] for v, r, nonce in sent if allowed and r == receiver]

@@ -80,11 +80,17 @@ python3 tests/udp_disconnect.py target/debug/radix-server
 python3 tests/radsec_disconnect.py target/debug/radix-server
 ```
 
+检查输出是否包含 `Duplicate Disconnect and delayed ACK preserved B after session reuse`。合成 NAS 在 B 的计费 Start 到达前把旧会话号分配给 B。测试再次投递 A 的原请求，并检查迟到的 ACK 无法让另一次操作成功。
+
+测试还会在对端移除 A 后终止驱动和服务进程。预期输出包含 `Post-removal crash preserved B and separated revocation from closure`。重启后，即使 B 的计费 Start 尚未到达，重新查询对端也必须阻止重试。
+
 第二项测试在回环临时端口上使用 UDP 和 RadSec 合成对端，检查设备 B 的会话在重启、迟到事件、会话号复用和应答丢失后是否保持不变。预期输出包含 `Synthetic Disconnect: paired loopback UDP`、`Synthetic Disconnect: reused RadSec over loopback TCP` 和 `Hardware removal and endpoint traffic remain unknown.`
 
-第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。
+第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。请留出 UDP 18146–18147 端口。预期输出为 `IPv4 restart and reassignment preserved B without a second Disconnect`，IPv6 也应有对应输出。[单栈测试](#验证单栈无回退)在无回退路由时重复验证。
 
-第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。检查反向 Disconnect 的 ACK、NAK、应答丢失、角色授权，以及目标会话和对照会话的计费。
+第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
+
+第四项测试还会在合成 NAS 移除 A 后、发回 ACK 或 Stop 前强制终止测试启动的 Radix 子进程。脚本检查遗留套接字，用原数据库重启，在收到 B 迟到的 Start 前核对 B 已接手的会话。预期输出 `RadSec daemon crash left the result unknown. Fresh inventory protected B.`。测试使用私有临时目录，无需手动清理套接字。
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
@@ -123,11 +129,21 @@ python3 tests/console.py target/debug/radix-server
 
 IPv4、IPv6 和双栈监听配置各应输出 `Console pages, roles, workflows and recovery passed`。如需用自己的实验凭据在浏览器中打开管理台，参见[启用浏览器管理台](deployment.md#启用浏览器管理台)。
 
+用一次性 Linux 环境测试浏览器原生选证。准备 Google Chrome、`libnss3-tools`、OpenSSL、`iproute2` 和用于建立命名空间的 `sudo`。确认 Chrome 沙箱可用，以非 root 用户运行。
+
+```sh
+bash tests/isolated-resolver.sh target/debug/radix-server --browser
+```
+
+预期输出 `IPv6 Chrome mTLS passed. Missing certificate denied. Fresh profile recovered.`。IPv4 轮次的行首为 `IPv4`。Chrome 使用临时配置和静态主机名映射直连登录页。独立 HTTPS 客户端检查停用账号、只读用户和管理员的令牌权限，不提交撤权。另行运行[系统 DNS 测试](#验证单栈无回退)。
+
 要验证独立管理台监听器上的操作员访问、按项授权和记录分页，请在现有令牌管理台测试完成后运行操作员管理台测试。
 
 ```sh
 python3 tests/operator_console.py target/debug/radix-server
 ```
+
+每种网络配置均应输出 `Restore rejected extra audit access and a missing invitation. Operator roles preserved.`。测试先检查两个内容不一致的副本，再从正确的备份恢复并启动服务。分别验证仅有诊断权限的只读用户和管理员的访问范围，以及已停用的操作员无法登录。
 
 要在浏览器中试用操作员，请按[启用浏览器管理台](deployment.md#启用浏览器管理台)配置独立监听器，从可信主机创建第一位管理员。在 **操作员管理** 中创建独立操作员并分配权限，在 **我的操作员账户** 中使用受信任的认证器登记 Passkey。
 
@@ -163,7 +179,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
+检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。每种网络配置还应输出 `Recovered MCP viewer rotation, rollback and restart passed` 和 `Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
 
 ## 验证单栈无回退
 
@@ -176,7 +192,17 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。无记录或应答地址族错误时必须阻止写入。恢复记录后，两种单栈环境均应输出 `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.`。外部 DNS、实际路由与终端连通性仍需现场验证。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 测试前后另有两次查询超时。每种单栈环境约多用 22 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+
+第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。
+
+第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
+
+为 OpenSSL 测试客户端准备可执行程序的私有临时目录。第二个脚本还会在隔离链路上通过 UDP 执行 EAP-TLS 认证和计费，按撤权发生的 UTC 分钟筛选审计记录，在会话号复用后按主机地址和前缀核对 A、B 的历史。预期输出 `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.`。浏览器选证和终端连通性需要单独观察。
+
+同一实验在每次建立 RadSec 连接时解析 `radix.test`。合成 NAS 先尝试错误的服务器名称和未固定的证书，再使用已固定的凭据。重连期间 DNS 失败，B 的两个计费绑定都应保持打开。预期输出 `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.`。审计结果中另一地址族的地址来自合成计费数据。
+
+[反向请求测试](../m3.md#reverse-radsec-during-dns-loss)保留原 RadSec 连接。脚本确认新连接无法解析服务端名称，只读用户无权发送请求。管理员首次收到 NAK，重新核对会话后再次请求并收到 ACK。预期输出 `RadSec Disconnect used the original stream during DNS loss. B kept its binding.`。DNS 恢复后核对审计结果，只有匹配 A 的 Stop 才应关闭其计费记录。测试在清理阶段关闭额外的 B 会话。
 
 第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 
@@ -189,7 +215,9 @@ cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。模拟 NAS 返回 Disconnect ACK 后，两台设备的 IPv4 和 IPv6 流量都应保持畅通。脚本将 A 移出 VLAN 10 后，只有 B 的 UDP 报文仍能送达授权资源，已有 TCP 连接和新连接也仅 B 能正常传输数据。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。脚本暂不投递待处理的控制请求，超时后只终止自己启动的 Radix 子进程。预期输出 `Both devices passed traffic while Radix was offline. Stale observation rejected.`。服务重启后拒绝 A 的两张证书。即便模拟 NAS 返回 Disconnect ACK，两台设备的 IPv4 和 IPv6 流量仍应畅通。
+
+由脚本将 A 移出 VLAN 10。核对两种地址族的 `removed` 和 `late` 结果。A 的新 IPv6 探针先使用轮换后的地址，再使用已弃用的原地址。只有 B 的 UDP 报文仍能送达授权资源，已有和新建 TCP 连接也仅 B 能正常传输数据。预期输出 `Late accounting preserved both B bindings and dual-stack isolation.`。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
 
 ## 核对 RouterOS 有线试点记录
 
@@ -201,6 +229,8 @@ mkdir -p data
 ```
 
 按[单次试验记录说明](../routeros.md#offline-record-checks)填写模板，用仅在本次试验中有效的匿名数字代号表示端口、授权和会话。未观测的字段保留 `null`。不要写入私有标识、凭据或抓包内容，也不要将真实记录提交到仓库。
+
+对两台设备分别验证 IPv4 和 IPv6，用 `held_before` 和 `held` 记录同一连接在撤权前后能否传输数据，用 `fresh` 记录新连接的结果。在执行控制前核对目标，在控制后、重新认证前核对保留的会话。将实测的 `port`、`grant`、`session` 分别填入 `revocation.target` 和 `revocation.survivor`，预期依次对应 A 和 B。旧记录缺少这些证据时，A06 和 A11 保持 `unknown`。切勿按预期结果补填。
 
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json

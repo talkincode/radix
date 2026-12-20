@@ -80,11 +80,17 @@ python3 tests/udp_disconnect.py target/debug/radix-server
 python3 tests/radsec_disconnect.py target/debug/radix-server
 ```
 
+Look for `Duplicate Disconnect and delayed ACK preserved B after session reuse`. The synthetic NAS gives B the old session ID before B’s accounting Start arrives. The test delivers A’s original request twice and checks that the delayed ACK cannot complete a different attempt.
+
+The same test also kills the driver and server after the peer removes A. Expect `Post-removal crash preserved B and separated revocation from closure`. After restart, a fresh observation must stop a retry before B’s Start reaches accounting.
+
 The second test uses temporary loopback ports for synthetic UDP and RadSec peers. It checks that B retains its session across restarts, late events, session ID reuse and lost replies. Look for `Synthetic Disconnect: paired loopback UDP`, `Synthetic Disconnect: reused RadSec over loopback TCP` and `Hardware removal and endpoint traffic remain unknown.`
 
-The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. It exercises a valid ACK, NAK, timeout and refusal before dispatch.
+The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. Keep UDP ports 18146–18147 free. It tests ACK, NAK, timeout and refusal before dispatch. Expect `IPv4 restart and reassignment preserved B without a second Disconnect` and the same message for IPv6. The [single-stack runner](#verify-each-stack-without-fallback) repeats this test without a fallback route.
 
-The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. It checks reverse Disconnect ACK, NAK, loss, role checks and accounting for the target and comparison sessions.
+The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. Leave TCP port 18644 free. It checks reverse Disconnect ACK, NAK, loss, roles and accounting. Expect `RadSec restart refused stream inheritance and preserved both B bindings` after each loopback address. The isolated runner repeats the check with the other address family unreachable.
+
+The fourth test also kills its own Radix child after the synthetic NAS removes A but before an ACK or Stop. It checks the stale socket, restarts with the original database and presents B’s new ownership before B’s delayed Start. Expect `RadSec daemon crash left the result unknown. Fresh inventory protected B.` The test uses a private temporary directory. No manual socket cleanup is needed.
 
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
@@ -123,11 +129,21 @@ python3 tests/console.py target/debug/radix-server
 
 Expect `Console pages, roles, workflows and recovery passed` for each IPv4, IPv6 and dual-stack listener configuration. To open the console in a browser with your own lab credentials, follow [Enable the browser console](deployment.md#enable-the-browser-console).
 
+To test native client certificate selection, use a disposable Linux runner with Google Chrome, `libnss3-tools`, OpenSSL, `iproute2` and `sudo` for namespace setup. Run as a non-root user with a working Chrome sandbox.
+
+```sh
+bash tests/isolated-resolver.sh target/debug/radix-server --browser
+```
+
+Expect `IPv6 Chrome mTLS passed. Missing certificate denied. Fresh profile recovered.` The IPv4 run prints the same line with `IPv4`. Chrome opens the sign-in page directly using a temporary profile and a static hostname mapping. A separate HTTPS client checks disabled, viewer and administrator tokens. No revocation is applied. Run the [system DNS test](#verify-each-stack-without-fallback) separately.
+
 For managed operator access, delegated capabilities and record pagination on the separate console listener, run the operator console test after the existing token-based test.
 
 ```sh
 python3 tests/operator_console.py target/debug/radix-server
 ```
+
+On each stack, expect `Restore rejected extra audit access and a missing invitation. Operator roles preserved.` The test checks two inconsistent copies before starting the service on a fresh restore. It signs in as a diagnostics-only viewer and an administrator, then checks that a disabled operator cannot sign in.
 
 To try managed operators in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console) and bootstrap a local administrator. Use **Operator management** to create separate operators and assign their capabilities. Use **My operator account** to enroll a Passkey with a trusted authenticator.
 
@@ -163,7 +179,7 @@ cargo build --locked --bin radix-server
 python3 tests/operations.py target/debug/radix-server
 ```
 
-Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
+Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. Also expect `Recovered MCP viewer rotation, rollback and restart passed` and `Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.` on each stack. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
 
 ## Verify each stack without fallback
 
@@ -176,7 +192,17 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. Missing and wrong-family answers must block writes. Restore the record and expect `Missing and wrong-family records blocked writes. Enrollment, renewal and policy rollback passed.` on each stack. External DNS, routing and endpoint access still need field tests.
+The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. The DNS peer deliberately drops one reply for each of enrollment, renewal, renewal retry after restart, VLAN change, rollback, console revocation, audit log filtering, address search and RadSec reconnect. Two further lookups time out around the reverse RadSec test. Allow about twenty-two extra seconds per stack. The script restores DNS after each failure sequence. Expect `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.` on each stack. The HTTPS client checks a viewer diagnostic search and denied writes, then retries an administrator’s pending confirmation. Expect `Console revocation committed once. B stayed active. Live enforcement unknown.` This checks stored state.
+
+The second script also sets the DNS truncation flag on selected UDP replies. Check the separate UDP and TCP counts for each stack. Every truncated reply must trigger exactly one TCP query to the same peer for the same record type. Expect `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.` A viewer’s VLAN change still returns HTTP 403 after successful resolution.
+
+The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
+
+Keep a private executable temporary directory available for the OpenSSL test client. The second script also runs EAP-TLS and accounting over the isolated UDP link. It looks up the exact UTC minute of revocation and compares the histories of A and B by host and prefix after a session ID is reused. Expect `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.` Browser certificate selection and endpoint connectivity need separate observations.
+
+The same lab resolves `radix.test` for every RadSec connection. The synthetic NAS tries a wrong server name and an unpinned certificate, then uses its pinned credential. DNS failures during reconnect must leave both of B’s bindings open. Expect `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.` The opposite-family address in the audit result is synthetic accounting data.
+
+For the [reverse request test](m3.md#reverse-radsec-during-dns-loss), leave the original RadSec connection open. The script verifies that new connections cannot resolve the server, a viewer cannot send a request and the admin receives a NAK followed by an ACK on a separate attempt. Expect `RadSec Disconnect used the original stream during DNS loss. B kept its binding.` Check the audit result after DNS recovery. Only A’s matching Stop should close its accounting record. The test closes the extra B session during cleanup.
 
 The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 
@@ -189,7 +215,9 @@ cargo build --locked --bin radix-server --example revocation_driver
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` Both devices must still exchange IPv4 and IPv6 traffic after the synthetic Disconnect ACK. After the script removes A from VLAN 10, only B can send UDP datagrams to its resource and exchange data over existing and new TCP connections. Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
+A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` The harness withholds a pending control request and kills its own Radix child after timeout. Expect `Both devices passed traffic while Radix was offline. Stale observation rejected.` The restarted service denies both A credentials. Even after the synthetic Disconnect ACK, both devices must still exchange IPv4 and IPv6 traffic.
+
+Only the harness removes A from VLAN 10. Follow the `removed` and `late` results for both families. New IPv6 probes from A use the rotated address first and then the deprecated original. Only B should reach its resource over existing and new TCP connections and UDP. Expect `Late accounting preserved both B bindings and dual-stack isolation.` Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
 
 ## Check a wired RouterOS pilot record
 
@@ -201,6 +229,8 @@ mkdir -p data
 ```
 
 Fill in [one run](routeros.md#offline-record-checks) using anonymous numeric aliases for ports, grants and sessions. Keep unknown values as `null`. Exclude private identifiers, credentials and packet captures. Never commit real records.
+
+For each device and family, verify delivery on the same open connection before (`held_before`) and after (`held`) revocation. Check new connections separately in `fresh`. Record the observed `port`, `grant` and `session` under `revocation.target` just before control and `revocation.survivor` afterward, before reauthentication. Expect A and B respectively. Older records without these observations leave A06 and A11 `unknown`. Never fill gaps from the expected result.
 
 ```sh
 python3 tools/routeros_pilot.py < data/pilot.json

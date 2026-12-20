@@ -53,8 +53,9 @@ def back_link(page):
 
 
 class Client:
-    def __init__(self, root, ip, cert="operator"):
+    def __init__(self, root, ip, cert="operator", *, resolve=None):
         self.ip = ip
+        self.resolve = resolve
         self.context = ssl.create_default_context(cafile=root / "ca.pem")
         if cert:
             self.context.load_cert_chain(root / f"{cert}.pem", root / f"{cert}.key")
@@ -74,8 +75,9 @@ class Client:
             headers.extend(("Content-Type: application/x-www-form-urlencoded",
                             f"Content-Length: {len(body)}"))
         wire = "\r\n".join(headers).encode() + b"\r\n\r\n" + body
+        ip = self.resolve("radix.test") if self.resolve else self.ip
         try:
-            with socket.create_connection((self.ip, management.PORT), timeout=5) as tcp:
+            with socket.create_connection((ip, management.PORT), timeout=5) as tcp:
                 with self.context.wrap_socket(tcp, server_hostname="radix.test") as tls:
                     tls.sendall(wire)
                     response = HTTPResponse(tls)
@@ -120,6 +122,22 @@ class Client:
         return self.post(f"/console/{page}/apply", confirmation=confirmation, expect=expect)
 
 
+def certificates(root):
+    management.fixtures(root)
+    # Browsers and strict system clients require the direct issuer key ID.
+    for name in ("server.ext", "client.ext"):
+        with (root / name).open("a") as extensions:
+            extensions.write("subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
+    for args in (
+        ("req", "-new", "-key", "server.key", "-subj", "/CN=server", "-out", "server.csr"),
+        ("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+         "-days", "2", "-set_serial", "10", "-extfile", "server.ext", "-out", "server.pem"),
+        ("x509", "-req", "-in", "operator.csr", "-CA", "other.pem", "-CAkey", "other.key",
+         "-days", "2", "-set_serial", "11", "-extfile", "client.ext", "-out", "operator.pem"),
+    ):
+        subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True, timeout=10)
+
+
 class Fixture(management.Management):
     def configure(self, mode, ca="other.pem"):
         super().configure(mode, ca)
@@ -139,18 +157,9 @@ post_quantum = "{mode}"
 """)
 
     def initialize(self):
-        management.fixtures(self.root)
+        certificates(self.root)
         m1.build_peer(self.root)
-        # Browsers and strict system clients require the direct issuer key ID.
-        for name in ("server.ext", "client.ext"):
-            with (self.root / name).open("a") as extensions:
-                extensions.write("subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
         for args in (
-            ("req", "-new", "-key", "server.key", "-subj", "/CN=server", "-out", "server.csr"),
-            ("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-             "-days", "2", "-set_serial", "10", "-extfile", "server.ext", "-out", "server.pem"),
-            ("x509", "-req", "-in", "operator.csr", "-CA", "other.pem", "-CAkey", "other.key",
-             "-days", "2", "-set_serial", "11", "-extfile", "client.ext", "-out", "operator.pem"),
             ("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
              "-nodes", "-subj", "/CN=second-operator", "-keyout", "second.key",
              "-out", "second.csr"),
