@@ -224,6 +224,8 @@ On each stack, check `DNS NXDOMAIN resolver results` for nine `EAI_NONAME` error
 
 Check `DNS REFUSED resolver results` for nine failures on each transport per stack. Expect `DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.` Verify the pending confirmation commits only once after resolution recovers.
 
+Look for `IPv6 Second outbox insert rolled back after DNS recovery. Fresh review committed once.` and the corresponding IPv4 line. A wrong-family TCP answer prevents submission. After DNS recovery the lab aborts the second outbox insert. Expect HTTP 503, then 409 on replay. Only a fresh review may commit. Check both credentials and B’s active status.
+
 The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
 
 Keep a private executable temporary directory available for the OpenSSL test client. The second script also runs EAP-TLS and accounting over the isolated UDP link. It looks up the exact UTC minute of revocation and compares the histories of A and B by host and prefix after a session ID is reused. Expect `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.` Browser certificate selection and endpoint connectivity need separate observations.
@@ -260,6 +262,8 @@ After restart, the delayed NAK must leave a new attempt unknown. Check both endp
 Only the harness removes A from VLAN 10. Follow the `removed`, `stop_failed` and `late` results for both families. New IPv6 probes from A use the rotated address first and then the deprecated original. Only B should reach its resource over existing and new TCP connections and UDP. Expect `Late accounting preserved both B bindings and dual-stack isolation.` Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
 
 In the [failed Stop exercise](ipv6.md#traffic-after-a-failed-accounting-stop), check five TCP receipts for A and four for B during `ack_only`. A holds one IPv4 connection and two IPv6 connections, one per address. In `removed`, `stop_failed` and `late`, expect zero TCP and UDP receipts for A, four TCP and two UDP receipts for B. The service is offline during `stop_failed`. After restart expect `Stop rollback survived restart. Retry closed only A without another Disconnect.`
+
+The [restore exercise](m5.md#restore-with-live-virtual-traffic) keeps the same bridge and sockets. In `restore_pending` the server is offline. In `restored` it runs from a verified copy. In each phase require zero TCP and UDP receipts for A, four TCP and two UDP receipts for B. Check for `Verified restore closed only B's reused slot. Original flows survived on both stacks.`
 
 ## Check a wired RouterOS pilot record
 

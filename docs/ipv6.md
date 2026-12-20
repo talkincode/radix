@@ -88,6 +88,10 @@ Before restoring DNS, send new Start, Interim and Stop reports for A over the co
 
 Restore DNS with a truncated reply and a same-family TCP retry. The old session must receive HTTP 403. After sign-in, the old confirmation must receive HTTP 409. Obtain a new review and sign out without applying it. Compare devices, audit, revocations, outbox and accounting bindings with the original snapshot. Compare HTTPS history with the MCP results, allowing only the extra `nas_id` field. This lab measures no endpoint traffic.
 
+### Console recovery after DNS failure
+
+In [console_revocation](../tests/resolver.py), make a truncated lookup return an address of the other family over TCP. The first confirmation must still work when the correct record returns. Abort the second insert into the revocation outbox and require HTTP 503. Check that neither credential, the device, the audit log nor either accounting table changed. Retrying that consumed confirmation must return HTTP 409. Obtain a distinct review and repeat the DNS fault sequence before the successful commit. Check the two certificate entries, one device disablement and B’s unchanged status on each isolated link.
+
 ## Isolated virtual VLANs
 
 Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable Linux runner. The [shell](../tests/isolated-vlans.sh) creates a VLAN-filtering bridge without a default VLAN or external uplink. A, B and two resources have separate network namespaces. They share one documentation subnet per family and use permanent neighbor entries, so a failed neighbor lookup cannot stand in for isolation. The [simulated NAS](../tests/vlan_lab.py) authenticates A over IPv6 UDP and B over IPv4 UDP. It checks the signed VLAN attributes and the installed bridge membership. Each endpoint tests IPv4 and IPv6 independently of its NAS transport.
@@ -104,8 +108,12 @@ Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable
 | Test harness removes A from VLAN 10 | No data on existing TCP, no new connections or UDP delivery | All three still succeed | Blocked |
 | Stop rolls back and Radix stops again (`stop_failed`) | All three held flows, new connections and UDP stay blocked | Existing and new TCP succeed, UDP arrives | Blocked |
 | B reuses A’s session ID and late reports arrive | Held TCP stays blocked. New probes from the original IPv6 address and IPv4 still fail | All three still succeed | Blocked |
+| Service offline after B’s second session ends (`restore_pending`) | All held flows blocked. No fresh IPv4 or rotated IPv6 access | Original and new TCP succeed, UDP arrives | Blocked |
+| Verified copy running after Stop retry (`restored`) | All held flows blocked. No fresh IPv4 or original IPv6 access | Original and new TCP succeed, UDP arrives | Blocked |
 
 The `offline` phase runs between killing the test server and launching its replacement. The [operator CLI](m3.md#virtual-traffic-after-a-udp-ack) rejects the old observation and cannot use the delayed NAK to settle a fresh request. The peer answers on IPv6 loopback. Each of `nak`, `ack_only` and `revoked` requires five TCP replies for A, four for B and two UDP deliveries per device across both families. After A leaves the inventory, a fresh observation must suppress dispatch even before accounting closes. The `removed` phase exercises A’s rotated IPv6 address for new connections and datagrams. After a separate Stop, the simulated NAS assigns B a second binding with A’s old session ID. B stays on virtual port `b0`. A late Start, Interim and Stop must leave both B grants open. The `late` phase repeats the checks with A’s original IPv6 address explicitly bound.
+
+During [backup recovery](m5.md#restore-with-live-virtual-traffic), compare the held connections with the same admission and rotation receipts in both additional phases. Require zero TCP and UDP receipts from A and four TCP and two UDP receipts from B in each phase. These dual-stack probes supply no A08 single-stack evidence.
 
 The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. For each permitted TCP pair the held connection must retain its source address and port from admission, while the fresh connection must have a different source tuple. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
 

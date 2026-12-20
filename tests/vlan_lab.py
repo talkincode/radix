@@ -1,9 +1,12 @@
 """A03–A06 and A09–A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 
@@ -24,6 +27,7 @@ import vlan_probes
 ROOT = Path("/run/radix-lab")
 A = m2.SESSION
 B = m2.SESSION + b"-b"
+B_ADDRESSES = ("192.0.2.12", "2001:db8:1::12")
 
 
 def owners(db, slots):
@@ -70,9 +74,8 @@ def reuse_after_stop(binary, config, db, peer, slots, replacement):
     a, b = slots[A], slots[B]
     assert replacement not in (a, b) and peer.slots == {B: b}
     peer.slots[A] = replacement
-    addresses = ("192.0.2.12", "2001:db8:1::12")
     with m2.accounting(lab.V4) as send:
-        m2.acknowledge(send, m2.request(m2.START, replacement, session=A, addresses=addresses))
+        m2.acknowledge(send, m2.request(m2.START, replacement, session=A, addresses=B_ADDRESSES))
     owners(db, peer.slots)
     with m2.accounting(lab.V6) as send:
         for status in (m2.START, m2.INTERIM, m2.STOP):
@@ -82,9 +85,9 @@ def reuse_after_stop(binary, config, db, peer, slots, replacement):
         enforcement.result(proc, "ineligible")
     peer.expect_no_datagram()
     for grant in (b, replacement):
-        m2.addresses(db, grant, *addresses)
+        m2.addresses(db, grant, *B_ADDRESSES)
     history = [diagnostics.event(db, grant, "lab", 4, 20, "TLS1.3") for grant in (replacement, b)]
-    for address in addresses:
+    for address in B_ADDRESSES:
         assert diagnostics.audit(binary, db, address) == history
 
 
@@ -103,6 +106,89 @@ def check_history(binary, root, db, grant, *, closed):
             assert reader.search(address) == [redacted]
             denied.search(address, denied=True)
     assert db.execute("PRAGMA data_version").fetchone() == version
+
+
+def restore_copy(root, expected):
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    for name in ("before-revoke.db", "before-reuse.db"):
+        assert not recovery.restore(root / name, target, expected)
+        assert not list(restored.iterdir())
+    assert recovery.restore(root / "current.db", target, expected)
+    for name in ("server.pem", "server.key", "ca.pem"):
+        shutil.copy(root / name, restored)
+    return restored
+
+
+def reconcile_stop(binary, restored, db, peer, replacement):
+    # The peer retired only B's second session while the service was down.
+    # The verified backup still has both bindings until Stop commits.
+    original = peer.slots[B]
+    saved = {B: original, A: replacement}
+    owners(db, saved)
+    rows = [diagnostics.event(db, grant, udp.NAS, 4, 20, "TLS1.3")
+            for grant in (replacement, original)]
+    test = management.Management(binary, restored, [lab.V4])
+    test.private.extend([original, replacement, *(addr.encode() for addr in B_ADDRESSES)])
+
+    def history(reader):
+        redacted = [{k: v for k, v in row.items() if k != "nas_id"} for row in rows]
+        version = db.execute("PRAGMA data_version").fetchone()
+        for address in B_ADDRESSES:
+            for token in (m3.VIEWER, m3.ADMIN):
+                assert diagnostics.audit(binary, db, address, token=token) == rows
+            assert reader.search(address) == redacted
+        assert db.execute("PRAGMA data_version").fetchone() == version
+        return redacted
+
+    with operations.session(test) as reader, m2.accounting(lab.V4) as send:
+        with operations.session(test, m3.ADMIN) as denied:
+            denied.search(B_ADDRESSES[0], denied=True)
+        history(reader)
+        stop = m2.request(m2.STOP, replacement, session=A)
+        before = recovery.checkpoint(db)
+        m2.fail_write(db, send, stop, "UPDATE ON session_addresses")
+        assert recovery.checkpoint(db) == before
+        history(reader)
+        # Finish the pending query only after the identical Stop succeeds.
+        pending = reader.search(B_ADDRESSES[1], before_lf=lambda: m2.acknowledge(send, stop))
+        rows[0]["closed"] = True
+        owners(db, peer.slots)
+        assert pending == history(reader)
+        for status in (m2.START, m2.INTERIM, m2.STOP):
+            packet = m2.request(status, replacement, session=A, addresses=(vlan_probes.ROTATED,))
+            m2.acknowledge(send, packet)
+            owners(db, peer.slots)
+            m2.addresses(db, replacement, *B_ADDRESSES, expired=True)
+            m2.addresses(db, original, *B_ADDRESSES)
+        history(reader)
+
+
+def recover_bridge(binary, root, config, peer, slots, expected, committed):
+    assert peer.slots[B] == slots[B]
+    replacement = peer.slots.pop(A)
+    restored = restore_copy(root, expected)
+    membership(None, 20)
+    vlan_probes.check("restore_pending")
+    with lab.server(binary, restored, **config) as db:
+        assert recovery.checkpoint(db) == expected
+        disconnect = udp.control_config(restored, peer.sock)
+        for token, outcome in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
+            with udp.attempt(binary, disconnect, A, slots[A], token=token) as proc:
+                enforcement.result(proc, outcome)
+            peer.expect_no_datagram()
+        reconcile_stop(binary, restored, db, peer, replacement)
+        enforcement.reauthenticate(root, db, lab.V6, udp.NAS, {(udp.NAS, B): slots[B]})
+        assert m3.snapshot(db)[:4] == committed[:4]
+        check_history(binary, restored, db, slots[A], closed=True)
+        peer.expect_no_datagram()
+        membership(None, 20)
+        vlan_probes.check("restored")
+    with closing(sqlite3.connect((root / "test.db").as_uri() + "?mode=ro", uri=True)) as source:
+        assert recovery.checkpoint(source) == expected
+    print("Verified restore closed only B's reused slot. Original flows survived on both stacks.",
+          flush=True)
 
 
 def recheck(binary, config, peer, slots, stale, delayed, db, committed):
@@ -186,6 +272,7 @@ def exercise(binary, root, control, wire):
         vlan_probes.check("rotated")
         print("IPv6 rotation preserved one grant through a failed update and a late report.", flush=True)
 
+        recovery.backup(db, root / "before-revoke.db")
         m3.revoke(binary, root / "test.db", expected=2)
         committed = m3.snapshot(db)
         print("A revocation committed. Verifying the synthetic NAS independently.", flush=True)
@@ -246,14 +333,18 @@ def exercise(binary, root, control, wire):
         owners(db, peer.slots)
         check_history(binary, root, db, slots[A], closed=True)
         print("Stop rollback survived restart. Retry closed only A without another Disconnect.", flush=True)
+        recovery.backup(db, root / "before-reuse.db")
         reuse_after_stop(binary, disconnect, db, peer, slots, replacements[lab.V4])
         assert m3.snapshot(db)[:4] == committed[:4]
         membership(None, 20)
         vlan_probes.check("late")
         m2.addresses(db, slots[A], "192.0.2.11", original, rotated, expired=True)
         check_history(binary, root, db, slots[A], closed=True)
-        m2.addresses(db, slots[B], "192.0.2.12", "2001:db8:1::12")
+        m2.addresses(db, slots[B], *B_ADDRESSES)
         print("Late accounting preserved both B bindings and dual-stack isolation.", flush=True)
+        expected = recovery.checkpoint(db)
+        recovery.backup(db, root / "current.db")
+    recover_bridge(binary, root, config, peer, slots, expected, committed)
     vlan_probes.finish()
     print("finish", file=control, flush=True)
 

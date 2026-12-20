@@ -381,9 +381,30 @@ def console_revocation(root, db, address, resolve):
 
     admin = console.Client(root, address, resolve=resolve)
     admin.login(m3.ADMIN)
-    confirmation, _ = admin.review("enforcement", **fields)
+    failed, _ = admin.review("enforcement", **fields)
     issued = db.execute("SELECT cert_id FROM certificate_issuances ORDER BY cert_id").fetchall()
     assert len(issued) == 2 and m3.snapshot(db) == before
+    assert not db.execute("SELECT 1 FROM revocation_outbox").fetchone()
+
+    # Distinguish a lookup that never reached HTTPS from a confirmed request
+    # that reached the server but rolled back its second credential.
+    def submit_first():
+        return admin.apply("enforcement", failed, expect=503)
+
+    try:
+        resolve.record = 6 if resolve.family == 4 else 4
+        resolve.truncated(lambda: resolve.expect_failure(submit_first))
+    finally:
+        resolve.record = resolve.family
+    assert m3.snapshot(db) == before
+    with console.injected_failure(db, "INSERT ON revocation_outbox",
+                                  "WHEN (SELECT count(*) FROM revocation_outbox)=1"):
+        resolve.truncated(submit_first)
+        assert m3.snapshot(db) == before
+    resolve.truncated(lambda: admin.apply("enforcement", failed, expect=409))
+    assert m3.snapshot(db) == before
+    confirmation, _ = admin.review("enforcement", **fields)
+    assert confirmation != failed
 
     # A failed lookup cannot consume a pending confirmation. Only a request
     # that reaches the server may commit it, and then only once.
@@ -408,8 +429,11 @@ def console_revocation(root, db, address, resolve):
     admin.apply("enforcement", confirmation, expect=409)
     audit_window(admin, db, resolve)
     assert m3.snapshot(db) == committed
-    return [confirmation.encode(), *(v.encode() for client in (viewer, admin)
-                                     for v in (client.cookie.split("=", 1)[1], client.csrf))]
+    print(f"IPv{resolve.family} Second outbox insert rolled back after DNS recovery. Fresh review committed once.")
+    private = [failed.encode(), confirmation.encode()]
+    for client in (viewer, admin):
+        private.extend((client.cookie.split("=", 1)[1].encode(), client.csrf.encode()))
+    return private
 
 
 @contextmanager

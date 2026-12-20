@@ -17,14 +17,13 @@ TARGET = {"A": "R10", "B": "R20"}
 FAMILIES = {4: socket.AF_INET, 6: socket.AF_INET6}
 ROTATED = "2001:db8:1::21"
 PHASES = ("isolated", "admitted", "rotated", "offline", "nak", "ack_only", "revoked",
-          "removed", "stop_failed", "late")
-ROTATED_PHASES = PHASES[PHASES.index("rotated"):PHASES.index("late")]
-CUT_OFF = ("removed", "stop_failed", "late")
+          "removed", "stop_failed", "late", "restore_pending", "restored")
+ROTATED_PHASES = (*PHASES[PHASES.index("rotated"):PHASES.index("late")], "restore_pending")
+CUT_OFF = PHASES[PHASES.index("removed"):]
 
 
 def address(role, version, phase=None):
-    # After late accounting, explicitly bind new probes to the deprecated
-    # address again. Both addresses remain assigned throughout removal.
+    # Exercise both the rotated and deprecated addresses again across restore.
     if role == "A" and version == 6 and phase in ROTATED_PHASES:
         return ROTATED
     prefix = {4: "192.0.2.", 6: "2001:db8:1::"}[version]
