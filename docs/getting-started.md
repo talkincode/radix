@@ -104,6 +104,8 @@ The fourth test also kills its own Radix child after the synthetic NAS removes A
 
 On each loopback, look for `RadSec timeout and late ACK preserved both B sessions on the surviving stream and after restart` and `RadSec timeout and late NAK preserved both B sessions on the surviving stream and after restart`. The [three-stream test](m3.md#radsec-session-reuse-before-timeout) uses one synthetic NAS. B takes A’s session ID before timeout. Each delayed reply must leave the other request unresolved. After restart, check the obsolete grant, the old observation and both B bindings independently.
 
+After each delayed reply case, expect `RadSec restore protected all three B bindings across delayed Start and late A events`. In the [restored copy](m3.md#radsec-restore-before-the-next-start), check four traces before the Start and five afterward. Both A grants must end closed and revoked.
+
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
 ## Test enrollment and rotation
@@ -225,6 +227,8 @@ On each stack, check `DNS NXDOMAIN resolver results` for nine `EAI_NONAME` error
 Check `DNS REFUSED resolver results` for nine failures on each transport per stack. Expect `DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.` Verify the pending confirmation commits only once after resolution recovers.
 
 Look for `IPv6 Second outbox insert rolled back after DNS recovery. Fresh review committed once.` and the corresponding IPv4 line. A wrong-family TCP answer prevents submission. After DNS recovery the lab aborts the second outbox insert. Expect HTTP 503, then 409 on replay. Only a fresh review may commit. Check both credentials and B’s active status.
+
+Expect `IPv6 VLAN change and rollback each committed once after DNS and audit recovery.` and the IPv4 counterpart. On each link, confirm a viewer cannot roll back the policy. For both writes, check HTTP 503 on audit failure, one successful retry and HTTP 409 on replay.
 
 The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
 

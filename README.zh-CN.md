@@ -19,13 +19,13 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [模拟 RadSec 守护进程崩溃](docs/m3.md#interrupted-radsec-command)。反向 Disconnect 等待应答时进程退出，控制程序应报告结果未知。计费记录更新前，重新核对 NAS 会话，确认不会向 B 重发断开请求。
 - [验证 NAS 计费服务重启](docs/m3.md#nas-accounting-changes-before-dispatch)，确认 Accounting-On 和 Accounting-Off 都能阻止尚未发出的 UDP 与 RadSec 断开请求。
 - [验证两台 NAS 的会话隔离](docs/m3.md#accounting-events-on-two-nas-devices)。即使会话标识和地址相同，计费启停也应只阻止上报方的待发请求。
-- [验证 RadSec 超时前的会话号复用](docs/m3.md#radsec-session-reuse-before-timeout)。将迟到的 ACK 或 NAK 交给另一条待处理请求，重启服务后核对 B 的两条计费会话均保持打开。
+- [验证 RadSec 超时前的会话号复用](docs/m3.md#radsec-session-reuse-before-timeout)。将迟到的 ACK 或 NAK 交给另一条待处理请求，重启服务后核对 B 的两条计费会话均保持打开。从已核验的副本恢复，第二个会话号也转给 B 后核对其三条绑定。
 - [验证重启后迟到的 UDP 应答](docs/m3.md#late-udp-replies-after-restart)。在 B 复用 A 的会话号前后，对照合成 NAS 的会话清单与管理员、只读用户的审计结果。[检查应答到达前的会话号复用](docs/m3.md#udp-session-reuse-before-the-reply)，并拒绝交换了 B 两条会话绑定的备份。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。
 - [在 RadSec 超时后重启](docs/m3.md#radsec-timeout-while-dns-is-silent)，核对离线历史，确认 DNS 恢复后 A 的迟到事件不会影响 B 的两条会话绑定。
 - B 复用 A 的会话号后再次中断 DNS，[对照离线和恢复后的诊断记录](docs/m3.md#offline-history-after-session-reuse)。
 - [验证跨单栈链路的 UDP Disconnect](docs/m3.md#udp-disconnect-across-a-single-stack-link)。中断 DNS 并重启 Radix，确认迟到的 NAK 和过期观测不会影响 B。将中断期间发起的 MCP 查询结果与 DNS 恢复后的 HTTPS 记录比对。
-- UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。在 UDP 和 TCP 上模拟 `NXDOMAIN`、`SERVFAIL` 和 `REFUSED`，再让 TCP 应答缺少最后一个字节。DNS 恢复后，若第二条撤权通知写入失败，核对整笔回滚结果并重新审核。
+- UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。在 UDP 和 TCP 上模拟 `NXDOMAIN`、`SERVFAIL` 和 `REFUSED`，再让 TCP 应答缺少最后一个字节。解析恢复后，分别中断 VLAN 变更和回滚的审计写入。DNS 恢复后，若第二条撤权通知写入失败，核对整笔回滚结果并重新审核。
 - [在 DNS 中断期间重启](docs/ipv6.md#restart-during-a-dns-outage)，确认待提交的撤权操作随旧控制台会话失效。恢复后比对本地 MCP 和 HTTPS 中设备 B 的会话记录。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。分别在 IPv6 UDP 迟到应答、匹配的 NAK、A 会话仍在时的 ACK、移除会话和移除端口后核对双栈流量。
 - [在虚拟网络持续传输时恢复备份](docs/m5.md#restore-with-live-virtual-traffic)。拒绝过期备份，只关闭复用会话号的计费绑定，核实 B 原有的 IPv4 和 IPv6 连接仍可用。

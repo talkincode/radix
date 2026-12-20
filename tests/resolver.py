@@ -961,6 +961,9 @@ def exercise(binary, root, family, resolve):
         def post(route, data, **options):
             return admin.post(address, route, data, groups=m1.BOTH, **options)
 
+        def recovered_post(route, data, **options):
+            return resolve.truncated(lambda: post(route, data, **options))
+
         key = dict(device=m3.DEVICE)
         change = dict(key, expected_version=1, vlan=30)
         post(management.GET, key, cert=None, expected=None)
@@ -969,11 +972,14 @@ def exercise(binary, root, family, resolve):
         assert management.snapshot(db) == before
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=1)
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
-        assert resolve.truncated(lambda: post(management.SET, change)) == dict(vlan=30, policy_version=2)
+        management.fail_then_retry(recovered_post, db, management.SET, change, 30, 2)
         undo = dict(key, expected_version=2, restore_version=1)
         resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
-        restored = resolve.truncated(lambda: post(management.ROLLBACK, undo))
-        assert restored == dict(vlan=10, policy_version=3)
+        changed = management.snapshot(db)
+        recovered_post(management.ROLLBACK, undo, token=m3.VIEWER, expected=403)
+        assert management.snapshot(db) == changed
+        management.fail_then_retry(recovered_post, db, management.ROLLBACK, undo, 10, 3)
+        print(f"IPv{family} VLAN change and rollback each committed once after DNS and audit recovery.")
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
         session_history(root, db, resolve, post, certs, admin)

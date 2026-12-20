@@ -104,6 +104,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 在两种回环地址上均应看到 `RadSec timeout and late ACK preserved both B sessions on the surviving stream and after restart` 和 `RadSec timeout and late NAK preserved both B sessions on the surviving stream and after restart`。[三连接测试](../m3.md#radsec-session-reuse-before-timeout)使用同一台合成 NAS。B 在超时前接管 A 的会话号，迟到的 ACK 或 NAK 都不能用于判定另一条请求的结果。重启后分别核对失效授权、旧观测和 B 的两条会话绑定。
 
+每种迟到应答场景都应输出 `RadSec restore protected all three B bindings across delayed Start and late A events`。在[恢复的副本](../m3.md#radsec-restore-before-the-next-start)中，核对 Start 前有四条记录，之后有五条。最终 A 的两条授权都应关闭且已撤销。
+
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
 ## 验证证书登记和轮换
@@ -225,6 +227,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 检查 `DNS REFUSED resolver results`，每种单栈环境的两种传输方式应各有 9 次失败。预期输出 `DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.`。确认解析恢复后，之前的撤权确认只提交一次。
 
 检查是否出现 `IPv6 Second outbox insert rolled back after DNS recovery. Fresh review committed once.` 及对应的 IPv4 输出。TCP 返回错误地址族时无法提交。DNS 恢复后，实验会中止第二条撤权通知的写入。预期先收到 HTTP 503，重放时收到 409。重新审核后才能提交。核对 A 的两份凭据和 B 的启用状态。
+
+确认输出 `IPv6 VLAN change and rollback each committed once after DNS and audit recovery.` 和对应的 IPv4 记录。两条链路上只读用户都不能回滚策略。两次写操作均应在审计失败时返回 HTTP 503，重试成功一次，重放返回 HTTP 409。
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 

@@ -197,6 +197,8 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。丢弃迟到的 ACK 和 NAK。重启后仅靠新的 Interim 无法恢复控制连接。分别记录 `unavailable` 和 NAS 明确拒绝。分别核实计费状态与终端流量。
 
+NAS 将会话转给 B 后，[已核验的备份](../m3.md#radsec-restore-before-the-next-start)仍可能显示 A。重试前，重新读取 NAS 清单，逐一比对授权和会话标识。若不一致就停止。用两个地址的历史记录核对迟到的 Start，并单独检查 B 的其他绑定。
+
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
 
 仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。若 NAS 返回的授权记录已变，即使本地计费仍指向 A，也要停止操作。不得用迟到的 ACK 确认新的操作。重启后丢弃旧观测结果。即使端口等条件仍匹配，新到达的计费 Start 也可能使观测结果失效。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
@@ -216,6 +218,8 @@ RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-
 请区分解析失败与写入失败。在[控制台恢复测试](../ipv6.md#console-recovery-after-dns-failure)中，注入撤权通知写入故障后，服务返回 HTTP 503，本次确认已失效。核查审计和撤权状态后重新审核。重放旧确认会返回 HTTP 409。
 
 修改记录前先核对 DNS 响应码和 TCP 帧长度。在隔离测试中，`NXDOMAIN` 表示名称不存在。遇到 `REFUSED`（RCODE 5）时，检查解析器是否允许客户端通过 UDP 和 TCP 查询。空的 `NOERROR` 应答表示没有匹配的数据。TCP 连接在收齐声明长度前关闭属于传输故障。仅凭解析器错误可能无法区分这些情况。恢复 DNS 后，确认原来的 A 或 AAAA 查询成功，并在发送 Stop 前核对已有的 RadSec 计费绑定。
+
+DNS 恢复后，先核对当前策略版本和审计历史，再决定是否重试 VLAN 变更或回滚。在隔离测试中，审计失败返回 HTTP 503，两者均保持不变。只有核实这一结果后才按原版本重试。收到 HTTP 409 时重新读取策略。
 
 在 [RadSec 隔离测试](../ipv6.md#isolated-system-resolver)中，仅在实验环境内使用 TCP 18208。分别核验服务器名称和 NAS 证书指纹，检查审计结果中传输层和 EAP 的 TLS 协商组。如果重连前 DNS 解析失败，先核实仍打开的绑定，再对准确的计费会话重试 Stop。上报地址和计费绑定关闭均无法证明终端连通状态。
 

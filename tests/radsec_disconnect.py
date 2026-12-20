@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import sqlite3
@@ -22,7 +23,10 @@ import m1
 import m1_lab as lab
 import m2
 import m3
+import management
+import operations
 import radsec
+import recovery
 import udp_disconnect as udp
 from m0 import ZERO, attr
 from udp_disconnect import NAS, NAS_IDENTIFIER, PORT, SELECTORS
@@ -258,6 +262,100 @@ def recheck_after_timeout(binary, root, ip, inventory, prior, retired, expected,
         assert m3.snapshot(db)[:4] == expected[:4]
 
 
+def restore_after_timeout(binary, root, ip, inventory, prior, accepted, rows):
+    """The NAS reuses the second slot while Radix is offline."""
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    source = (root / "test.db").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(source, uri=True)) as db:
+        expected = recovery.checkpoint(db)
+        committed = m3.snapshot(db)[:4]
+        recovery.backup(db, root / "current.db")
+    saved = inventory.grants.copy()
+    held = saved[HELD]
+    inventory.grants[HELD] = accepted
+    assert len(set(inventory.grants.values())) == 3
+    assert not recovery.restore(root / "before-reuse.db", target, expected)
+    assert not list(restored.iterdir())
+    assert recovery.restore(root / "current.db", target, expected)
+    for name in ("ca.pem", "server.pem", "server.key", "a.pem", "untrusted.pem", "mismatch.pem"):
+        shutil.copy(root / name, restored)
+
+    def owners(db, grants):
+        enforcement.owners(db, {(NAS, key): grant for key, grant in grants.items()},
+                           nas_key=radsec.NAS_SECRET)
+
+    def compare(db, reader):
+        version = db.execute("PRAGMA data_version").fetchone()
+        history(binary, db, *rows)
+        redacted = [{k: v for k, v in row.items() if k != "nas_id"} for row in rows]
+        for address in enforcement.SHARED:
+            assert reader.search(address) == redacted
+        assert db.execute("PRAGMA data_version").fetchone() == version
+        return redacted
+
+    config = restored / "radix.toml"
+    test = management.Management(binary, restored, [ip])
+    private = [*saved.values(), accepted]
+    test.private.extend(private)
+    with radsec.service(binary, restored, [ip], "preferred"), \
+            closing(sqlite3.connect(target)) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
+            operations.session(test) as reader, patch.object(lab, "KEY", WIRE_KEY):
+        assert recovery.checkpoint(db) == expected
+        nas = peer(wire, root)
+        owners(db, saved)
+        with operations.session(test, m3.ADMIN) as denied:
+            denied.search(m2.FIRST, denied=True)
+        compare(db, reader)
+        # Accounting still shows A. A fresh observation already identifies B.
+        with operator(binary, config, HELD, held, token=m3.VIEWER) as proc:
+            expect_result(proc, "denied")
+        with operator(binary, config, HELD, held) as proc:
+            inventory.observe(proc, HELD)
+            enforcement.send(proc, prior)
+            expect_result(proc, "unknown")
+        with operator(binary, config, HELD, held) as proc:
+            enforcement.send(proc, inventory.observe(proc, HELD))
+            expect_result(proc, "ineligible")
+        check_no_request(wire)
+        assert recovery.checkpoint(db) == expected
+
+        def start():
+            account(nas, m2.START, HELD, accepted, enforcement.SHARED)
+
+        result = reader.search(m2.FIRST, before_lf=start)
+        pending = dict(event(db, ip, held, 10), revoked=True)
+        rows[rows.index(pending)] = dict(pending, closed=True)
+        rows.insert(0, event(db, ip, accepted, 20))
+        owners(db, inventory.grants)
+        assert result == compare(db, reader)
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            account(nas, status, HELD, held, (m2.ROTATED,))
+            owners(db, inventory.grants)
+        with operator(binary, config, HELD, held) as proc:
+            expect_result(proc, "ineligible")
+        check_no_request(wire)
+        assert diagnostics.audit(binary, db, m2.ROTATED) == []
+        m2.addresses(db, held, *enforcement.SHARED, expired=True)
+        for session, grant in inventory.grants.items():
+            account(nas, m2.INTERIM, session, grant)
+            m2.addresses(db, grant, *enforcement.SHARED)
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked",
+                            send_fn=nas.send)
+        private.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                       send_fn=nas.send))
+        owners(db, inventory.grants)
+        compare(db, reader)
+        assert m3.snapshot(db)[:4] == committed
+    enforcement.check_log(restored, private)
+    with closing(sqlite3.connect(source, uri=True)) as db:
+        assert recovery.checkpoint(db) == expected
+    print(f"{ip}: RadSec restore protected all three B bindings across delayed Start and late A events")
+
+
 def inflight_reuse(binary, root, ip, code):
     """B takes A's session ID before the first reverse request times out."""
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
@@ -289,6 +387,7 @@ def inflight_reuse(binary, root, ip, code):
         pending = dict(event(db, ip, held, 10), revoked=True)
         sibling, replacement = event(db, ip, b, 20), event(db, ip, fresh, 20)
         history(binary, db, sibling, pending, old)
+        recovery.backup(db, root / "before-reuse.db")
 
         with operator(binary, config, PRIMARY, a) as proc:
             observed = inventory.observe(proc, PRIMARY)
@@ -364,6 +463,8 @@ def inflight_reuse(binary, root, ip, code):
     recheck_after_timeout(binary, root, ip, inventory, prior, a, expected,
                           (replacement, sibling, pending, old))
     enforcement.check_log(root, [a, held, b, fresh, accepted])
+    restore_after_timeout(binary, root, ip, inventory, prior, accepted,
+                          [replacement, sibling, pending, old])
     label = "ACK" if code == lab_disconnect.ACK else "NAK"
     print(f"{ip}: RadSec timeout and late {label} preserved both B sessions on the surviving stream"
           " and after restart")

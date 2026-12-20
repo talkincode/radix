@@ -197,6 +197,8 @@ If B starts using a session ID while a [UDP reply is pending](m3.md#udp-session-
 
 For [RadSec session reuse](m3.md#radsec-session-reuse-before-timeout), record which TLS stream carried each Start. If a command returns `unknown`, refresh the NAS inventory. Stop if the grant changed. A different stream with the same certificate cannot take over a pending request. Discard late ACK and NAK replies. After restart, a fresh Interim alone cannot restore the control stream. Record `unavailable` separately from a NAS rejection. Check accounting and endpoint traffic separately.
 
+A [verified backup](m3.md#radsec-restore-before-the-next-start) may still show A after the NAS has assigned the session to B. Before any retry, compare a fresh NAS observation with the exact grant and session. Stop on a mismatch. Reconcile the delayed Start with both address histories and check B’s other bindings independently.
+
 For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), set `require_accounting_selectors = true` and supply the matching port, caller and username evidence in both controller frames.
 
 Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. If the NAS reports a different grant, stop even when local accounting still points to A. Never use a late ACK to close a new attempt. After a restart, discard previous observations. A new accounting Start can invalidate an observation even when all port selectors still match. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
@@ -216,6 +218,8 @@ If small DNS replies work but truncated replies fail, check TCP 53 as well as UD
 Distinguish a failed lookup from a write failure. In the [console recovery test](ipv6.md#console-recovery-after-dns-failure), an HTTP 503 after the injected outbox failure consumes the confirmation. Check the audit and revocation state, then review again. Replaying that confirmation returns HTTP 409.
 
 Check the DNS response code and TCP frame length before changing any records. In the isolated test, `NXDOMAIN` means the name is absent. For `REFUSED` (RCODE 5), check whether the resolver permits the client’s query on both UDP and TCP. An empty `NOERROR` response has no matching data. A TCP connection that closes before the advertised length is a transport failure. The resolver error alone may not distinguish these cases. After restoring DNS, verify the same A or AAAA query succeeds and check the existing RadSec binding before sending Stop.
+
+After DNS recovers, read the current policy version and audit history before retrying a VLAN change or rollback. In the isolated audit failure test, HTTP 503 leaves both unchanged. Retry the original version only after verifying that result. On HTTP 409, read the policy again.
 
 For the [isolated RadSec test](ipv6.md#isolated-system-resolver), keep TCP 18208 inside the lab. Check the server name and NAS certificate pin independently. Check both the transport and EAP TLS groups in the audit response. If DNS fails before reconnect, verify the open bindings before retrying the exact accounting Stop. Do not infer endpoint connectivity from a reported address or a closed binding.
 

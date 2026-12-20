@@ -48,6 +48,8 @@ The [operator RadSec command](m3.md#send-one-radsec-disconnect) uses the pinned 
 
 The [three-stream test](m3.md#radsec-session-reuse-before-timeout) repeats on each isolated transport family. Compare redacted results for both synthetic host addresses after B takes the session ID. Verify the late Interim adds no IPv6 address and B’s original stream still answers accounting on the selected family. This supplies no physical dual-stack connectivity evidence.
 
+After [restoring the RadSec database](m3.md#radsec-restore-before-the-next-start), check both host addresses on each loopback transport. The five historical grants include two closed, revoked A grants and three open B grants. This verifies accounting attribution only.
+
 ## Isolated system resolver
 
 The [resolver runner](../tests/isolated-resolver.sh) creates separate client and server namespaces connected by a veth pair. Each run has a single address family and no default route. The script isolates resolver files and sockets in a private mount namespace. The unprivileged DNS fixture listens on UDP and TCP port 53 in the server namespace. [Clients](../tests/resolver.py) call `getaddrinfo` for `radix.test.` with the selected family. The peer expects one UDP question per lookup, A for IPv4 or AAAA for IPv6. Only a reply with the truncation bit set should trigger a TCP retry.
@@ -57,6 +59,8 @@ The [DNS peer](../tests/resolver.py) sets `TC` on a question-only UDP response. 
 For the same nine operations, [SystemResolver.interrupt](../tests/resolver.py) also tests `NXDOMAIN` (RCODE 3) over UDP and after a TCP retry. Both replies echo the question with no answers. Require `EAI_NONAME`. The empty `NOERROR` test keeps RCODE 0. In a separate TCP fault the peer advertises the full response length and closes before sending the last byte of the requested address. Require a resolver failure (`EAI_AGAIN` or `EAI_NONAME`) and no additional query. The fixture records the cause separately because different failures can produce the same resolver error.
 
 For `REFUSED` (RCODE 5), the peer returns the original question and zero answers over direct UDP and separately after truncation over TCP. Check `DNS REFUSED resolver results` for nine failures per transport. Record `EAI_AGAIN`, `EAI_NONAME` or `EAI_FAIL` separately from the peer response. No operation may proceed on a refusal.
+
+After the DNS faults for each VLAN operation, [exercise](../tests/resolver.py) forces a same-family TCP lookup for every request in [fail_then_retry](../tests/management.py). Reject a viewer’s rollback. Abort the administrator’s audit insert and require HTTP 503 with unchanged policy, history, audit, devices and revocations. An identical retry commits one audit row. Replaying that revision returns HTTP 409. Verify VLAN 30 at version 2 and VLAN 10 at version 3 through viewer reads.
 
 Each operation now encounters six direct UDP failures and six failures after the UDP truncation flag. Check the state snapshot after every failure. Compare the client and peer query counts after every lookup. Only a complete matching answer may allow the next connection. The lab uses a single nameserver and zero TTLs. It does not test negative caching in an external recursive resolver.
 
