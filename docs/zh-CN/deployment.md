@@ -187,6 +187,8 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 [DNS 中断期间使用 UDP 控制](../m3.md#udp-disconnect-across-a-single-stack-link)时，核对配置的源地址与已登记的 NAS 端点是否属于同一地址族。超时后执行结果仍为 `unknown`。丢弃旧观测并重新获取会话清单。若授权已变更，停止操作。即使收到匹配的 ACK，也要分别验证计费记录与终端流量。
 
+在[单栈演练](../m6.md#pending-searches-during-session-reuse)中，将离线查看者查到的追踪 ID 和关闭标记与恢复后的第一次 HTTPS 查询比对。只有 HTTPS 包含 NAS 别名。B 重新认证通过后，在新授权的计费 Start 到达前，原有会话和地址历史应保持不变。
+
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 在 [UDP 重启实验](../m3.md#late-udp-replies-after-restart)中，迟到的 ACK 或 NAK 不能用于判定新命令的结果。重试前，请将当前授权记录与独立查询的 NAS 会话清单核对。若 B 已接管该会话号，即使审计记录仍显示 A 的会话未关闭，也应停止。

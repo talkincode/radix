@@ -182,13 +182,20 @@ def interrupt_after_removal(proc, peer, ip, survivors):
 
 
 def reauthenticate(root, db, ip, nas, slots):
-    """Require a fresh terminal trace for each independent EAP exchange."""
+    def authenticate(cert, **options):
+        return m1.authenticate(root, db, ip, "TLS1.3", cert=cert, **options)
+
     family = 6 if ip == lab.V6 else 4
-    for cert in ("a", "renewed", "b"):
+    return fresh_decisions(db, family, nas, slots, ("a", "renewed"), authenticate)
+
+
+def fresh_decisions(db, family, nas, slots, revoked, authenticate):
+    """Require a fresh terminal trace for each independent EAP exchange."""
+    assert len(set(revoked)) == len(revoked) == 2 and "b" not in revoked
+    for cert in (*revoked, "b"):
         before, = db.execute("SELECT max(id) FROM auth_traces").fetchone()
         expected = "accept" if cert == "b" else "reject_revoked"
-        grant = m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected=expected,
-                                expected_vlan=20 if cert == "b" else 10)
+        grant = authenticate(cert, expected=expected, expected_vlan=20 if cert == "b" else 10)
         # The control peer may use RadSec. These EAP exchanges always use
         # the UDP handler, including when the harness uses pipes.
         rows = db.execute("""SELECT t.nas_id, t.family, t.transport, t.decision, g.id, g.nas_id

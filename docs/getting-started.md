@@ -236,6 +236,8 @@ For [offline history after session reuse](m3.md#offline-history-after-session-re
 
 The second script also tests [UDP control across the virtual link](m3.md#udp-disconnect-across-a-single-stack-link). The synthetic NAS binds UDP 3799 inside the client namespace. No host port is needed. Expect `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.` and the same line beginning with `IPv4`. Verify that the first recovered HTTPS search lists B’s open grant before A’s closed grant.
 
+On each link, also expect `IPv6 pending MCP search matched HTTPS after UDP session reuse and fresh EAP.` or the corresponding `IPv4` line. The reader starts a prefix query before restart and finishes sending it after the late accounting reports and fresh authentication. Verify that the unstarted grant for B never replaces its active session.
+
 The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 
 ## Test virtual VLANs

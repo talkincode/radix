@@ -693,9 +693,8 @@ def udp_attempt(peer, grant, outcome, token=m3.ADMIN):
         peer.expect_no_datagram()
 
 
-def udp_outage(admin, db, resolve, send, search, shared, a, b):
+def udp_outage(admin, db, family, send, shared, a, b):
     """Recheck the same UDP claim across DNS loss, daemon restart and session reuse."""
-    family = resolve.family
     af, server = SERVER[family]
     before = m3.snapshot(db)
     session = m2.SESSION
@@ -703,43 +702,42 @@ def udp_outage(admin, db, resolve, send, search, shared, a, b):
         wire.bind((CLIENT[family], CONTROL_PORT))
         wire.settimeout(4)
         peer = udp_control.Peer(wire, server, {session: a})
-        with resolve.silence(lambda: search(shared)):
-            with udp_attempt(peer, a, "unknown") as cli:
-                prior = peer.observe(cli, session)
-                enforcement.send(cli, prior)
-                delayed = peer.reply(session, code=lab_disconnect.NAK, hold=True)
-            restart("udp")
-            admin.log = admin.root / "udp.log"
-            assert m3.snapshot(db) == before
-            with udp_attempt(peer, a, "denied", m3.VIEWER):
-                pass
-            with udp_attempt(peer, a, "unknown") as cli:
-                peer.observe(cli, session)
-                enforcement.send(cli, prior)
-            with udp_attempt(peer, a, "unknown") as cli:
-                enforcement.send(cli, peer.observe(cli, session))
-                peer.deliver_late(session, delayed)
-            with udp_attempt(peer, a, "ack") as cli:
-                enforcement.send(cli, peer.observe(cli, session))
-                peer.reply(session, remove=False)
-            assert peer.slots == {session: a} and m3.snapshot(db) == before
-            enforcement.owners(db, {("lab", session): a})
+        with udp_attempt(peer, a, "unknown") as cli:
+            prior = peer.observe(cli, session)
+            enforcement.send(cli, prior)
+            delayed = peer.reply(session, code=lab_disconnect.NAK, hold=True)
+        restart("udp")
+        admin.log = admin.root / "udp.log"
+        assert m3.snapshot(db) == before
+        with udp_attempt(peer, a, "denied", m3.VIEWER):
+            pass
+        with udp_attempt(peer, a, "unknown") as cli:
+            peer.observe(cli, session)
+            enforcement.send(cli, prior)
+        with udp_attempt(peer, a, "unknown") as cli:
+            enforcement.send(cli, peer.observe(cli, session))
+            peer.deliver_late(session, delayed)
+        with udp_attempt(peer, a, "ack") as cli:
+            enforcement.send(cli, peer.observe(cli, session))
+            peer.reply(session, remove=False)
+        assert peer.slots == {session: a} and m3.snapshot(db) == before
+        enforcement.owners(db, {("lab", session): a})
 
-            # Hold a genuine observation of A while B takes over the slot.
-            # The final local read must catch the retried Start.
-            with udp_attempt(peer, a, "ineligible") as cli:
-                observed = peer.observe(cli, session)
-                peer.slots[session] = b
-                start = m2.request(m2.START, b, addresses=(shared,))
-                m2.fail_write(db, send, start, "INSERT ON session_addresses")
-                assert m3.snapshot(db) == before
-                m2.acknowledge(send, start)
-                enforcement.send(cli, observed)
-            with udp_attempt(peer, a, "ineligible"):
-                pass
-            assert peer.slots == {session: b}
-            enforcement.owners(db, {("lab", session): b})
-            assert m3.snapshot(db)[:4] == before[:4]
+        # Hold a genuine observation of A while B takes over the slot.
+        # The final local read must catch the retried Start.
+        with udp_attempt(peer, a, "ineligible") as cli:
+            observed = peer.observe(cli, session)
+            peer.slots[session] = b
+            start = m2.request(m2.START, b, addresses=(shared,))
+            m2.fail_write(db, send, start, "INSERT ON session_addresses")
+            assert m3.snapshot(db) == before
+            m2.acknowledge(send, start)
+            enforcement.send(cli, observed)
+        with udp_attempt(peer, a, "ineligible"):
+            pass
+        assert peer.slots == {session: b}
+        enforcement.owners(db, {("lab", session): b})
+        assert m3.snapshot(db)[:4] == before[:4]
 
 
 def session_history(root, db, resolve, post, certs, admin):
@@ -792,9 +790,6 @@ def session_history(root, db, resolve, post, certs, admin):
         private.append(b)
         current = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
         current["tls_group"] = m1.HYBRID
-        udp_outage(admin, db, resolve, send, search, shared, a, b)
-        old["closed"] = True
-        assert resolve.truncated(lambda: search(shared)) == [current, old]
 
         def late_reports():
             for status in (m2.START, m2.INTERIM, m2.STOP):
@@ -803,6 +798,31 @@ def session_history(root, db, resolve, post, certs, admin):
                 m2.addresses(db, a, shared, rotated, expired=True)
                 m2.addresses(db, b, shared)
 
+        def handover():
+            udp_outage(admin, db, family, send, shared, a, b)
+            old["closed"] = True
+            late_reports()
+            # A new Access-Accept without a Start must not take over the
+            # existing accounting session, even for the same device.
+            before = m3.snapshot(db)
+            slots = {("lab", m2.SESSION): b}
+            fresh = enforcement.fresh_decisions(db, family, "lab", slots, certs, authenticate)
+            private.append(fresh)
+            assert fresh != b and m3.snapshot(db) == before
+
+        # Flush a prefix query before restart and finish the frame only
+        # after B takes over, A's late events arrive and both devices retry.
+        private.extend((shared.encode(), rotated.encode(), prefix.encode()))
+        with resolve.silence(lambda: search(shared)), operations.session(admin) as reader:
+            with operations.session(admin, m3.ADMIN) as denied:
+                denied.search(prefix, denied=True)
+            assert reader.search(shared) == [{k: v for k, v in old.items() if k != "nas_id"}]
+            pending = reader.search(prefix, before_lf=handover)
+            rows = [{k: v for k, v in row.items() if k != "nas_id"} for row in (current, old)]
+            assert pending == reader.search(shared) == rows
+            assert reader.search(rotated) == rows[1:]
+        assert resolve.truncated(lambda: search(shared)) == [current, old]
+        print(f"IPv{family} pending MCP search matched HTTPS after UDP session reuse and fresh EAP.")
         late_reports()
         search(shared, m3.DISABLED, expected=403)
         resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
@@ -829,8 +849,6 @@ def session_history(root, db, resolve, post, certs, admin):
             check_trust("reject_untrusted")
             # Compare local diagnostics while HTTPS is unavailable. The MCP
             # viewer receives the same history with the NAS identifier removed.
-            rows = [{k: v for k, v in row.items() if k != "nas_id"} for row in (current, old)]
-            private.extend((rotated.encode(), prefix.encode()))
             version = db.execute("PRAGMA data_version").fetchone()
             with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
                 denied.search(shared, denied=True)

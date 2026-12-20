@@ -187,6 +187,8 @@ If [DNS fails after session reuse](m3.md#offline-history-after-session-reuse), c
 
 When [UDP control runs during DNS loss](m3.md#udp-disconnect-across-a-single-stack-link), check the configured source and the registered NAS endpoint on the same address family. A timeout leaves enforcement `unknown`. Discard the old observation and obtain a fresh session inventory. If the grant has changed, stop. Verify accounting and endpoint traffic separately even after a matching ACK.
 
+For the [single-stack rehearsal](m6.md#pending-searches-during-session-reuse), compare the offline viewer’s trace IDs and closed flags with the first recovered HTTPS search. Only HTTPS includes the NAS alias. A fresh accept for B without an Accounting Start must leave its existing session and address history unchanged.
+
 Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
 In the [UDP restart lab](m3.md#late-udp-replies-after-restart), treat a late ACK or NAK as unrelated to the new command. Before retrying, compare the current grant with the independent NAS inventory. If B now owns the slot, stop even if the audit history still lists A as open.

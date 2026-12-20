@@ -236,6 +236,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 第二个脚本还验证[跨虚拟链路的 UDP 控制](../m3.md#udp-disconnect-across-a-single-stack-link)。合成 NAS 在客户端网络命名空间内绑定 UDP 3799，无需开放宿主机端口。预期输出 `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.`，以及以 `IPv4` 开头的相同内容。确认恢复后第一次 HTTPS 查询中，B 的开放授权排在 A 已关闭的授权之前。
 
+每条链路还应输出 `IPv6 pending MCP search matched HTTPS after UDP session reuse and fresh EAP.` 或对应的 `IPv4` 记录。读取端在服务重启前发起前缀查询，等迟到的计费事件和重新认证都处理完才发送结束符。确认 B 尚未上报 Start 的新授权未替换现有会话。
+
 第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 
 ## 验证虚拟 VLAN
