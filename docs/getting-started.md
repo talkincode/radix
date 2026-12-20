@@ -191,6 +191,8 @@ python3 tests/operations.py target/debug/radix-server
 
 Check for `Read-only MCP, role changes, independent policy approval and outage recovery passed`. Also expect `Recovered MCP viewer rotation, rollback and restart passed` and `Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.` on each stack. The exercise interrupts its own MCP child and makes a separate reader’s copy unavailable. It checks that authentication and independent management continue and the reader sees the latest revocation after recovery.
 
+Look for `Pending MCP searches rechecked viewer access and returned B after session reuse.` on each stack. The test sends the final newline after the viewer is disabled and expects a generic denial. After access returns, a second search spans a failed accounting write and retry. Check that B appears first and A remains closed and revoked in [both search interfaces](m6.md#pending-searches-during-session-reuse).
+
 ## Verify each stack without fallback
 
 Use a disposable Linux runner as a non-root user with sudo. Install iproute2, util-linux, procps, GCC, OpenSSL 3.5 or later with development headers, pkg-config and `/usr/bin/python3` linked to OpenSSL 3.5 or later. The resolver test expects glibc, `/var/run` pointing to `/run`, veth support and permission to create network, mount and PID namespaces. All three scripts drop privileges before running Radix and its clients.

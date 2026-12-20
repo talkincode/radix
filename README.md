@@ -33,6 +33,7 @@
 - [Interrupt a SQLite restore](docs/m5.md#schema-and-copy-failures). Reject changed schema definitions and leftover journal files, then retry without overwriting an existing database.
 - [Measure Linux daemon memory](docs/m5.md#native-authentication-measurements) during 17 serial and eight overlapping authentications. Inspect the raw samples and any decreases in the reported high-water mark.
 - [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running. After viewer token rotation, check the backup against the current viewer credential before restoring. Verify that the old token is denied after restart.
+- [Test pending searches](docs/m6.md#pending-searches-during-session-reuse) when a viewer loses access or a new device takes over a session ID.
 
 ## Try it locally
 

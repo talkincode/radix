@@ -33,6 +33,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [模拟 SQLite 恢复中断](docs/m5.md#schema-and-copy-failures)。拒绝结构定义不符的备份和留有旧日志的恢复目录，重试时保留已有数据库。
 - 在 17 次顺序认证和 8 次重叠认证期间[测量 Linux 服务进程内存](docs/m5.md#native-authentication-measurements)，查看原始读数及内存峰值读数回落的阶段。
 - 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。查询当前策略和修改策略均通过独立的管理接口执行。读取进程不可用时仍能认证。轮换只读令牌后，先核对备份中的只读凭据是否最新，再恢复并重启读取进程，确认旧令牌已失效。
+- 在停用只读账号或新设备复用会话 ID 时，[验证尚未发送完毕的查询](docs/m6.md#pending-searches-during-session-reuse)。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。若你正在阅读测试分支的说明，请在 `cd radix` 后切换到对应分支，再执行构建。
 

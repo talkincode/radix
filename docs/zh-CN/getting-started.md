@@ -191,6 +191,8 @@ python3 tests/operations.py target/debug/radix-server
 
 检查 `Read-only MCP, role changes, independent policy approval and outage recovery passed`。每种网络配置还应输出 `Recovered MCP viewer rotation, rollback and restart passed` 和 `Pre-rotation backup refused. Restored MCP reader accepted only the new viewer token.`。脚本中断自己的 MCP 子进程，另用独立副本模拟读库中断。恢复后应能读到最新撤权状态。中断期间继续验证本地认证与独立管理操作。
 
+每种网络配置都应输出 `Pending MCP searches rechecked viewer access and returned B after session reuse.`。测试在停用只读账号之后才发送查询末尾的换行符，预期收到通用拒绝。恢复权限后，第二次查询跨越计费写入失败和重试。[两个查询接口](../m6.md#pending-searches-during-session-reuse)都应先返回 B，A 的历史记录仍显示会话已关闭、授权已撤销。
+
 ## 验证单栈无回退
 
 仅在一次性 Linux 测试机上，以有 sudo 权限的普通用户运行。需要 iproute2、util-linux、procps、GCC、OpenSSL 3.5 或更高版本及其开发库、pkg-config，以及链接 OpenSSL 3.5 或更高版本的 `/usr/bin/python3`。系统解析器测试要求使用 glibc，`/var/run` 指向 `/run`，内核支持 veth，并允许创建网络、挂载和 PID 命名空间。三个脚本均在降低权限后运行 Radix 与客户端。
