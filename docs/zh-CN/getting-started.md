@@ -94,7 +94,7 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 第四项测试还会在合成 NAS 移除 A 后、发回 ACK 或 Stop 前强制终止测试启动的 Radix 子进程。脚本检查遗留套接字，用原数据库重启，在收到 B 迟到的 Start 前核对 B 已接手的会话。预期输出 `RadSec daemon crash left the result unknown. Fresh inventory protected B.`。测试使用私有临时目录，无需手动清理套接字。
 
-在两种回环地址上均应看到 `RadSec timeout and late ACK preserved both B sessions on the surviving stream`。[三连接测试](../m3.md#radsec-session-reuse-before-timeout)使用同一台合成 NAS。B 在超时前接管 A 的会话号，迟到的 ACK 不能用于确认另一条请求。
+在两种回环地址上均应看到 `RadSec timeout and late ACK preserved both B sessions on the surviving stream and after restart` 和 `RadSec timeout and late NAK preserved both B sessions on the surviving stream and after restart`。[三连接测试](../m3.md#radsec-session-reuse-before-timeout)使用同一台合成 NAS。B 在超时前接管 A 的会话号，迟到的 ACK 或 NAK 都不能用于判定另一条请求的结果。重启后分别核对失效授权、旧观测和 B 的两条会话绑定。
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 

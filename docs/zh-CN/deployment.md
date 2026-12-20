@@ -181,7 +181,7 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 在 [UDP 重启实验](../m3.md#late-udp-replies-after-restart)中，迟到的 ACK 或 NAK 不能用于判定新命令的结果。重试前，请将当前授权记录与独立查询的 NAS 会话清单核对。若 B 已接管该会话号，即使审计记录仍显示 A 的会话未关闭，也应停止。
 
-遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。分别核实计费状态与终端流量。
+遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。丢弃迟到的 ACK 和 NAK。重启后仅靠新的 Interim 无法恢复控制连接。分别记录 `unavailable` 和 NAS 明确拒绝。分别核实计费状态与终端流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
 
