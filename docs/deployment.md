@@ -323,6 +323,8 @@ The container test packages only the static program, isolates the network and ru
 
 Use the SQLite backup API for a consistent snapshot and restore to an empty directory first. Check for later revocations, operator privileges and policy changes against independent trusted records. Before reopening the console or enrollment, compare managed operator revisions and capabilities, Passkey registrations, pending invitations and issuance receipts with trusted records kept separately. SQLite integrity checks and matching audit entries can both pass with an extra permission or a missing invitation. The [operator restore test](../tests/operator_console.py) checks these two cases using an in-memory reference. Keep the database and reference private.
 
+Before startup, compare the NAS enabled state and each saved endpoint with a trusted record. Startup rebuilds UDP sources and can hide a backup mismatch. Reconcile the NAS, exact session ID and grant with a fresh independent observation before any control attempt. Keep admission closed if ownership is uncertain. The [restore lab](m5.md#restore-after-session-reuse) uses an in-memory reference that the daemon does not have.
+
 A backup can contain every revocation and still accept a retired viewer token. Before starting MCP, verify the reader’s credential digest against a separately protected current record. The test harness rejects its stale copy before creating a destination database. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
 
 ## Optional read-only MCP access

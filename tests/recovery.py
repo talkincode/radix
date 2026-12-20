@@ -42,8 +42,13 @@ def checkpoint(db):
     tables = ("policy_history", "auth_traces", "grants", "tls_approvals",
               "browser_operators", "operator_passkeys", "enrollment_invitations",
               "certificate_issuances")
+    # Startup rebuilds UDP source rows from configuration. Compare the saved
+    # registry before startup, using logical keys rather than insertion order.
+    devices = db.execute("SELECT id,enabled FROM nas_devices ORDER BY id").fetchall()
+    endpoints = db.execute("""SELECT * FROM nas_endpoints
+                              ORDER BY nas_id,purpose,transport,family,address,scope,port""").fetchall()
     return bindings(db) + [db.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()
-                            for name in tables]
+                            for name in tables] + [devices, endpoints]
 
 
 def failed_start(driver, root, reason, **kwargs):
@@ -119,6 +124,30 @@ def restore(source, destination, expected):
     return True
 
 
+def reject_registry_drift(db, root, target, expected):
+    """Change only NAS state on disposable copies with up-to-date revocations."""
+    sources = db.execute("""SELECT family FROM nas_endpoints WHERE nas_id='lab'
+                            AND purpose='source' AND transport='udp' AND enabled=1
+                            ORDER BY family""").fetchall()
+    assert sources == [(4,), (6,)]
+    for name, statement, args in (
+        ("disabled-nas", "UPDATE nas_devices SET enabled=0 WHERE id='lab' AND enabled=1", ()),
+        ("missing-v4", "DELETE FROM nas_endpoints WHERE nas_id='lab' AND family=?", (4,)),
+        ("missing-v6", "DELETE FROM nas_endpoints WHERE nas_id='lab' AND family=?", (6,)),
+    ):
+        candidate = root / f"{name}.db"
+        backup(db, candidate)
+        with closing(sqlite3.connect(candidate)) as altered:
+            altered.execute("PRAGMA foreign_keys=ON")
+            with altered:
+                assert altered.execute(statement, args).rowcount == 1
+            assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not altered.execute("PRAGMA foreign_key_check").fetchall()
+            assert bindings(altered) == bindings(db)
+        assert not restore(candidate, target, expected) and not target.exists()
+    assert checkpoint(db) == expected
+
+
 def exercise(binary, root):
     cli = install(binary, root / "bin")
     driver = binary.parent / "examples/packet_driver" if m1.PIPE else cli
@@ -128,6 +157,8 @@ def exercise(binary, root):
     lab.fixtures(live)
     before = legacy_fixture(driver, cli, live)
     stale, latest = root / "before.db", root / "after.db"
+    recovered.mkdir()
+    target = recovered / "test.db"
     with lab.server(driver, live, [lab.V4, lab.V6], fragment_size=300, crash=True) as db:
         assert bindings(db) == before
         assert dict(db.execute("SELECT device_id,vlan_id FROM policy_history")) == {
@@ -150,16 +181,16 @@ def exercise(binary, root):
         preserved = bindings(db)
         expected = checkpoint(db)
         backup(db, latest)
+        reject_registry_drift(db, root, target, expected)
 
     # Treat the original database as lost. Retain the lab keys and client
     # fixtures separately. Never copy the SQLite files or WAL.
-    recovered.mkdir()
     for filename in ("server.key", "server.pem", "ca.pem", "peer", "a.pem", "a.key",
                      "renewed.pem", "renewed.key", "b.pem", "b.key"):
         shutil.copy(live / filename, recovered)
-    target = recovered / "test.db"
     assert not restore(stale, target, expected) and not target.exists()
     assert restore(latest, target, expected)
+    print("Disabled NAS and missing IPv4 or IPv6 sources rejected before restore")
     failed_start(cli, recovered, b"invalid EAP-TLS settings", mode="invalid")
     print("Stale backup blocked, fresh backup restored and invalid TLS settings refused")
 

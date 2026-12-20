@@ -1,10 +1,12 @@
 """Exercise operator-approved UDP Disconnect on synthetic loopback peers."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 from unittest.mock import patch
@@ -16,6 +18,9 @@ import m1
 import m1_lab as lab
 import m2
 import m3
+import management
+import operations
+import recovery
 from m0 import ZERO, attr
 
 
@@ -162,6 +167,83 @@ def check_history(binary, db, ip, slots, replacements=None):
         for address in enforcement.SHARED:
             assert diagnostics.audit(binary, db, address, token=token) == rows
         assert diagnostics.audit(binary, db, m2.ROTATED, token=token) == []
+    return rows
+
+
+def restore_bindings(root, target, slots, replacements, checkpoint):
+    """Only the second backup includes both replacement Starts for B."""
+    stale = root / "before-reuse.db"
+    current = root / "after-reuse.db"
+    with closing(sqlite3.connect(stale.as_uri() + "?mode=ro", uri=True)) as old, \
+            closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as new:
+        # Both copies have the same revocations, audit log and outbox.
+        assert m3.snapshot(old)[:4] == m3.snapshot(new)[:4]
+        m2.owners(old, (NAS, slots[SIBLING]), (NAS, replacements[LOST]), (NAS, slots[RACE]))
+        m2.owners(new, (NAS, slots[SIBLING]), (NAS, replacements[LOST]), (NAS, replacements[RACE]))
+    assert not recovery.restore(stale, target, checkpoint) and not target.exists()
+    assert recovery.restore(current, target, checkpoint)
+
+
+def check_restored_history(binary, restored, db, peer, slots, replacements):
+    # Prove each session still maps to its own grant even though all three
+    # have the same original host addresses. Never select a target by IP.
+    observations = {SIBLING: "192.0.2.31", LOST: "2001:db8:30::2", RACE: "2001:db8:30::3"}
+    with m2.accounting(peer.ip) as send:
+        for session, address in observations.items():
+            grant = peer.slots[session]
+            m2.acknowledge(send, m2.request(m2.INTERIM, grant, session=session, addresses=(address,)))
+    rows = check_history(binary, db, peer.ip, slots, replacements)
+    # MCP omits the NAS alias even when the CLI viewer can see it.
+    expected = [{k: v for k, v in row.items() if k != "nas_id"} for row in rows]
+    test = management.Management(binary, restored, [peer.ip])
+    test.private.extend([*slots, *slots.values(), *replacements.values()])
+    test.private.extend(address.encode() for address in observations.values())
+    before = recovery.checkpoint(db)
+    with operations.session(test) as reader, operations.session(test, m3.ADMIN) as admin:
+        for address in enforcement.SHARED:
+            assert reader.search(address) == expected
+            admin.search(address, denied=True)
+        assert reader.search(m2.ROTATED) == []
+        for session, address in observations.items():
+            grant = peer.slots[session]
+            m2.addresses(db, grant, *enforcement.SHARED, address)
+            row = diagnostics.event(db, grant, NAS, 6 if peer.ip == lab.V6 else 4, 20, "TLS1.2")
+            assert diagnostics.audit(binary, db, address) == [row]
+            del row["nas_id"]
+            assert reader.search(address) == [row]
+    assert recovery.checkpoint(db) == before
+
+
+def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
+    """Recover B's current bindings before enabling any operator action."""
+    ip = peer.ip
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    restore_bindings(root, restored / "test.db", slots, replacements, checkpoint)
+    for name in ("server.pem", "server.key", "ca.pem", "disconnect.toml"):
+        shutil.copy(root / name, restored)
+    config = restored / "disconnect.toml"
+    with lab.server(binary, restored, [ip], port=lab.PORT, fragment_size=300) as db:
+        assert recovery.checkpoint(db) == checkpoint
+        pending = m3.snapshot(db)[:4]
+        for token, result in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
+            with attempt(binary, config, RACE, slots[RACE], token=token) as proc:
+                enforcement.result(proc, result)
+            peer.expect_no_datagram()
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            addresses = (m2.ROTATED,) if status == m2.INTERIM else ()
+            with m2.accounting(ip) as send:
+                m2.acknowledge(send, m2.request(status, slots[RACE], session=RACE,
+                                               addresses=addresses))
+            m2.owners(db, *((NAS, grant) for grant in peer.slots.values()))
+        check_restored_history(binary, restored, db, peer, slots, replacements)
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, ip, "TLS1.2", cert=cert, expected="reject_revoked")
+        m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
+        assert m3.snapshot(db)[:4] == pending
+        m2.owners(db, *((NAS, grant) for grant in peer.slots.values()))
+        peer.expect_no_datagram()
+    print(f"{ip}: stale ownership refused, restored CLI and MCP retained all three B grants")
 
 
 def scenario(binary, root, ip):
@@ -309,6 +391,7 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
             for session in (PRIMARY, BOUND_PORT):
                 enforcement.record(ip, (NAS, session), m2.STOP, slots[session])
             enforcement.record(ip, (NAS, LOST), m2.START, replacements[LOST])
+            recovery.backup(db, root / "before-reuse.db")
 
             # A valid observation becomes stale while the controller is waiting.
             # Even matching port selectors cannot override the newer binding.
@@ -341,6 +424,9 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
             m1.authenticate(root, db, ip, "TLS1.2", expected="reject_revoked")
             m1.authenticate(root, db, ip, "TLS1.2", cert="renewed", expected="reject_revoked")
             m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
+            checkpoint = recovery.checkpoint(db)
+            recovery.backup(db, root / "after-reuse.db")
+        restore_after_reuse(binary, root, peer, slots, replacements, checkpoint)
     stack = "IPv6" if ip == lab.V6 else "IPv4"
     print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
     print(f"{stack} restart and reassignment preserved B without a second Disconnect")
