@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urldefrag, urlencode, urlsplit
 from urllib.request import urlopen
 
 import console
@@ -559,6 +559,11 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     def audit_url(filters):
         return "/console/audit?" + urlencode(filters)
 
+    def follow_audit_page(link):
+        target, fragment = urldefrag(link)
+        assert fragment == "audit-results"
+        return admin.request(target)
+
     audit = audit_url(criteria)
     admin.request(f"{audit}&page=0", expect=400)
     admin.request(f"{audit}&snapshot=0", expect=400)
@@ -588,18 +593,18 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     assert arguments == (expected | {"page": ["2"]})
 
     assert log("pagination-concurrent", second=15) > int(snapshot)
-    _, second = admin.request(next_page)
+    _, second = follow_audit_page(next_page)
     assert "pagination-middle" in second
     assert "pagination-newest" not in second and "pagination-concurrent" not in second
     previous = pagination_link(second, "prev")
     assert previous and parse_qs(urlsplit(previous).query) == (
         expected | {"page": ["1"], "snapshot": [snapshot]}
     )
-    _, previous_page = admin.request(previous)
+    _, previous_page = follow_audit_page(previous)
     assert "pagination-newest" in previous_page and "pagination-concurrent" not in previous_page
     last_page = pagination_link(second, "next")
     assert last_page
-    _, last = admin.request(last_page)
+    _, last = follow_audit_page(last_page)
     assert "pagination-oldest" in last and "pagination-middle" not in last
     assert pagination_link(last, "next") is None
     _, fresh = admin.request(audit)

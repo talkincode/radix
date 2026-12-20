@@ -343,6 +343,7 @@ try {
 
   const audit = "/console/audit";
   const auditForm = `form[action="${audit}"]`;
+  const auditResults = "#audit-results";
   const previous = 'nav.rx-pagination a[rel="prev"]';
   const reset = `${auditForm} a[href="${audit}"]`;
   await navigate(`${audit}?limit=1`, next);
@@ -373,42 +374,80 @@ try {
     && width >= 44 && height >= 44), `Audit filters fit touch controls: ${JSON.stringify(auditControls)}`);
 
   const criteria = { ...auditFilter, limit: "5" };
-  const checkAudit = (page, snapshot, rows) => inBrowser((path, fields, number, token, count) => {
+  const checkAudit = (page, snapshot, rows) => inBrowser((path, fields, number, token, count, anchor) => {
     const form = document.querySelector(`form[action="${path}"]`);
     if (location.pathname !== path || !form || document.readyState !== "complete") return false;
     const query = new URLSearchParams(location.search);
     return query.get("page") === number && query.get("snapshot") === token
+      && location.hash === (number ? anchor : "")
       && Object.entries(fields).every(([name, value]) => (
         query.get(name) === value && form.elements.namedItem(name).value === value
       ))
+      && document.querySelectorAll("main nav.rx-pagination").length === 1
       && document.querySelectorAll("main tbody tr").length === count;
-  }, audit, criteria, page, snapshot, rows);
+  }, audit, criteria, page, snapshot, rows, auditResults);
+
+  const auditPagerTouch = async (selector) => {
+    const target = await inBrowser((selector) => {
+      const control = document.querySelector(selector);
+      control.closest("nav").scrollIntoView({ block: "center" });
+      const { left, top, bottom, width, height } = control.getBoundingClientRect();
+      const x = left + width / 2;
+      const y = top + height / 2;
+      return { x, y, top, bottom, width, height, viewport: innerHeight,
+        reachable: control.contains(document.elementFromPoint(x, y)) };
+    }, selector);
+    assert.ok(target.reachable && target.height >= 44 && target.width >= 44
+      && target.top >= 0 && target.bottom <= target.viewport,
+    `Bottom audit pager offers an unobstructed touch target: ${JSON.stringify(target)}`);
+    return target;
+  };
+
+  const tapPager = async ({ x, y }) => {
+    await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+
+  const auditResultsVisible = () => inBrowser((anchor) => {
+    const results = document.querySelector(anchor).getBoundingClientRect();
+    const firstRow = document.querySelector("main tbody tr").getBoundingClientRect();
+    const header = document.querySelector(".rx-top").getBoundingClientRect();
+    // A short last page can reach the document end before the anchor reaches the header.
+    const remainingScroll = document.scrollingElement.scrollHeight - innerHeight - scrollY;
+    return results.top >= header.bottom - 1 && firstRow.top >= header.bottom - 1
+      && firstRow.top < innerHeight
+      && (results.top <= header.bottom + 80 || remainingScroll <= 1);
+  }, auditResults);
 
   await submit(auditForm, criteria, 'button[type="submit"]');
   await waitFor("audit filters applied from page two", () => checkAudit(null, null, 5));
   await layout(390, "Mobile audit filters");
+  assert.ok(await inBrowser((filters, anchor) => {
+    const form = document.querySelector(filters);
+    const results = document.querySelector(anchor);
+    const table = document.querySelector("main table");
+    const pager = document.querySelector("main nav.rx-pagination");
+    const before = (first, second) => first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING;
+    return before(form, results) && before(results, table) && before(table, pager);
+  }, auditForm, auditResults), "Audit results sit between the filter form and the bottom pager");
   await capture("mobile-audit-filters-zh-dark");
-  const [snapshot, nextHeight] = await inBrowser((selector) => {
-    const control = document.querySelector(selector);
-    return [new URL(control.href).searchParams.get("snapshot"), control.getBoundingClientRect().height];
-  }, next);
+  const snapshot = await inBrowser((selector) => (
+    new URL(document.querySelector(selector).href).searchParams.get("snapshot")
+  ), next);
   assert.ok(Number(snapshot) > 0);
-  assert.ok(nextHeight >= 44, `Next page touch target is ${nextHeight}px tall`);
-  await inBrowser((selector) => document.querySelector(selector).click(), next);
+  await tapPager(await auditPagerTouch(next));
   await waitFor("the filtered mobile audit list's second page", () => checkAudit("2", snapshot, 2));
+  await waitFor("the visible start of audit page two", auditResultsVisible);
   await layout(390, "Mobile audit pagination");
-  const previousBounds = await inBrowser((selector) => {
-    const control = document.querySelector(selector);
-    control.closest("nav").scrollIntoView({ block: "center" });
-    const { top, bottom, height } = control.getBoundingClientRect();
-    return { top, bottom, height, viewport: innerHeight };
-  }, previous);
-  assert.ok(previousBounds.height >= 44 && previousBounds.top >= 0 && previousBounds.bottom <= previousBounds.viewport,
-            `Previous page touch target is visible: ${JSON.stringify(previousBounds)}`);
+  await capture("mobile-audit-next-results-zh-dark");
+  const previousTouch = await auditPagerTouch(previous);
   await capture("mobile-audit-pager-zh-dark");
-  await inBrowser((selector) => document.querySelector(selector).click(), previous);
+  await tapPager(previousTouch);
   await waitFor("return to filtered audit page one", () => checkAudit("1", snapshot, 5));
+  await waitFor("the visible start of audit page one", auditResultsVisible);
+  await capture("mobile-audit-previous-results-zh-dark");
   await viewport(1440, 1000, false);
+  await inBrowser(() => window.scrollTo(0, 0));
   await layout(1440, "Desktop audit filters");
   await capture("desktop-audit-filters-zh-dark");
   await inBrowser((selector) => document.querySelector(selector).click(), reset);

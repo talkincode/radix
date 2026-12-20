@@ -373,6 +373,7 @@ form[aria-busy="true"] .rx-button { opacity: .62; cursor: wait; }
 .rx-audit-time p { margin-block-start: 7px; font-size: 12px; }
 .rx-audit-filters :is(.rx-input, .rx-select) { inline-size: 100%; }
 .rx-audit-filter-actions { justify-content: flex-end; }
+#audit-results { scroll-margin-block-start: 80px; }
 
 .rx-muted { color: var(--rx-muted); }
 :is(.rx-code, code, pre) { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
@@ -455,6 +456,7 @@ details[open] > summary { margin-bottom: 8px; }
   .rx-mobile-brand { display: inline-flex; align-items: center; gap: 7px; color: var(--rx-text); font-weight: 700; letter-spacing: -.03em; }
   .rx-main { padding: 19px 15px 24px; }
   .rx-pagehead { margin-bottom: 15px; }
+  #audit-results { scroll-margin-block-start: 120px; }
 }
 
 @media (max-width: 960px) {
