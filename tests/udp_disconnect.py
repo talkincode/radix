@@ -262,6 +262,37 @@ endpoint = "{endpoint(ip, port)}"
     return config
 
 
+def restore_accounting(root, expected, affected, unaffected, status):
+    """Refuse a missing event and a valid SQLite copy attributing it to the wrong NAS."""
+    stale = root / "before-event.db"
+    current = root / "after-event.db"
+    changed = root / "other-source.db"
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    with closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as good, \
+            closing(sqlite3.connect(stale.as_uri() + "?mode=ro", uri=True)) as old:
+        assert recovery.checkpoint(good) == expected
+        assert recovery.bindings(old) == recovery.bindings(good)
+        assert not old.execute("SELECT 1 FROM auth_traces WHERE acct_status IN (7,8)").fetchall()
+        recovery.backup(good, changed)
+        with closing(sqlite3.connect(changed)) as wrong:
+            wrong.execute("PRAGMA foreign_keys=ON")
+            with wrong:
+                assert wrong.execute("""UPDATE auth_traces SET nas_id=?,family=?
+                    WHERE nas_id=? AND acct_status=? AND session_token IS NULL""",
+                    (unaffected, 4 if unaffected == NAS else 6, affected, status)).rowcount == 1
+            assert wrong.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not wrong.execute("PRAGMA foreign_key_check").fetchall()
+            assert recovery.bindings(wrong) == recovery.bindings(good)
+            assert recovery.trace_sequence(wrong) == recovery.trace_sequence(good)
+    for candidate in (stale, changed):
+        assert not recovery.restore(candidate, target, expected)
+        assert not list(restored.iterdir())
+    assert recovery.restore(current, target, expected)
+    return restored
+
+
 def scoped_accounting(binary, root, status):
     """Both peers report the same NAS-Identifier, session bytes and addresses."""
     assert not m1.PIPE and status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF)
@@ -302,6 +333,7 @@ def scoped_accounting(binary, root, status):
                 rows[nas, RACE]["revoked"] = True
             committed = m3.snapshot(db)
             enforcement.owners(db, grants)
+            recovery.backup(db, root / "before-event.db")
 
             # Both commands pass the initial check. Only the reporting NAS
             # loses eligibility between observation and the final read.
@@ -320,15 +352,46 @@ def scoped_accounting(binary, root, status):
                 enforcement.result(blocked, "ineligible")
             quiet()
             assert m3.snapshot(db) == committed
+            checkpoint = recovery.checkpoint(db)
+            recovery.backup(db, root / "after-event.db")
+            with start(unaffected) as proc:
+                prior = peers[unaffected].observe(proc, RACE)
+                enforcement.send(proc, prior)
+                delayed = peers[unaffected].reply(RACE, code=lab_disconnect.NAK, hold=True)
+                enforcement.result(proc, "unknown")
+            quiet()
+            assert recovery.checkpoint(db) == checkpoint
 
         with lab.server(binary, root, **options) as db:
-            assert m3.snapshot(db) == committed
-            for nas in hosts:
+            assert recovery.checkpoint(db) == checkpoint
+            with start(affected) as proc:
+                enforcement.result(proc, "ineligible")
+            quiet()
+
+        restored = restore_accounting(root, checkpoint, affected, unaffected, status)
+        for name in ("server.pem", "server.key", "ca.pem"):
+            shutil.copy(root / name, restored)
+        with lab.server(binary, restored, **options) as db:
+            assert recovery.checkpoint(db) == checkpoint
+            for nas, peer in peers.items():
+                configs[nas] = control_config(restored, peer.sock, nas=nas)
                 with start(nas, m3.VIEWER) as proc:
                     enforcement.result(proc, "denied")
             with start(affected) as proc:
                 enforcement.result(proc, "ineligible")
+            with start(unaffected) as proc:
+                peers[unaffected].observe(proc, RACE)
+                enforcement.send(proc, prior)
+                enforcement.result(proc, "unknown")
             quiet()
+            with start(unaffected) as proc:
+                enforcement.send(proc, peers[unaffected].observe(proc, RACE))
+                peers[unaffected].deliver_late(RACE, delayed)
+                enforcement.result(proc, "unknown")
+            quiet()
+            assert recovery.checkpoint(db) == checkpoint
+            assert grants == {(nas, sid): grant for nas, peer in peers.items()
+                              for sid, grant in peer.slots.items()}
             with start(unaffected) as proc:
                 enforcement.send(proc, peers[unaffected].observe(proc, RACE))
                 peers[unaffected].reply(RACE)
@@ -343,7 +406,9 @@ def scoped_accounting(binary, root, status):
             removed = grants[unaffected, RACE]
             enforcement.record(hosts[affected], (affected, RACE), m2.STOP, removed)
             enforcement.owners(db, grants)
-            enforcement.record(hosts[unaffected], (unaffected, RACE), m2.STOP, removed)
+            with m2.accounting(hosts[unaffected]) as send:
+                m2.fail_then_retry(db, send, m2.request(m2.STOP, removed, session=RACE),
+                                   "UPDATE ON accounting_bindings")
             rows[unaffected, RACE]["closed"] = True
             remaining = {(nas, sid): grant for nas, peer in peers.items()
                          for sid, grant in peer.slots.items()}
@@ -355,10 +420,22 @@ def scoped_accounting(binary, root, status):
                 m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
             assert m3.snapshot(db)[:4] == committed[:4]
             history = sorted(rows.values(), key=lambda row: row["trace_id"], reverse=True)
-            for address in enforcement.SHARED:
-                for token in (m3.ADMIN, m3.VIEWER):
-                    assert diagnostics.audit(binary, db, address, token=token) == history
+            public = [{k: v for k, v in row.items() if k != "nas_id"} for row in history]
+            test = management.Management(binary, restored, options["ips"])
+            test.private.extend([RACE, SIBLING, *grants.values()])
+            before = recovery.checkpoint(db)
+            with operations.session(test) as reader, operations.session(test, m3.ADMIN) as admin:
+                for address in enforcement.SHARED:
+                    for token in (m3.ADMIN, m3.VIEWER):
+                        assert diagnostics.audit(binary, db, address, token=token) == history
+                    assert reader.search(address) == public
+                    admin.search(address, denied=True)
+            assert recovery.checkpoint(db) == before
             quiet()
+        with closing(sqlite3.connect((root / "test.db").as_uri() + "?mode=ro", uri=True)) as source:
+            assert recovery.checkpoint(source) == checkpoint
+    print(f"Status {status} restore rejected two backups. Late NAK ignored. "
+          f"Stop retry closed only A on {unaffected}.")
     print(f"Accounting status {status} blocked only {affected}. Both B bindings survived restart.")
 
 

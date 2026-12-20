@@ -180,6 +180,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 第一项还应输出 `Disabled NAS and missing IPv4 or IPv6 sources rejected before restore`。留出 UDP 18146–18147 端口，运行 `python3 tests/udp_disconnect.py target/debug/radix-server` [验证会话恢复](../m5.md#restore-after-session-reuse)。两种回环地址均应输出 `stale ownership refused, restored CLI and MCP retained all three B grants`。测试使用合成对端，自行启动只读 MCP 客户端。
 
+同一 UDP 测试还会在两个地址族的回环均启用时运行[双 NAS 恢复演练](../m5.md#restore-after-nas-accounting-events)。预期输出为 `Status 7 restore rejected two backups. Late NAK ignored. Stop retry closed only A on other.` 和 `Status 8 restore rejected two backups. Late NAK ignored. Stop retry closed only A on lab.`。核对 B 的两条绑定，并对照 CLI 和 MCP 的四条追踪记录。只有 CLI 显示 NAS 别名。
+
 [同一恢复演练](../m5.md#schema-and-copy-failures)需要在支持硬链接的临时文件系统上运行。预期输出 `Schema drift rejected. Interrupted restore retried without replacing the verified database.`。脚本在复制一页后中断，确认目标目录没有新增文件，并分别测试三类 SQLite 残留文件。清除模拟的残留文件后重试，再验证已有数据库不会被覆盖。
 
 第一项演练还应输出 `Restore rejected five trace counter changes. B retained the reused session after restart.`。[AuthTrace 测试](../m5.md#authtrace-ids-after-restore)在追踪记录中保留一个编号空缺。恢复后 B 通过 IPv4 接管 A 的会话号。即使收到通过 IPv6 迟到的计费报告，管理员和只读用户查询共享地址时都应先看到 B，查询 A 轮换后的地址时应只看到 A。

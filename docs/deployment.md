@@ -341,6 +341,8 @@ Before reopening admission, compare the `auth_traces` entry in `sqlite_sequence`
 
 Before startup, compare the NAS enabled state and each saved endpoint with a trusted record. Startup rebuilds UDP sources and can hide a backup mismatch. Reconcile the NAS, exact session ID and grant with a fresh independent observation before any control attempt. Keep admission closed if ownership is uncertain. The [restore lab](m5.md#restore-after-session-reuse) uses an in-memory reference that the daemon does not have.
 
+Check [Accounting-On and Accounting-Off history](m5.md#restore-after-nas-accounting-events) against an independent record, including the registered NAS and transport family. Two copies can agree on the revocation queue, open grants and last allocated trace ID while blocking different control requests. If the events differ, keep the copy offline. Discard pre-restore observations and treat a timeout as `unknown` even if a late reply arrives.
+
 A backup can contain every revocation and still accept a retired viewer token. Before starting MCP, verify the reader’s credential digest against a separately protected current record. The test harness rejects its stale copy before creating a destination database. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
 
 ## Optional read-only MCP access
