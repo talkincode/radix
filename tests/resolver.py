@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import sqlite3
 import ssl
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -30,12 +32,14 @@ import management
 import operations
 import radsec
 import radsec_disconnect as control
+import udp_disconnect as udp_control
 
 
 ROOT = Path("/run/radix-lab")
 SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
-PHASES = ("initial", "renewal", "retry", "recheck", "retired", "restored")
+PHASES = ("initial", "renewal", "retry", "recheck", "udp", "retired", "restored")
+CONTROL_PORT = 3799
 RCODES = {"servfail": 2, "nxdomain": 3}
 
 
@@ -77,6 +81,7 @@ def configure(service, family, phase):
     trust = "ca.pem" if phase == "retired" else "overlap.pem"
     address = SERVER[family][1]
     host = f"[{address}]" if family == 6 else address
+    client = f"[{CLIENT[family]}]" if family == 6 else CLIENT[family]
     leaf = ssl.PEM_cert_to_DER_cert((service.root / "a.pem").read_text())
     service.config.write_text(f"""database = "test.db"
 auth_bind = ["{host}:{lab.PORT}"]
@@ -87,6 +92,11 @@ enabled = true
 endpoints = ["{CLIENT[family]}"]
 secret_env = "RADIX_TEST_SECRET"
 radsec_fingerprint = "{hashlib.sha256(leaf).hexdigest()}"
+[udp_disconnect]
+nas = "lab"
+nas_identifier = "lab"
+bind = "{host}:0"
+endpoint = "{client}:{CONTROL_PORT}"
 [radsec]
 bind = ["{host}:{radsec.PORT}"]
 ca_file = "ca.pem"
@@ -174,6 +184,18 @@ def respond(dns, tcp_dns, udp, listener, request, source):
         stream.sendall(frame[:-1] if short else frame)
 
 
+def run_operator(listener, service):
+    # Only CLI stdin/stdout cross the private Unix socket. The CLI runs in
+    # the server namespace and must send its UDP packet across the veth.
+    channel, _ = listener.accept()
+    with channel:
+        result = subprocess.run(
+            [service.binary, "disconnect-session", "--config", service.config, "--transport", "udp"],
+            env=dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode("ascii")),
+            stdin=channel, stdout=channel, stderr=subprocess.PIPE, timeout=10)
+        assert result.returncode == 0 and not result.stderr
+
+
 def peer(binary, family):
     console.certificates(ROOT)
     device_issuers(ROOT)
@@ -186,7 +208,10 @@ def peer(binary, family):
     service = enrollment.Lab(binary, ROOT, [address])
     dns = LabDNS(family, pipe=False)
     tcp_dns = LabDNS(family, pipe=False)
-    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp:
+    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(ROOT / "operator.sock"))
+        listener.listen(1)
         tcp.bind((address, 53))
         tcp.listen(1)
         tcp.settimeout(3)
@@ -200,10 +225,13 @@ def peer(binary, family):
                 (ROOT / f"ready-{phase}").touch()
                 while not (ROOT / f"done-{phase}").exists():
                     assert process.poll() is None and time.monotonic() < deadline
-                    try:
-                        request, source = udp.recvfrom(1024)
-                    except socket.timeout:
+                    ready, _, _ = select.select([udp, listener], [], [], 0.2)
+                    if listener in ready:
+                        assert phase in ("recheck", "udp")
+                        run_operator(listener, service)
+                    if udp not in ready:
                         continue
+                    request, source = udp.recvfrom(1024)
                     assert source[0] == CLIENT[family]
                     respond(dns, tcp_dns, udp, tcp, request, source)
         assert (ROOT / "expected").read_text() == f"{dns.queries} {tcp_dns.queries}"
@@ -648,6 +676,72 @@ def restart_offline(admin, db, resolve):
     assert m3.snapshot(db) == committed
 
 
+@contextmanager
+def udp_attempt(peer, grant, outcome, token=m3.ADMIN):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(6)
+        channel.connect(str(ROOT / "operator.sock"))
+        with channel.makefile("wb") as writer, channel.makefile("rb") as reader:
+            cli = SimpleNamespace(stdin=writer, stdout=reader)
+            enforcement.send(cli, dict(token=token.hex(), device=m3.DEVICE, nas=udp_control.NAS,
+                                       session=m2.SESSION.hex(), grant=grant.decode(),
+                                       port=udp_control.PORT))
+            yield cli
+            assert enforcement.receive(cli) == dict(event="result", outcome=outcome,
+                                                    enforcement="unknown"), outcome
+            assert reader.read(1) == b""
+        peer.expect_no_datagram()
+
+
+def udp_outage(admin, db, resolve, send, search, shared, a, b):
+    """Recheck the same UDP claim across DNS loss, daemon restart and session reuse."""
+    family = resolve.family
+    af, server = SERVER[family]
+    before = m3.snapshot(db)
+    session = m2.SESSION
+    with socket.socket(af, socket.SOCK_DGRAM) as wire:
+        wire.bind((CLIENT[family], CONTROL_PORT))
+        wire.settimeout(4)
+        peer = udp_control.Peer(wire, server, {session: a})
+        with resolve.silence(lambda: search(shared)):
+            with udp_attempt(peer, a, "unknown") as cli:
+                prior = peer.observe(cli, session)
+                enforcement.send(cli, prior)
+                delayed = peer.reply(session, code=lab_disconnect.NAK, hold=True)
+            restart("udp")
+            admin.log = admin.root / "udp.log"
+            assert m3.snapshot(db) == before
+            with udp_attempt(peer, a, "denied", m3.VIEWER):
+                pass
+            with udp_attempt(peer, a, "unknown") as cli:
+                peer.observe(cli, session)
+                enforcement.send(cli, prior)
+            with udp_attempt(peer, a, "unknown") as cli:
+                enforcement.send(cli, peer.observe(cli, session))
+                peer.deliver_late(session, delayed)
+            with udp_attempt(peer, a, "ack") as cli:
+                enforcement.send(cli, peer.observe(cli, session))
+                peer.reply(session, remove=False)
+            assert peer.slots == {session: a} and m3.snapshot(db) == before
+            enforcement.owners(db, {("lab", session): a})
+
+            # Hold a genuine observation of A while B takes over the slot.
+            # The final local read must catch the retried Start.
+            with udp_attempt(peer, a, "ineligible") as cli:
+                observed = peer.observe(cli, session)
+                peer.slots[session] = b
+                start = m2.request(m2.START, b, addresses=(shared,))
+                m2.fail_write(db, send, start, "INSERT ON session_addresses")
+                assert m3.snapshot(db) == before
+                m2.acknowledge(send, start)
+                enforcement.send(cli, observed)
+            with udp_attempt(peer, a, "ineligible"):
+                pass
+            assert peer.slots == {session: b}
+            enforcement.owners(db, {("lab", session): b})
+            assert m3.snapshot(db)[:4] == before[:4]
+
+
 def session_history(root, db, resolve, post, certs, admin):
     private = admin.private
     family = resolve.family
@@ -683,12 +777,12 @@ def session_history(root, db, resolve, post, certs, admin):
         old.update(policy_version=3, tls_group=m1.HYBRID)
         m2.acknowledge(send, m2.request(m2.START, a, addresses=(shared,)))
         m2.acknowledge(send, m2.request(m2.INTERIM, a, addresses=(rotated,)))
-        m2.owners(db, ("lab", a))
+        enforcement.owners(db, {("lab", m2.SESSION): a})
         assert search(shared) == search(rotated) == [old]
         radsec_outage(admin, peer_dir, db, resolve, certs[-1], a, search)
         old["revoked"] = True
         assert search(shared) == [old]
-        m2.owners(db, ("lab", a))
+        enforcement.owners(db, {("lab", m2.SESSION): a})
         for cert in certs:
             authenticate(cert, expected="reject_revoked")
 
@@ -698,13 +792,14 @@ def session_history(root, db, resolve, post, certs, admin):
         private.append(b)
         current = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
         current["tls_group"] = m1.HYBRID
-        m2.acknowledge(send, m2.request(m2.START, b, addresses=(shared,)))
+        udp_outage(admin, db, resolve, send, search, shared, a, b)
         old["closed"] = True
+        assert resolve.truncated(lambda: search(shared)) == [current, old]
 
         def late_reports():
             for status in (m2.START, m2.INTERIM, m2.STOP):
                 m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
-                m2.owners(db, ("lab", b))
+                enforcement.owners(db, {("lab", m2.SESSION): b})
                 m2.addresses(db, a, shared, rotated, expired=True)
                 m2.addresses(db, b, shared)
 
@@ -725,7 +820,7 @@ def session_history(root, db, resolve, post, certs, admin):
             authenticate(certs[0], expected=reason)
             authenticate(certs[1], expected="reject_revoked")
             private.append(authenticate("b", expected_vlan=20))
-            m2.owners(db, ("lab", b))
+            enforcement.owners(db, {("lab", m2.SESSION): b})
             m2.addresses(db, b, shared)
             assert m3.snapshot(db) == committed
 
@@ -854,7 +949,7 @@ def client(binary, family):
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
     # Nine interrupted operations and two probes per outage.
-    assert resolve.timeouts == 9 + 2 * 4, resolve.timeouts
+    assert resolve.timeouts == 9 + 2 * 5, resolve.timeouts
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
@@ -874,6 +969,8 @@ def client(binary, family):
     print("RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.")
     print("Offline MCP and recovered HTTPS matched four traces. Each Stop closed only its own B grant.")
     print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
+    print(f"IPv{family} UDP Disconnect crossed the veth during DNS loss. "
+          "Late NAK ignored. B retained the reused session.")
 
 
 if __name__ == "__main__":

@@ -100,7 +100,7 @@ For A03, A04, A06 and A10, run `python3 tests/udp_disconnect.py target/debug/rad
 
 The [Linux UDP Disconnect step](https://github.com/talkincode/radix/actions/runs/50646926824/job/156279525022) at `d880872` passed the two-NAS cases for status 7 and status 8. Both B bindings survived restart.
 
-For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on a disposable Linux runner. Require [four matching traces](m3.md#offline-history-after-session-reuse) on both isolated links. Check both B grants after each late A event and the exact survivors after each B Stop. The 17 DNS timeouts per family include two HTTPS lookups during this outage. A09 and A11 endpoint traffic remain unknown.
+For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on a disposable Linux runner. Require [four matching traces](m3.md#offline-history-after-session-reuse) on both isolated links. Check both B grants after each late A event and the exact survivors after each B Stop. The 19 DNS timeouts per family include two HTTPS lookups during this outage. A09 and A11 endpoint traffic remain unknown.
 
 The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50647279097/job/156280654177) at `9dde033` logged 174 UDP queries and 58 same-family TCP retries on each isolated link. Offline MCP and recovered HTTPS agreed on all four traces and each Stop closed only its own B grant.
 
@@ -109,3 +109,7 @@ For A03, A04, A06, A07 and A10, run `python3 tests/udp_disconnect.py target/debu
 The [Linux UDP operator job](https://github.com/talkincode/radix/actions/runs/50653417991/job/156299883978) at `9771914` rejected two backups for each accounting status, ignored the late NAK and closed only the unaffected NAS’s A grant on retry. Both B bindings survived.
 
 For A03–A06 and A09–A11, run `bash tests/isolated-vlans.sh target/debug/radix-server` on the [disposable bridge](ipv6.md#traffic-after-a-failed-accounting-stop). At `ack_only` require five TCP receipts for A and four for B. At `removed`, `stop_failed` and `late`, require zero TCP and UDP deliveries for A and four TCP and two UDP for B. Expect `Stop rollback survived restart. Retry closed only A without another Disconnect.` This dual-stack run adds no single-stack A08 or physical admission evidence.
+
+The [Linux bridge job](https://github.com/talkincode/radix/actions/runs/50659856722/job/156319992408) at `a899ce1` observed five TCP receipts for A after ACK. While the service was offline after Stop rollback, A had zero TCP and UDP deliveries and B retained four TCP and two UDP deliveries. The retry closed only A without another Disconnect.
+
+For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on the [disposable Linux runner](getting-started.md#verify-each-stack-without-fallback). Require `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.` and its `IPv4` counterpart. Check the [seven CLI attempts](m3.md#udp-disconnect-across-a-single-stack-link), the failed and retried Start and the two grants in the recovered history. A09 and A11 endpoint traffic remain unknown.
