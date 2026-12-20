@@ -193,6 +193,8 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 在 [UDP 重启实验](../m3.md#late-udp-replies-after-restart)中，迟到的 ACK 或 NAK 不能用于判定新命令的结果。重试前，请将当前授权记录与独立查询的 NAS 会话清单核对。若 B 已接管该会话号，即使审计记录仍显示 A 的会话未关闭，也应停止。
 
+若 B 在[等待 UDP 应答期间](../m3.md#udp-session-reuse-before-the-reply)接管了会话号，匹配的 ACK 只对应先前针对 A 的请求。后续操作前重新核实当前归属。恢复备份前，逐条核对 NAS、会话令牌和授权的对应关系。两个会话令牌互换后，SQLite 完整性检查仍可能通过，授权总数也不会变化。
+
 遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。丢弃迟到的 ACK 和 NAK。重启后仅靠新的 Interim 无法恢复控制连接。分别记录 `unavailable` 和 NAS 明确拒绝。分别核实计费状态与终端流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
@@ -209,7 +211,7 @@ RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-
 
 若较小的 DNS 应答正常、截断后却无法解析，检查实验客户端到 DNS 对端的 TCP 53 和 UDP 53。遇到 `TC` 标志后，客户端会在原地址族上通过 TCP 重复同一查询。TCP 应答无记录或地址族错误时，邀请、策略和撤权状态都应保持不变。解析恢复后，在新建的 TLS 连接上再次核验服务端名称。在隔离实验中，查看 `DNS SERVFAIL resolver results`。UDP 查询应返回 `EAI_AGAIN`，TCP 重试可能返回 `EAI_NONAME` 或 `EAI_AGAIN`。两种情况都应中止操作，且不切换地址族。重试待确认的操作前，核对审计记录和撤权队列。
 
-修改记录前先核对 DNS 响应码和 TCP 帧长度。在隔离测试中，`NXDOMAIN` 表示名称不存在，空的 `NOERROR` 应答表示没有匹配的数据。TCP 连接在收齐声明长度前关闭属于传输故障。仅凭解析器错误可能无法区分这些情况。恢复 DNS 后，确认原来的 A 或 AAAA 查询成功，并在发送 Stop 前核对已有的 RadSec 计费绑定。
+修改记录前先核对 DNS 响应码和 TCP 帧长度。在隔离测试中，`NXDOMAIN` 表示名称不存在。遇到 `REFUSED`（RCODE 5）时，检查解析器是否允许客户端通过 UDP 和 TCP 查询。空的 `NOERROR` 应答表示没有匹配的数据。TCP 连接在收齐声明长度前关闭属于传输故障。仅凭解析器错误可能无法区分这些情况。恢复 DNS 后，确认原来的 A 或 AAAA 查询成功，并在发送 Stop 前核对已有的 RadSec 计费绑定。
 
 在 [RadSec 隔离测试](../ipv6.md#isolated-system-resolver)中，仅在实验环境内使用 TCP 18208。分别核验服务器名称和 NAS 证书指纹，检查审计结果中传输层和 EAP 的 TLS 协商组。如果重连前 DNS 解析失败，先核实仍打开的绑定，再对准确的计费会话重试 Stop。上报地址和计费绑定关闭均无法证明终端连通状态。
 

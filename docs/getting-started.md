@@ -94,6 +94,8 @@ The [two-NAS case](m3.md#accounting-events-on-two-nas-devices) in the third test
 
 Check for `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history intact` and the corresponding IPv6 line. The peer holds two replies across restart. Compare the shared address history before and after the delayed accounting updates.
 
+In the same run, look for `IPv4 B took both UDP slots before timeout and ACK. Restore preserved all three bindings.` and its IPv6 counterpart. In the [pending reply test](m3.md#udp-session-reuse-before-the-reply), B keeps its original session and gains two more. Check that the recovered CLI and MCP viewer each list five grants per shared address, including the two closed grants for A.
+
 The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. Leave TCP port 18644 free. It checks reverse Disconnect ACK, NAK, loss, roles and accounting. Expect `RadSec restart refused stream inheritance and preserved both B bindings` after each loopback address. The isolated runner repeats the check with the other address family unreachable.
 
 Also leave UDP ports 18120–18121 available for the [NAS accounting test](m3.md#nas-accounting-changes-before-dispatch). In the fourth test, look for `Accounting-On over udp blocked both pending Disconnects. B retained both grants.` and `Accounting-Off over radsec blocked both pending Disconnects. B retained both grants.` with both `IPv4` and `IPv6` prefixes. Check that neither path sends a new Disconnect and that both B bindings survive the late reports after restart.
@@ -219,6 +221,8 @@ The first script checks [loopback](ipv6.md#isolated-loopback) with the other add
 The second script also sets the DNS truncation flag on selected UDP replies. Check the separate UDP and TCP counts for each stack. Every truncated reply must trigger exactly one TCP query to the same peer for the same record type. Expect `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.` A viewer’s VLAN change still returns HTTP 403 after successful resolution. In `DNS SERVFAIL resolver results`, add the error counts for each transport. Expect nine failures per transport. Check for `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.` on each isolated link. The pending revocation must commit once after recovery and return HTTP 409 on replay.
 
 On each stack, check `DNS NXDOMAIN resolver results` for nine `EAI_NONAME` errors on UDP and nine on TCP. In `DNS short TCP frame resolver results`, expect nine failed TCP retries in total. The peer closes one byte before the end of each address. Expect `NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.`
+
+Check `DNS REFUSED resolver results` for nine failures on each transport per stack. Expect `DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.` Verify the pending confirmation commits only once after resolution recovers.
 
 The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
 

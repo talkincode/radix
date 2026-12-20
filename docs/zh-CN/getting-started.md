@@ -94,6 +94,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 检查是否出现 `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history intact` 和对应的 IPv6 输出。合成对端将两条应答保留到重启后再发送。对比迟到的计费更新前后共享地址的授权历史。
 
+同一次运行还应输出 `IPv4 B took both UDP slots before timeout and ACK. Restore preserved all three bindings.` 和对应的 IPv6 记录。在[等待应答时复用会话号的测试](../m3.md#udp-session-reuse-before-the-reply)中，B 保留原会话并接管另外两个会话号。恢复后，CLI 和 MCP 只读用户按每个共享地址查询时应各看到五条授权，其中 A 的两条已关闭。
+
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
 
 第四项测试还需留出 UDP 18120–18121 端口。[NAS 计费启停测试](../m3.md#nas-accounting-changes-before-dispatch)在每个地址族分别输出 `Accounting-On over udp blocked both pending Disconnects. B retained both grants.` 和 `Accounting-Off over radsec blocked both pending Disconnects. B retained both grants.`，行首为 `IPv4` 或 `IPv6`。核对两条控制路径均未发出新的断开请求，并在重启后核对 B 的两条会话绑定。
@@ -219,6 +221,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。在 `DNS SERVFAIL resolver results` 中分别汇总 UDP 和 TCP 的错误计数，每种传输应各有 9 次失败。两条隔离链路均应输出 `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.`。恢复后待确认的撤权应只提交一次，再次提交返回 HTTP 409。
 
 每种单栈环境的 `DNS NXDOMAIN resolver results` 中，UDP 和 TCP 应各有 9 次 `EAI_NONAME`。在 `DNS short TCP frame resolver results` 中，TCP 重试应累计失败 9 次。对端在发送地址的最后一个字节前关闭连接。预期输出 `NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.`。
+
+检查 `DNS REFUSED resolver results`，每种单栈环境的两种传输方式应各有 9 次失败。预期输出 `DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.`。确认解析恢复后，之前的撤权确认只提交一次。
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 

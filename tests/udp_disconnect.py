@@ -103,11 +103,15 @@ class Peer:
         assert session in self.slots
         return wire, sender, attr(33, nonce)
 
-    def reply(self, session, *, code=lab_disconnect.ACK, hold=False, selectors=None, remove=True):
+    def prepare_reply(self, session, code, *, selectors=None, remove=True):
         wire, sender, proxy = self.request(session, selectors)
         response = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY)
         if code == lab_disconnect.ACK and remove:
             del self.slots[session]
+        return response, sender
+
+    def reply(self, session, *, code=lab_disconnect.ACK, hold=False, selectors=None, remove=True):
+        response, sender = self.prepare_reply(session, code, selectors=selectors, remove=remove)
         if hold:
             return response
         self.sock.sendto(response, sender)
@@ -172,16 +176,38 @@ def check_history(binary, db, ip, slots, replacements=None):
 
 
 def restore_bindings(root, target, slots, replacements, checkpoint):
-    """Only the second backup includes both replacement Starts for B."""
+    """Reject stale and swapped ownership even when revocations match."""
     stale = root / "before-reuse.db"
     current = root / "after-reuse.db"
+    swapped = root / "swapped.db"
+    expected = {(NAS, SIBLING): slots[SIBLING], (NAS, LOST): replacements[LOST],
+                (NAS, RACE): replacements[RACE]}
     with closing(sqlite3.connect(stale.as_uri() + "?mode=ro", uri=True)) as old, \
             closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as new:
         # Both copies have the same revocations, audit log and outbox.
         assert m3.snapshot(old)[:4] == m3.snapshot(new)[:4]
         m2.owners(old, (NAS, slots[SIBLING]), (NAS, replacements[LOST]), (NAS, slots[RACE]))
-        m2.owners(new, (NAS, slots[SIBLING]), (NAS, replacements[LOST]), (NAS, replacements[RACE]))
-    assert not recovery.restore(stale, target, checkpoint) and not target.exists()
+        enforcement.owners(new, expected)
+        recovery.backup(new, swapped)
+        # In a disposable copy, swap the two active session tokens in both
+        # tables. The grant set, audit log and acceptance traces still match.
+        with closing(sqlite3.connect(swapped)) as wrong:
+            wrong.execute("PRAGMA foreign_keys=ON")
+            tokens = dict(wrong.execute("SELECT grant_id,acct_session_id FROM online_sessions"))
+            left, right = (tokens[replacements[key].decode()] for key in (LOST, RACE))
+            with wrong:
+                for session, token in ((LOST, "temporary"), (RACE, left), (LOST, right)):
+                    for table in ("online_sessions", "accounting_bindings"):
+                        assert wrong.execute(f"UPDATE {table} SET acct_session_id=? WHERE grant_id=?",
+                                             (token, replacements[session].decode())).rowcount == 1
+            assert wrong.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not wrong.execute("PRAGMA foreign_key_check").fetchall()
+            assert m3.snapshot(wrong)[:4] == m3.snapshot(new)[:4]
+            enforcement.owners(wrong, {**expected, (NAS, LOST): replacements[RACE],
+                                       (NAS, RACE): replacements[LOST]})
+    for candidate in (stale, swapped):
+        assert not recovery.restore(candidate, target, checkpoint)
+        assert not list(target.parent.iterdir())
     assert recovery.restore(current, target, checkpoint)
 
 
@@ -227,22 +253,28 @@ def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
     with lab.server(binary, restored, [ip], port=lab.PORT, fragment_size=300) as db:
         assert recovery.checkpoint(db) == checkpoint
         pending = m3.snapshot(db)[:4]
-        for token, result in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
-            with attempt(binary, config, RACE, slots[RACE], token=token) as proc:
-                enforcement.result(proc, result)
-            peer.expect_no_datagram()
-        for status in (m2.STOP, m2.START, m2.INTERIM):
-            addresses = (m2.ROTATED,) if status == m2.INTERIM else ()
-            with m2.accounting(ip) as send:
-                m2.acknowledge(send, m2.request(status, slots[RACE], session=RACE,
-                                               addresses=addresses))
-            m2.owners(db, *((NAS, grant) for grant in peer.slots.values()))
+        expected = {(NAS, session): grant for session, grant in peer.slots.items()}
+        enforcement.owners(db, expected)
+        for session in replacements:
+            for token, result in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
+                with attempt(binary, config, session, slots[session], token=token) as proc:
+                    enforcement.result(proc, result)
+                peer.expect_no_datagram()
+            for status in (m2.STOP, m2.START, m2.INTERIM):
+                addresses = (m2.ROTATED,) if status == m2.INTERIM else ()
+                with m2.accounting(ip) as send:
+                    m2.acknowledge(send, m2.request(status, slots[session], session=session,
+                                                   addresses=addresses))
+                enforcement.owners(db, expected)
+                m2.addresses(db, slots[session], *enforcement.SHARED, expired=True)
         check_restored_history(binary, restored, db, peer, slots, replacements)
-        for cert in ("a", "renewed"):
-            m1.authenticate(root, db, ip, "TLS1.2", cert=cert, expected="reject_revoked")
-        m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
+
+        def authenticate(cert, **options):
+            return m1.authenticate(root, db, ip, "TLS1.2", cert=cert, **options)
+
+        enforcement.fresh_decisions(db, 6 if ip == lab.V6 else 4, NAS, expected,
+                                    ("a", "renewed"), authenticate)
         assert m3.snapshot(db)[:4] == pending
-        m2.owners(db, *((NAS, grant) for grant in peer.slots.values()))
         peer.expect_no_datagram()
     print(f"{ip}: stale ownership refused, restored CLI and MCP retained all three B grants")
 
@@ -439,6 +471,63 @@ def scoped_accounting(binary, root, status):
     print(f"Accounting status {status} blocked only {affected}. Both B bindings survived restart.")
 
 
+def replace_before_reply(peer, proc, session, grant, db, *, deliver):
+    # The synthetic NAS has acted on A. Keep the original response and socket
+    # destination while B takes the slot, before the CLI learns the outcome.
+    response, sender = peer.prepare_reply(session, lab_disconnect.ACK)
+    peer.slots[session] = grant
+    enforcement.record(peer.ip, (NAS, session), m2.START, grant)
+    enforcement.owners(db, {(NAS, key): value for key, value in peer.slots.items()})
+    assert proc.poll() is None and not select.select([proc.stdout], [], [], 0)[0]
+    if deliver:
+        peer.sock.sendto(response, sender)
+    enforcement.result(proc, "ack" if deliver else "unknown")
+    peer.expect_no_datagram()
+
+
+def inflight_reuse(binary, root, ip, control):
+    """Change ownership after dispatch, with both a lost and a matching ACK."""
+    root.mkdir(mode=0o700)
+    m1.build_peer(root)
+    lab.fixtures(root)
+    slots, replacements = {}, {}
+    with lab.server(binary, root, [ip], port=lab.PORT, fragment_size=300, crash=True) as db:
+        m3.enroll(root, db)
+        for session, cert, vlan in ((LOST, "a", 10), (RACE, "renewed", 10), (SIBLING, "b", 20)):
+            slots[session] = m1.authenticate(root, db, ip, "TLS1.2", cert=cert, expected_vlan=vlan)
+            enforcement.record(ip, (NAS, session), m2.START, slots[session])
+        for session in (LOST, RACE):
+            replacements[session] = m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
+        peer = Peer(control, ip, slots)
+        config = control_config(root, control)
+        m3.revoke(binary, root / "test.db", expected=2)
+        committed = m3.snapshot(db)[:4]
+        check_history(binary, db, ip, slots)
+
+        for session, name in ((LOST, "before-reuse.db"), (RACE, "after-reuse.db")):
+            with attempt(binary, config, session, slots[session], token=m3.VIEWER) as proc:
+                enforcement.result(proc, "denied")
+            peer.expect_no_datagram()
+            with attempt(binary, config, session, slots[session]) as proc:
+                observed = peer.observe(proc, session)
+                assert observed["grant"] == slots[session].decode()
+                enforcement.send(proc, observed)
+                replace_before_reply(peer, proc, session, replacements[session], db,
+                                     deliver=session == RACE)
+            with attempt(binary, config, session, slots[session]) as proc:
+                enforcement.result(proc, "ineligible")
+            peer.expect_no_datagram()
+            assert m3.snapshot(db)[:4] == committed
+            enforcement.owners(db, {(NAS, key): value for key, value in peer.slots.items()})
+            recovery.backup(db, root / name)
+        assert peer.slots == {SIBLING: slots[SIBLING], **replacements}
+        check_history(binary, db, ip, slots, replacements)
+        checkpoint = recovery.checkpoint(db)
+    restore_after_reuse(binary, root, peer, slots, replacements, checkpoint)
+    stack = "IPv6" if ip == lab.V6 else "IPv4"
+    print(f"{stack} B took both UDP slots before timeout and ACK. Restore preserved all three bindings.")
+
+
 def scenario(binary, root, ip):
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
@@ -613,6 +702,7 @@ def scenario(binary, root, ip):
             checkpoint = recovery.checkpoint(db)
             recovery.backup(db, root / "after-reuse.db")
         restore_after_reuse(binary, root, peer, slots, replacements, checkpoint)
+        inflight_reuse(binary, root / "inflight", ip, control)
     stack = "IPv6" if ip == lab.V6 else "IPv4"
     print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
     print(f"{stack} restart and reassignment preserved B without a second Disconnect")

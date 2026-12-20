@@ -40,7 +40,7 @@ SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
 PHASES = ("initial", "renewal", "retry", "recheck", "udp", "retired", "restored")
 CONTROL_PORT = 3799
-RCODES = {"servfail": 2, "nxdomain": 3}
+RCODES = {"servfail": 2, "nxdomain": 3, "refused": 5}
 
 
 def check_link(family, role):
@@ -146,7 +146,7 @@ def dns_answer(dns, request, record):
     dns.record = None if record == "timeout" or record in RCODES else int(record) or None
     reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
     if record in RCODES:
-        # Keep the question intact and distinguish name errors from empty NOERROR.
+        # Keep the question intact. Resolver errors can mask the wire RCODE.
         assert reply[6:12] == bytes(6) and reply[12:] == request[12:]
         return reply[:3] + bytes([RCODES[record]]) + reply[4:]
     return reply
@@ -287,6 +287,10 @@ class SystemResolver:
                 transport = "TCP" if self.truncate else "UDP"
                 if self.record == "nxdomain":
                     allowed = (socket.EAI_NONAME,)
+                elif self.record == "refused":
+                    # Count the peer's refusal separately even when libc
+                    # maps it to the same error as a name or server failure.
+                    allowed = (socket.EAI_AGAIN, socket.EAI_NONAME, socket.EAI_FAIL)
                 elif self.truncate:
                     # Linux can report a failed TCP retry as a negative lookup.
                     allowed = (socket.EAI_AGAIN, socket.EAI_NONAME)
@@ -295,7 +299,8 @@ class SystemResolver:
                     allowed = (socket.EAI_AGAIN,)
                 assert error.errno in allowed, (transport, self.record, error.errno)
                 counts = self.errors[self.record].setdefault(transport, {})
-                name = "EAI_AGAIN" if error.errno == socket.EAI_AGAIN else "EAI_NONAME"
+                name = {socket.EAI_AGAIN: "EAI_AGAIN", socket.EAI_NONAME: "EAI_NONAME",
+                        socket.EAI_FAIL: "EAI_FAIL"}[error.errno]
                 counts[name] = counts.get(name, 0) + 1
             elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
@@ -977,6 +982,7 @@ def client(binary, family):
         label = "short TCP frame" if fault == "short" else fault.upper()
         print(f"DNS {label} resolver results", results)
     print("UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.")
+    print("DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.")
     print("NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
