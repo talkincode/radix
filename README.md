@@ -32,6 +32,7 @@
 - [Rehearse a database upgrade and restore](docs/m5.md) with synthetic credentials, recover through a local operator during an HTTPS outage and test a non-root Linux container on an isolated runner. Check that restored operators retain only their assigned permissions and that pending invitations survive.
 - [Check restored NAS and session ownership](docs/m5.md#restore-after-session-reuse). Reject a stale binding even when revocations match and compare the recovered CLI and read-only MCP history.
 - [Interrupt a SQLite restore](docs/m5.md#schema-and-copy-failures). Reject changed schema definitions and leftover journal files, then retry without overwriting an existing database.
+- [Check the AuthTrace counter](docs/m5.md#authtrace-ids-after-restore) before restoring a backup. Verify that a new session cannot reuse a retired trace ID.
 - [Measure Linux daemon memory](docs/m5.md#native-authentication-measurements) during 17 serial and eight overlapping authentications. Inspect the raw samples and any decreases in the reported high-water mark.
 - [Connect a read-only MCP client](docs/m6.md) to a separate viewer process. Use the management channel for current policy reads and changes. A reader outage leaves authentication running. After viewer token rotation, check the backup against the current viewer credential before restoring. Verify that the old token is denied after restart.
 - [Test pending searches](docs/m6.md#pending-searches-during-session-reuse) when a viewer loses access or a new device takes over a session ID.

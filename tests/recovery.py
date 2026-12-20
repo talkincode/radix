@@ -1,4 +1,4 @@
-"""A04, A07, A08, A10 and A11. Rehearse an isolated upgrade and restore."""
+"""A03, A04, A07, A08 and A10. Rehearse an isolated upgrade and restore."""
 import argparse
 from contextlib import closing
 import os
@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 
+import diagnostics
 import m1
 import m1_lab as lab
 import m2
@@ -44,6 +45,13 @@ def schema(db):
                          WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name""").fetchall()
 
 
+def trace_sequence(db):
+    # A deleted trace can leave the allocator ahead of MAX(id). sqlite_sequence
+    # has no type constraint, and Python considers 2 and 2.0 equal.
+    return db.execute("""SELECT typeof(seq),seq FROM sqlite_sequence
+                         WHERE name='auth_traces' ORDER BY rowid""").fetchall()
+
+
 def saved_rows(db):
     # Keep credential state in memory only. A matching audit tail cannot
     # establish that the restored permissions and invitation bindings match.
@@ -60,7 +68,7 @@ def saved_rows(db):
 
 
 def checkpoint(db):
-    return schema(db), saved_rows(db)
+    return schema(db), saved_rows(db), trace_sequence(db)
 
 
 def failed_start(driver, root, reason, **kwargs):
@@ -126,12 +134,12 @@ def backup(db, destination, *, progress=None):
 
 def restore(source, destination, expected, *, progress=None):
     # Test harness only. Check the schema before reading any application table.
-    definitions, rows = expected
+    definitions, rows, sequence = expected
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         if db.execute("PRAGMA user_version").fetchone() != (10,) or schema(db) != definitions:
             return False
-        if saved_rows(db) != rows:
+        if trace_sequence(db) != sequence or saved_rows(db) != rows:
             return False
         # Use a private directory on the same filesystem. Link only the closed,
         # verified database and never replace a target created during the copy.
@@ -167,6 +175,42 @@ def reject_schema_drift(db, root, target, expected):
             assert m3.snapshot(altered) == m3.snapshot(db)
             if name != "missing-table":
                 assert saved_rows(altered) == saved_rows(db)
+        assert not restore(candidate, target, expected) and not target.exists()
+    assert checkpoint(db) == expected
+
+
+def retire_test_trace(db):
+    # Leave a gap without touching any real authentication or accounting row.
+    with db:
+        trace = db.execute("""INSERT INTO auth_traces
+            (nas_id,family,identifier,decision,eap,framed_count)
+            VALUES ('lab',6,1,'reject_unsupported',0,0)""").lastrowid
+    with db:
+        assert db.execute("DELETE FROM auth_traces WHERE id=?", (trace,)).rowcount == 1
+    assert trace_sequence(db) == [("integer", trace)]
+    assert db.execute("SELECT max(id) FROM auth_traces").fetchone()[0] < trace
+    return trace
+
+
+def reject_sequence_drift(db, root, target, expected):
+    """Change only the trace allocator on disposable copies of the current backup."""
+    for name, change in (
+        ("missing", "DELETE FROM sqlite_sequence"),
+        ("rewound", "UPDATE sqlite_sequence SET seq=(SELECT max(id) FROM auth_traces)"),
+        ("exhausted", "UPDATE sqlite_sequence SET seq=9223372036854775807"),
+        ("real", "UPDATE sqlite_sequence SET seq=CAST(seq AS REAL)"),
+        ("duplicate", "INSERT INTO sqlite_sequence SELECT name,seq FROM sqlite_sequence"),
+    ):
+        candidate = root / f"trace-{name}.db"
+        backup(db, candidate)
+        with closing(sqlite3.connect(candidate)) as altered:
+            with altered:
+                assert altered.execute(change + " WHERE name='auth_traces'").rowcount == 1
+            assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not altered.execute("PRAGMA foreign_key_check").fetchall()
+            assert schema(altered) == schema(db)
+            assert saved_rows(altered) == saved_rows(db)
+            assert trace_sequence(altered) != trace_sequence(db)
         assert not restore(candidate, target, expected) and not target.exists()
     assert checkpoint(db) == expected
 
@@ -234,6 +278,39 @@ def reject_registry_drift(db, root, target, expected):
     assert checkpoint(db) == expected
 
 
+def reuse_after_restore(driver, cli, root, grant, retired):
+    shared = (m2.FIRST, m2.V4_HOST)
+    stacks = [lab.V4, lab.V6]
+    with lab.server(driver, root, stacks, fragment_size=300) as db, m2.accounting(lab.V4) as send:
+        protected = m3.snapshot(db)[:4]
+        other = m1.authenticate(root, db, lab.V4, "TLS1.3", cert="b", expected_vlan=20)
+        old = diagnostics.event(db, grant, "lab", 6, 10, "TLS1.3")
+        current = diagnostics.event(db, other, "lab", 4, 20, "TLS1.3")
+        assert old["trace_id"] < retired < current["trace_id"]
+        start = m2.request(m2.START, other, addresses=shared)
+        m2.fail_then_retry(db, send, start, "INSERT ON session_addresses")
+        m2.owners(db, ("lab", other))
+
+    with lab.server(driver, root, stacks, fragment_size=300) as db, m2.accounting(lab.V6) as send:
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            m2.acknowledge(send, m2.request(status, grant, addresses=(m2.ROTATED,)))
+            m2.owners(db, ("lab", other))
+        m2.addresses(db, grant, *shared, m2.ROTATED, expired=True)
+        m2.addresses(db, other, *shared)
+        assert db.execute("""SELECT grant_id,accept_trace_id,closed_at IS NULL
+                             FROM accounting_bindings WHERE nas_id='lab'
+                             ORDER BY accept_trace_id""").fetchall() == [
+            (grant.decode(), old["trace_id"], 0), (other.decode(), current["trace_id"], 1)]
+        old.update(closed=True, revoked=True)
+        for token in (m3.ADMIN, m3.VIEWER):
+            for address in shared:
+                assert diagnostics.audit(cli, db, address, token=token) == [current, old]
+            assert diagnostics.audit(cli, db, m2.ROTATED, token=token) == [old]
+        assert not db.execute("SELECT 1 FROM auth_traces WHERE id=?", (retired,)).fetchone()
+        assert m3.snapshot(db)[:4] == protected
+    print("Restore rejected five trace counter changes. B retained the reused session after restart.")
+
+
 def exercise(binary, root):
     cli = install(binary, root / "bin")
     driver = binary.parent / "examples/packet_driver" if m1.PIPE else cli
@@ -264,9 +341,11 @@ def exercise(binary, root):
         assert sorted(db.execute("""SELECT cert_id,reason FROM certificate_revocations
                                    JOIN revocation_outbox USING(cert_id)""")) == [
             ("a", "lost"), ("renewed", "retired")]
+        retired = retire_test_trace(db)
         preserved = bindings(db)
         expected = checkpoint(db)
         backup(db, latest)
+        reject_sequence_drift(db, root, target, expected)
         reject_registry_drift(db, root, target, expected)
         reject_schema_drift(db, root, target, expected)
 
@@ -297,6 +376,7 @@ def exercise(binary, root):
                 m1.authenticate(recovered, db, ip, "TLS1.3", cert="b", expected_vlan=20)
             assert bindings(db) == preserved
         print("Restart denied both A credentials and authorized B on VLAN 20", ips)
+    reuse_after_restore(driver, cli, recovered, grant, retired)
     print("Endpoint access, isolation and live enforcement remain unknown")
 
 

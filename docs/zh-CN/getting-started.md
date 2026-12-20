@@ -178,6 +178,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 [同一恢复演练](../m5.md#schema-and-copy-failures)需要在支持硬链接的临时文件系统上运行。预期输出 `Schema drift rejected. Interrupted restore retried without replacing the verified database.`。脚本在复制一页后中断，确认目标目录没有新增文件，并分别测试三类 SQLite 残留文件。清除模拟的残留文件后重试，再验证已有数据库不会被覆盖。
 
+第一项演练还应输出 `Restore rejected five trace counter changes. B retained the reused session after restart.`。[AuthTrace 测试](../m5.md#authtrace-ids-after-restore)在追踪记录中保留一个编号空缺。恢复后 B 通过 IPv4 接管 A 的会话号。即使收到通过 IPv6 迟到的计费报告，管理员和只读用户查询共享地址时都应先看到 B，查询 A 轮换后的地址时应只看到 A。
+
 运行 [Linux 原生测量](deployment.md#隔离容器测试)时，认证前应看到 `Memory regression checks passed. Decreases retained and invalid samples rejected.`。随后检查每种网络配置各有一行 `M5 server measurements`，其中 `accepts` 为 17，`overlap_accepts` 为 8。
 
 ## 验证只读 MCP 与故障恢复

@@ -178,6 +178,8 @@ The first exercise also prints `Disabled NAS and missing IPv4 or IPv6 sources re
 
 In the [same restore exercise](m5.md#schema-and-copy-failures), use a temporary filesystem that supports hard links. Expect `Schema drift rejected. Interrupted restore retried without replacing the verified database.` The harness interrupts the copy after one page, checks that no partial database remains and tests three leftover SQLite files separately. It retries with a clean destination and verifies that another restore cannot overwrite it.
 
+In the first exercise, look for `Restore rejected five trace counter changes. B retained the reused session after restart.` The [AuthTrace test](m5.md#authtrace-ids-after-restore) leaves a gap in the trace history. After recovery, B takes over A’s session ID via IPv4. Both operator roles should see B first for the shared addresses and only A for A’s rotated address, even after late IPv6 accounting reports.
+
 For [native Linux measurements](deployment.md#isolated-container-test), expect `Memory regression checks passed. Decreases retained and invalid samples rejected.` before the authentication runs. Then check for one `M5 server measurements` line per stack with `accepts` equal to 17 and `overlap_accepts` equal to 8.
 
 ## Test read-only MCP and outage recovery
