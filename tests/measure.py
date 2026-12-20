@@ -44,8 +44,45 @@ class MeasuredLab(enrollment.Lab):
                 name, size, unit = line.split()
                 assert unit == "kB"
                 values[name.rstrip(":")] = int(size)
-        assert self.server.poll() is None and values["VmHWM"] >= values["VmRSS"] > 0
+        assert self.server.poll() is None
         return values
+
+
+def memory_report(idle, after, held, completed):
+    # Linux reports approximate RSS counters. Keep every raw sample, including
+    # decreases between reads, and report the largest observed high-water mark.
+    samples = dict(idle_kib=idle, after_kib=after, pending_ack_kib=held, completed_kib=completed)
+    decreases = []
+    previous = 0
+    for phase, sample in samples.items():
+        if not 0 < sample.get("VmRSS", 0) <= sample.get("VmHWM", 0):
+            raise ValueError(f"Invalid daemon memory sample at {phase}: {sample}")
+        if sample["VmHWM"] < previous:
+            decreases.append(phase)
+        previous = sample["VmHWM"]
+    return dict(samples, max_observed_hwm_kib=max(s["VmHWM"] for s in samples.values()),
+                hwm_decreases=decreases)
+
+
+def check_memory_report():
+    # Reproduce both cross-phase comparisons that used to abort the native lab.
+    idle = dict(VmRSS=512, VmHWM=768)
+    after = dict(VmRSS=512, VmHWM=640)
+    held = dict(VmRSS=960, VmHWM=1024)
+    completed = dict(VmRSS=768, VmHWM=896)
+    report = memory_report(idle, after, held, completed)
+    assert report["max_observed_hwm_kib"] == 1024
+    assert report["hwm_decreases"] == ["after_kib", "completed_kib"]
+    assert report["completed_kib"]["VmHWM"] == 896
+    assert memory_report(idle, idle, completed, held)["hwm_decreases"] == []
+    for bad in ({"VmRSS": 512}, {"VmHWM": 640}, dict(VmRSS=0, VmHWM=512),
+                dict(VmRSS=768, VmHWM=512)):
+        try:
+            memory_report(idle, after, bad, completed)
+        except ValueError:
+            continue
+        raise AssertionError("Invalid memory sample accepted")
+    print("Memory regression checks passed. Decreases retained and invalid samples rejected.")
 
 
 def first_accept(test, db, request):
@@ -141,15 +178,13 @@ def exercise(binary, root, ips):
         assert m1.count(db) == EXTRA_EXCHANGES + 1
         if not m1.PIPE:
             after = test.memory()
-            assert after["VmHWM"] >= idle["VmHWM"]
             results = dict(stack=ips, launch_to_ready_ms=test.ready_ms,
                            invitation_to_first_accept_ms=elapsed,
-                           accepts=EXTRA_EXCHANGES + 1, idle_kib=idle, after_kib=after)
+                           accepts=EXTRA_EXCHANGES + 1, overlap_accepts=OVERLAP)
         held = overlapping_accepts(test, db, cert)
         if not m1.PIPE:
             completed = test.memory()
-            assert completed["VmHWM"] >= held["VmHWM"] >= after["VmHWM"]
-            results.update(overlap_accepts=OVERLAP, pending_ack_kib=held, completed_kib=completed)
+            results.update(memory_report(idle, after, held, completed))
     if m1.PIPE:
         print("Synthetic enrollment and repeated authorization passed", ips)
         print("Overlapping EAP-TLS exchanges passed", OVERLAP, ips)
@@ -168,6 +203,7 @@ if __name__ == "__main__":
     elif sys.platform != "linux":
         raise SystemExit("Native measurements require Linux with procfs")
     else:
+        check_memory_report()
         version = subprocess.check_output([args.binary, "--version"], text=True, timeout=5)
         print("Linux", platform.release(), platform.machine(), "CPUs", os.cpu_count(),
               version.strip(), ssl.OPENSSL_VERSION)

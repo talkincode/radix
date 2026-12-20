@@ -18,7 +18,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)，覆盖会话号复用后的重复请求和对端移除会话后的进程崩溃。对照恢复后的审计记录与对端会话清单。在两种隔离单栈环境中用合成 NAS 验证 [UDP 会话复用](docs/m3.md#operator-restart-and-session-reuse)和 [RadSec 重启恢复](docs/m3.md#radsec-restart-and-session-reuse)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)，确认解析故障会阻止控制台撤权。恢复后验证 A 的两张证书均被拒绝，通过审计接口追踪 B 复用会话号和地址后的归属。用 DNS 重连合成 RadSec 对端，确认结束其计费会话时 B 的 UDP 会话仍保持打开。
 - [模拟 RadSec 守护进程崩溃](docs/m3.md#interrupted-radsec-command)。反向 Disconnect 等待应答时进程退出，控制程序应报告结果未知。计费记录更新前，重新核对 NAS 会话，确认不会向 B 重发断开请求。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。
-- UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。
+- UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。在 UDP 和 TCP 上模拟 `SERVFAIL`，待 DNS 恢复后重试同一份撤权确认。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。在控制请求超时、服务重启、移除端口和会话号复用各阶段，核对两台终端的 IPv4、IPv6 新旧 TCP 连接及 UDP 送达情况。
 - [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
 - 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。
@@ -26,6 +26,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [启用浏览器管理台](docs/zh-CN/deployment.md#启用浏览器管理台)，使用密码或 Passkey 登录，为每位操作员分配权限，分页查看设备、会话和审计记录。获得相应授权的操作员可以审核 VLAN 修改、创建邀请和提交本地设备撤权。
 - 在隔离的纯 IPv4 和纯 IPv6 链路上用临时配置文件[测试 Chrome 客户端证书选择](docs/zh-CN/getting-started.md#验证浏览器管理台)。
 - 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，模拟 HTTPS 故障期间由本地操作员恢复服务，并在隔离的 Linux 测试机上验证非 root 容器。核对恢复后的操作员权限与原授权一致，并确认待使用的邀请仍在。
+- 在 17 次顺序认证和 8 次重叠认证期间[测量 Linux 服务进程内存](docs/m5.md#native-authentication-measurements)，查看原始读数及内存峰值读数回落的阶段。
 - 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。查询当前策略和修改策略均通过独立的管理接口执行。读取进程不可用时仍能认证。轮换只读令牌后，先核对备份中的只读凭据是否最新，再恢复并重启读取进程，确认旧令牌已失效。
 
 准备好 Git、rustup 和 Rust 编译环境后，可先运行自检。若你正在阅读测试分支的说明，请在 `cd radix` 后切换到对应分支，再执行构建。

@@ -129,13 +129,22 @@ def read_exact(stream, size):
     return bytes(data)
 
 
+def dns_answer(dns, request, record):
+    dns.record = None if record in ("timeout", "servfail") else int(record) or None
+    reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
+    if record == "servfail":
+        # RCODE 2 with the original question and no answers.
+        assert reply[6:12] == bytes(6) and reply[12:] == request[12:]
+        return reply[:3] + b"\x02" + reply[4:]
+    return reply
+
+
 def respond(dns, tcp_dns, udp, listener, request, source):
     mode = (ROOT / "record").read_text()
     # Count and validate even a deliberately unanswered question. Silence
     # must not trigger a TCP retry. Only a truncated response requests one.
     truncated = mode.startswith("tcp:")
-    dns.record = None if truncated or mode == "timeout" else int(mode) or None
-    reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
+    reply = dns_answer(dns, request, "0" if truncated else mode)
     counts = ROOT / "queries"
     if not truncated:
         counts.write_text(f"{dns.queries} {tcp_dns.queries}")
@@ -153,8 +162,7 @@ def respond(dns, tcp_dns, udp, listener, request, source):
         assert size == len(request)
         repeated = read_exact(stream, size)
         assert repeated[2:] == request[2:]
-        tcp_dns.record = int(mode.removeprefix("tcp:")) or None
-        answer = tcp_dns.answer(repeated, addresses=SERVER, recursion_desired=True)
+        answer = dns_answer(tcp_dns, repeated, mode.removeprefix("tcp:"))
         counts.write_text(f"{dns.queries} {tcp_dns.queries}")
         stream.sendall(len(answer).to_bytes(2, "big") + answer)
 
@@ -214,6 +222,7 @@ class SystemResolver:
         self.family = self.record = family
         self.queries = 0
         self.tcp_queries = 0
+        self.servfail_errors = {}
         self.truncate = False
 
     def __call__(self, name):
@@ -238,7 +247,17 @@ class SystemResolver:
         try:
             operation()
         except socket.gaierror as error:
-            if self.record == "timeout":
+            if self.record == "servfail":
+                # Linux can map the same RCODE to EAI_NONAME after a TCP retry.
+                transport = "TCP" if self.truncate else "UDP"
+                allowed = {socket.EAI_AGAIN: "EAI_AGAIN"}
+                if self.truncate:
+                    allowed[socket.EAI_NONAME] = "EAI_NONAME"
+                assert error.errno in allowed, (transport, error.errno)
+                counts = self.servfail_errors.setdefault(transport, {})
+                name = allowed[error.errno]
+                counts[name] = counts.get(name, 0) + 1
+            elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
             else:
                 assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
@@ -260,10 +279,10 @@ class SystemResolver:
         before = snapshot()
         other = 6 if self.family == 4 else 4
         try:
-            for self.record in (0, other, "timeout"):
+            for self.record in (0, other, "timeout", "servfail"):
                 self.expect_failure(operation)
                 assert snapshot() == before
-            for self.record in (0, other):
+            for self.record in (0, other, "servfail"):
                 self.truncated(lambda: self.expect_failure(operation))
                 assert snapshot() == before
         finally:
@@ -671,6 +690,10 @@ def client(binary, family):
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
+    assert resolve.servfail_errors.keys() == {"UDP", "TCP"}
+    assert all(sum(counts.values()) == 9 for counts in resolve.servfail_errors.values())
+    print("DNS SERVFAIL resolver results", resolve.servfail_errors)
+    print("UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")

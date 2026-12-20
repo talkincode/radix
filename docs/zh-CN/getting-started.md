@@ -170,6 +170,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。第二项在两个 HTTPS 接口均不可用时使用本地管理员撤权。预期看到 `Offline revocation, stale restore refusal and authenticated policy rollback passed`。脚本通过独立记录识别过期备份。服务端决策和实机连通性需分别验证。详见 [M5](../m5.md)。
 
+运行 [Linux 原生测量](deployment.md#隔离容器测试)时，认证前应看到 `Memory regression checks passed. Decreases retained and invalid samples rejected.`。随后检查每种网络配置各有一行 `M5 server measurements`，其中 `accepts` 为 17，`overlap_accepts` 为 8。
+
 ## 验证只读 MCP 与故障恢复
 
 在 Unix 实验主机上沿用管理接口测试依赖，保持 TCP 19443、UDP 18120–18121 及两种回环地址可用。
@@ -194,7 +196,7 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 测试前后另有两次查询超时。每种单栈环境约多用 22 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
 
-第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。
+第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。在 `DNS SERVFAIL resolver results` 中分别汇总 UDP 和 TCP 的错误计数，每种传输应各有 9 次失败。两条隔离链路均应输出 `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.`。恢复后待确认的撤权应只提交一次，再次提交返回 HTTP 409。
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 

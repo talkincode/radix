@@ -170,6 +170,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The second exercise revokes through a local administrator while both HTTPS services are down. Expect `Offline revocation, stale restore refusal and authenticated policy rollback passed`. The test checks freshness against an independent record. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
 
+For [native Linux measurements](deployment.md#isolated-container-test), expect `Memory regression checks passed. Decreases retained and invalid samples rejected.` before the authentication runs. Then check for one `M5 server measurements` line per stack with `accepts` equal to 17 and `overlap_accepts` equal to 8.
+
 ## Test read-only MCP and outage recovery
 
 Use a Unix lab host with the management test prerequisites. Keep TCP 19443 and UDP 18120–18121 available on both loopback families.
@@ -194,7 +196,7 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 The first script checks [loopback](ipv6.md#isolated-loopback) with the other address family unreachable. The second uses the [system resolver](ipv6.md#isolated-system-resolver) across a private virtual link. The DNS peer deliberately drops one reply for each of enrollment, renewal, renewal retry after restart, VLAN change, rollback, console revocation, audit log filtering, address search and RadSec reconnect. Two further lookups time out around the reverse RadSec test. Allow about twenty-two extra seconds per stack. The script restores DNS after each failure sequence. Expect `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.` on each stack. The HTTPS client checks a viewer diagnostic search and denied writes, then retries an administrator’s pending confirmation. Expect `Console revocation committed once. B stayed active. Live enforcement unknown.` This checks stored state.
 
-The second script also sets the DNS truncation flag on selected UDP replies. Check the separate UDP and TCP counts for each stack. Every truncated reply must trigger exactly one TCP query to the same peer for the same record type. Expect `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.` A viewer’s VLAN change still returns HTTP 403 after successful resolution.
+The second script also sets the DNS truncation flag on selected UDP replies. Check the separate UDP and TCP counts for each stack. Every truncated reply must trigger exactly one TCP query to the same peer for the same record type. Expect `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.` A viewer’s VLAN change still returns HTTP 403 after successful resolution. In `DNS SERVFAIL resolver results`, add the error counts for each transport. Expect nine failures per transport. Check for `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.` on each isolated link. The pending revocation must commit once after recovery and return HTTP 409 on replay.
 
 The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
 

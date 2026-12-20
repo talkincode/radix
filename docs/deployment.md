@@ -189,7 +189,7 @@ For a wired RouterOS trial, [check the record offline](getting-started.md#check-
 
 The [single-stack tests](getting-started.md#verify-each-stack-without-fallback) exercise loopback DNS and the system resolver over an isolated virtual link. Resolver settings are private to the test namespaces. Keep the single DNS server and `attempts:1 timeout:2` in this lab. A dropped reply must block the write without a second lookup. After recovery the client retries with the same invitation, policy version or pending console confirmation. The test reuses a confirmation only when lookup failed before connecting. If delivery is uncertain, check the audit log and device state first.
 
-If small DNS replies work but truncated replies fail, check TCP 53 as well as UDP 53 between the lab client and its DNS peer. With the `TC` flag set, the client repeats the same question over TCP on the original address family. A missing or wrong-family TCP answer must leave the invitation, policy and revocation state unchanged. Verify the server name again on the resulting TLS connection.
+If small DNS replies work but truncated replies fail, check TCP 53 as well as UDP 53 between the lab client and its DNS peer. With the `TC` flag set, the client repeats the same question over TCP on the original address family. A missing or wrong-family TCP answer must leave the invitation, policy and revocation state unchanged. Verify the server name again on the resulting TLS connection. In the isolated lab, check `DNS SERVFAIL resolver results` for `EAI_AGAIN` on UDP. A TCP retry can return `EAI_NONAME` or `EAI_AGAIN`. Both must stop the operation without switching families. Check the audit and outbox before retrying the pending confirmation.
 
 For the [isolated RadSec test](ipv6.md#isolated-system-resolver), keep TCP 18208 inside the lab. Check the server name and NAS certificate pin independently. Check both the transport and EAP TLS groups in the audit response. If DNS fails before reconnect, verify the open bindings before retrying the exact accounting Stop. Do not infer endpoint connectivity from a reported address or a closed binding.
 
@@ -311,7 +311,9 @@ python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and process lifetime peak while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
+The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and the reported high-water mark while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
+
+In each `M5 server measurements` line, check `idle_kib`, `after_kib`, `pending_ack_kib` and `completed_kib` in that order. Each sample requires `0 < VmRSS <= VmHWM`. The largest observed `VmHWM` is `max_observed_hwm_kib`. A phase in `hwm_decreases` means its approximate reading fell since the previous sample. Keep the raw values for comparison. These samples cannot establish capacity.
 
 The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
 
