@@ -10,6 +10,13 @@ English is authoritative for specifications, architecture, roadmaps, acceptance 
 
 Maintain `README.zh-CN.md` and the onboarding and deployment guides in `docs/zh-CN/` alongside their English versions. Update both languages when instructions or limitations change. Keep commands, identifiers and expected output identical. Maintain technical specifications in English only.
 
+## Branch lifecycle
+
+- Keep `main` as the only long-lived branch. Start topic branches from the latest `origin/main` and keep each change small enough to review and merge independently.
+- Check for overlapping work before editing shared code. Sync with `origin/main` when resuming a branch and before merging. Resolve conflicts early and rerun the affected checks after resolving them.
+- Merge into `main` promptly once the change is ready and required checks and reviews pass. Record the blocker for any branch that must stay open and revisit it when the blocker clears.
+- Verify the change is present on `origin/main`, then delete the merged branch locally and remotely. Check linked worktrees before removing them and preserve any uncommitted work. After cleanup, verify that only `main` and branches for active work remain.
+
 ## Network requirements
 
 - Apply the [address family requirements](docs/ipv6.md) to every network feature. Support IPv4-only, IPv6-only and dual-stack environments independently of commercial extensions or IPv4 fallback.
