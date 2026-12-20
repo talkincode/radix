@@ -199,6 +199,8 @@ For the [isolated RadSec test](ipv6.md#isolated-system-resolver), keep TCP 18208
 
 In the isolated resolver lab, filter **Audit** to the UTC minute of the device disable event. The previous and following minutes must exclude that event. After DNS recovers, compare the shared address and prefix with A’s second address. Only the first two searches should include B. A closed grant or a fresh authorization decision alone cannot establish loss of endpoint traffic.
 
+If Radix restarted while DNS was unavailable, sign in again and check the audit log and current device status before preparing a new review. A DNS timeout alone does not tell you whether a previous request committed. In the [isolated restart test](ipv6.md#restart-during-a-dns-outage), expect HTTP 403 with the old session and HTTP 409 if the same confirmation is submitted after sign-in. Verify B’s grant and VLAN 20 separately.
+
 ## Audit and policy management
 
 An enabled [lab operator](m3.md#provision-a-lab-operator) with role `viewer` or `admin` can search the current database locally, even with management HTTPS disabled. Supply an IPv4 or IPv6 address or an aligned CIDR prefix and a limit of 1–100.

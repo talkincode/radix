@@ -208,6 +208,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 为 OpenSSL 测试客户端准备可执行程序的私有临时目录。第二个脚本还会在隔离链路上通过 UDP 执行 EAP-TLS 认证和计费，按撤权发生的 UTC 分钟筛选审计记录，在会话号复用后按主机地址和前缀核对 A、B 的历史。预期输出 `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.`。浏览器选证和终端连通性需要单独观察。
 
+[重启测试](../ipv6.md#restart-during-a-dns-outage)在移除首个签发方的信任时保持 DNS 无应答。两种单栈均应输出 `DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.` 测试会丢弃合成设备 B 的新撤权确认，不提交。
+
 同一实验在每次建立 RadSec 连接时解析 `radix.test`。合成 NAS 先尝试错误的服务器名称和未固定的证书，再使用已固定的凭据。重连期间 DNS 失败，B 的两个计费绑定都应保持打开。预期输出 `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.`。审计结果中另一地址族的地址来自合成计费数据。
 
 [反向请求测试](../m3.md#reverse-radsec-during-dns-loss)保留原 RadSec 连接。脚本确认新连接无法解析服务端名称，只读用户无权发送请求。管理员首次收到 NAK，重新核对会话后再次请求并收到 ACK。预期输出 `RadSec Disconnect used the original stream during DNS loss. B kept its binding.`。DNS 恢复后核对审计结果，只有匹配 A 的 Stop 才应关闭其计费记录。测试在清理阶段关闭额外的 B 会话。
