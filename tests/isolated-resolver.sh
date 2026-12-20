@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Use a disposable Linux runner. Keep the resolver and both ends of the link private.
 set -euo pipefail
-if [[ $(uname -s) != Linux || $(id -u) == 0 || $# != 1 || ! -x $1 ]]; then
+if [[ $(uname -s) != Linux || $(id -u) == 0 || $# -lt 1 || $# -gt 2 || ! -x $1
+      || ( $# == 2 && $2 != --browser ) ]]; then
     echo "Expected a native server executable and a non-root Linux runner" >&2
     exit 2
+fi
+
+if [[ ${2:-} == --browser ]]; then
+    for tool in google-chrome certutil pk12util; do
+        command -v "$tool" >/dev/null
+    done
 fi
 
 for family in 4 6; do
@@ -50,14 +57,25 @@ for family in 4 6; do
             [[ -z $("${ns[@]}" ip -"$other" -o address show) ]]
             [[ -z $("${ns[@]}" ip -"$3" route show default) ]]
         done
-        # Permit the unprivileged DNS fixture to bind UDP 53 only in the peer namespace.
-        ip netns exec radix-peer sysctl -qw net.ipv4.ip_unprivileged_port_start=53
+        if [[ $7 == --browser ]]; then
+            # Only the private mount namespace sees the synthetic Chrome policy.
+            mount -t tmpfs -o size=1m,nodev,nosuid,noexec,mode=755 tmpfs /etc/opt
+            policy=/etc/opt/chrome/policies/managed
+            mkdir -p "$policy"
+            printf "%s\n" "$8" > "$policy/radix.json"
+            script=tests/browser_mtls.py
+        else
+            # Permit the DNS fixture to bind UDP and TCP 53 only in the peer namespace.
+            ip netns exec radix-peer sysctl -qw net.ipv4.ip_unprivileged_port_start=53
+            script=tests/resolver.py
+        fi
         run=(setpriv --reuid="$4" --regid="$5" --clear-groups --no-new-privs
-             env -i PATH=/usr/bin:/bin /usr/bin/python3 tests/resolver.py "$6" "$3")
+             env -i PATH=/usr/bin:/bin /usr/bin/python3 "$script" "$6" "$3")
         ip netns exec radix-peer "${run[@]}" peer &
         pid=$!
         "${run[@]}" client
         wait "$pid"
     ' resolver "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" \
-        "$family" "$(id -u)" "$(id -g)" "$1"
+        "$family" "$(id -u)" "$(id -g)" "$1" "${2:-}" \
+        '{"AutoSelectCertificateForUrls": ["{\"pattern\":\"https://radix.test:19443\",\"filter\":{\"ISSUER\":{\"CN\":\"Radix Operator CA\"},\"SUBJECT\":{\"CN\":\"operator\"}}}"]}'
 done

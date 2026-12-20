@@ -15,6 +15,8 @@ import m1_lab as lab
 import m2
 import management
 import radsec
+import radsec_disconnect
+import udp_disconnect
 
 
 def verify_isolation(family):
@@ -88,6 +90,15 @@ def exercise(binary, family, require_hybrid):
 
     with tempfile.TemporaryDirectory() as directory:
         enforcement.exercise(binary, Path(directory), [ip])
+
+    if not m1.PIPE:
+        verify_isolation(family)
+        with tempfile.TemporaryDirectory() as directory:
+            udp_disconnect.scenario(binary, Path(directory), ip)
+        verify_isolation(family)
+        with tempfile.TemporaryDirectory() as directory:
+            radsec_disconnect.exercise(binary, Path(directory), ip)
+        verify_isolation(family)
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

@@ -41,11 +41,11 @@ def request(status, *grants, addresses=(), session=SESSION):
 
 
 @contextmanager
-def accounting(ip):
+def accounting(ip, *, source=None):
     if m1.PIPE:
         yield lambda packet: lab.pipe_request(6 if ip == lab.V6 else 4, packet, accounting=True)
         return
-    with client(ip) as sock:
+    with client(source or ip) as sock:
         sock.connect((ip, lab.PORT + 1))
         sock.settimeout(1)
 

@@ -28,9 +28,10 @@ def flag(value):
     return type(value) is bool
 
 
-TRAFFIC = dict.fromkeys(("allowed", "cross", "held", "fresh"), flag)
+BINDING = dict.fromkeys(("port", "grant", "session"), number(65535))
+TRAFFIC = dict.fromkeys(("allowed", "cross", "held_before", "held", "fresh"), flag)
 DEVICE = {
-    **dict.fromkeys(("port", "grant", "session"), number(65535)),
+    **BINDING,
     "accepted": flag,
     "vlan": number(4094),
     "installed_vlan": number(4094),
@@ -48,6 +49,8 @@ SCHEMA = {
         "committed": flag,
         "reply": lambda v: v in ("ack", "nak", "timeout"),
         "owner_confirmed": flag,
+        "target": BINDING,
+        "survivor": BINDING,
         "removed_a": flag,
         "retained_b": flag,
     },
@@ -118,7 +121,7 @@ def assess(record):
     for name, vlan in DEVICES.items():
         row = devices[name]
         prefix = f"devices.{name}."
-        for key in ("port", "grant", "session"):
+        for key in BINDING:
             path = prefix + key
             identity.add(path)
             if row[key] is None:
@@ -134,14 +137,26 @@ def assess(record):
             path = prefix + family + "."
             baseline[family] |= check(path + "allowed", probe["allowed"], True)
             baseline[family] |= check(path + "cross", probe["cross"], False)
+            traffic[family] |= check(path + "held_before", probe["held_before"], True)
             for kind in ("held", "fresh"):
                 traffic[family] |= check(path + kind, probe[kind], name == "B")
 
     revoke = record["revocation"]
     commit = check("revocation.committed", revoke["committed"], True)
-    nas = set()
+    nas = identity.copy()
     for key in ("owner_confirmed", "removed_a", "retained_b"):
         nas |= check("revocation." + key, revoke[key], True)
+    # Compare the last pre-action observation and the surviving session
+    # independently. Neither a reply nor an operator flag supplies an alias.
+    for phase, name, other in (("target", "A", "B"), ("survivor", "B", "A")):
+        for key, actual in revoke[phase].items():
+            path = f"revocation.{phase}.{key}"
+            expected = devices[name][key]
+            nas.add(path)
+            if actual is None:
+                missing.add(path)
+            elif actual == devices[other][key] or (expected is not None and actual != expected):
+                failures.add(path)
     reply = revoke["reply"]
     ack = check("revocation.reply", None if reply == "timeout" else reply, "ack")
 

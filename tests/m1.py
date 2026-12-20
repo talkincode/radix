@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
+import ipaddress
 import os
 from pathlib import Path
 import shlex
@@ -69,11 +70,11 @@ def peer(root, version, groups, cert):
 
 
 @contextmanager
-def transport(ip):
+def transport(ip, *, source=None):
     if PIPE:
         yield lambda data: lab.pipe_request(6 if ip == lab.V6 else 4, data)
         return
-    with client(ip) as sock:
+    with client(source or ip) as sock:
         sock.connect((ip, lab.PORT))
         sock.settimeout(1)
 
@@ -265,7 +266,8 @@ def authenticate(root, db, ip, version, *, cert="a", outer=b"anonymous", groups=
         assert attrs[64] == [struct.pack("!I", 13)]
         assert attrs[65] == [struct.pack("!I", 6)]
         assert attrs[81] == [bytes([0]) + str(expected_vlan).encode("ascii")]
-        assert row == (cert, expected_vlan, 6 if ip == lab.V6 else 4, "accept", version, group, mode), row
+        family = ipaddress.ip_address(ip).version
+        assert row == (cert, expected_vlan, family, "accept", version, group, mode), row
         assert group == (HYBRID if HYBRID in groups and mode != "disabled" else "X25519")
         if invalidate_replay:
             with db:
