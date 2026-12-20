@@ -221,11 +221,13 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 沿用上文的一次性 Linux 环境，内核需支持网桥 VLAN 过滤，并提供 iproute2 的 `bridge` 命令。脚本创建隔离网桥和四个终端网络命名空间，降低权限后再启动 Radix、模拟 NAS 和所有探针。
 
 ```sh
-cargo build --locked --bin radix-server --example revocation_driver
+cargo build --locked --bin radix-server
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-A 保留原有 IPv6 连接，新探针改用第二个地址。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。脚本暂不投递待处理的控制请求，超时后只终止自己启动的 Radix 子进程。预期输出 `Both devices passed traffic while Radix was offline. Stale observation rejected.`。服务重启后拒绝 A 的两张证书。即便模拟 NAS 返回 Disconnect ACK，两台设备的 IPv4 和 IPv6 流量仍应畅通。
+A 在 IPv6 地址轮换期间保留原 TCP 连接。预期输出 `IPv6 rotation preserved one grant through a failed update and a late report.`。合成 NAS 在 IPv6 回环上暂扣已签名的 UDP NAK。CLI 超时后，脚本仅终止自己启动的服务。预期输出 `Both devices passed traffic while Radix was offline. Stale observation rejected.`。
+
+重启后，迟到的 NAK 应让新请求的结果保持未知。检查两台终端在 `nak` 和 `ack_only` 阶段的流量。预期输出 `IPv6 UDP ACK verified. A still owns the session and both devices pass traffic.`。脚本随后从合成会话表移除 A。预期输出 `Synthetic NAS removed A. Accounting still open. Retry suppressed.`。在 `revoked` 阶段两台终端仍应能访问各自的资源。
 
 由脚本将 A 移出 VLAN 10。核对两种地址族的 `removed` 和 `late` 结果。A 的新 IPv6 探针先使用轮换后的地址，再使用已弃用的原地址。只有 B 的 UDP 报文仍能送达授权资源，已有和新建 TCP 连接也仅 B 能正常传输数据。预期输出 `Late accounting preserved both B bindings and dual-stack isolation.`。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
 

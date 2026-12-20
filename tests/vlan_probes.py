@@ -16,14 +16,16 @@ SUFFIX = {"A": 11, "B": 12, "R10": 110, "R20": 120}
 TARGET = {"A": "R10", "B": "R20"}
 FAMILIES = {4: socket.AF_INET, 6: socket.AF_INET6}
 ROTATED = "2001:db8:1::21"
-PHASES = ("isolated", "admitted", "rotated", "offline", "revoked", "removed", "late")
+PHASES = ("isolated", "admitted", "rotated", "offline", "nak", "ack_only", "revoked",
+          "removed", "late")
+ROTATED_PHASES = ("rotated", "offline", "nak", "ack_only", "revoked", "removed")
 CUT_OFF = ("removed", "late")
 
 
 def address(role, version, phase=None):
     # After late accounting, explicitly bind new probes to the deprecated
     # address again. Both addresses remain assigned throughout removal.
-    if role == "A" and version == 6 and phase in ("rotated", "offline", "revoked", "removed"):
+    if role == "A" and version == 6 and phase in ROTATED_PHASES:
         return ROTATED
     prefix = {4: "192.0.2.", 6: "2001:db8:1::"}[version]
     return prefix + str(SUFFIX[role])

@@ -221,11 +221,13 @@ The third script drops the enrollment link and restarts Radix. An operator on a 
 Use the same disposable Linux environment as above with kernel bridge VLAN filtering and the iproute2 `bridge` command. The script creates an isolated bridge and four endpoint namespaces. It drops privileges before starting Radix, the simulated NAS and all probes.
 
 ```sh
-cargo build --locked --bin radix-server --example revocation_driver
+cargo build --locked --bin radix-server
 bash tests/isolated-vlans.sh target/debug/radix-server
 ```
 
-A keeps its existing IPv6 connection while new probes use its second address. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` The harness withholds a pending control request and kills its own Radix child after timeout. Expect `Both devices passed traffic while Radix was offline. Stale observation rejected.` The restarted service denies both A credentials. Even after the synthetic Disconnect ACK, both devices must still exchange IPv4 and IPv6 traffic.
+A keeps its original TCP connection across IPv6 rotation. Expect `IPv6 rotation preserved one grant through a failed update and a late report.` The synthetic NAS withholds a signed UDP NAK on IPv6 loopback. After the CLI times out the harness kills its own server. Expect `Both devices passed traffic while Radix was offline. Stale observation rejected.`
+
+After restart, the delayed NAK must leave a new attempt unknown. Check both endpoints in `nak` and `ack_only`. Expect `IPv6 UDP ACK verified. A still owns the session and both devices pass traffic.` The harness then removes A from the synthetic inventory. Expect `Synthetic NAS removed A. Accounting still open. Retry suppressed.` Both devices must still pass traffic during `revoked`.
 
 Only the harness removes A from VLAN 10. Follow the `removed` and `late` results for both families. New IPv6 probes from A use the rotated address first and then the deprecated original. Only B should reach its resource over existing and new TCP connections and UDP. Expect `Late accounting preserved both B bindings and dual-stack isolation.` Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
 

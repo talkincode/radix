@@ -102,10 +102,10 @@ class Peer:
         assert session in self.slots
         return wire, sender, attr(33, nonce)
 
-    def reply(self, session, *, code=lab_disconnect.ACK, hold=False, selectors=None):
+    def reply(self, session, *, code=lab_disconnect.ACK, hold=False, selectors=None, remove=True):
         wire, sender, proxy = self.request(session, selectors)
         response = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY)
-        if code == lab_disconnect.ACK:
+        if code == lab_disconnect.ACK and remove:
             del self.slots[session]
         if hold:
             return response
@@ -246,6 +246,20 @@ def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
     print(f"{ip}: stale ownership refused, restored CLI and MCP retained all three B grants")
 
 
+def control_config(root, control):
+    ip, port = control.getsockname()[:2]
+    assert ip in (lab.V4, lab.V6) and port
+    config = root / "disconnect.toml"
+    config.write_text((root / "radix.toml").read_text() + f"""
+[udp_disconnect]
+nas = "{NAS}"
+nas_identifier = "{NAS_IDENTIFIER}"
+bind = "{endpoint(ip, 0)}"
+endpoint = "{endpoint(ip, port)}"
+""")
+    return config
+
+
 def scenario(binary, root, ip):
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
@@ -269,14 +283,7 @@ def scenario(binary, root, ip):
             replacements = {key: m1.authenticate(root, db, ip, "TLS1.2", cert="b",
                                                    expected_vlan=20) for key in (LOST, RACE)}
             peer = Peer(control, ip, slots)
-            config = root / "disconnect.toml"
-            config.write_text((root / "radix.toml").read_text() + f"""
-[udp_disconnect]
-nas = "{NAS}"
-nas_identifier = "{NAS_IDENTIFIER}"
-bind = "{endpoint(ip, 0)}"
-endpoint = "{endpoint(ip, control.getsockname()[1])}"
-""")
+            config = control_config(root, control)
 
             def start(session=PRIMARY, **options):
                 return attempt(binary, config, session, slots[session], **options)
