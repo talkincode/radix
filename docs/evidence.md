@@ -97,3 +97,7 @@ For A03, A04, A06, A08 and A10, run `python3 tests/radsec_disconnect.py target/d
 The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50642283700/job/156264948351) at `6df9145` reported that Accounting-On over UDP and Accounting-Off over RadSec each blocked both pending control paths on each isolated stack. B retained both grants.
 
 For A03, A04, A06 and A10, run `python3 tests/udp_disconnect.py target/debug/radix-server` with both loopbacks. In the [two-NAS case](m3.md#accounting-events-on-two-nas-devices), require `Accounting status 7 blocked only lab. Both B bindings survived restart.` and `Accounting status 8 blocked only other. Both B bindings survived restart.` Verify that only a matching Stop closes the unaffected NAS’s A grant and that both roles see the same history. This case adds no A08 single-stack evidence. A09 and A11 traffic remain unknown.
+
+The [Linux UDP Disconnect step](https://github.com/talkincode/radix/actions/runs/50646926824/job/156279525022) at `d880872` passed the two-NAS cases for status 7 and status 8. Both B bindings survived restart.
+
+For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on a disposable Linux runner. Require [four matching traces](m3.md#offline-history-after-session-reuse) on both isolated links. Check both B grants after each late A event and the exact survivors after each B Stop. The 17 DNS timeouts per family include two HTTPS lookups during this outage. A09 and A11 endpoint traffic remain unknown.

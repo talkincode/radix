@@ -23,6 +23,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [验证重启后迟到的 UDP 应答](docs/m3.md#late-udp-replies-after-restart)。在 B 复用 A 的会话号前后，对照合成 NAS 的会话清单与管理员、只读用户的审计结果。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。
 - [在 RadSec 超时后重启](docs/m3.md#radsec-timeout-while-dns-is-silent)，核对离线历史，确认 DNS 恢复后 A 的迟到事件不会影响 B 的两条会话绑定。
+- B 复用 A 的会话号后再次中断 DNS，[对照离线和恢复后的诊断记录](docs/m3.md#offline-history-after-session-reuse)。
 - UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。在 UDP 和 TCP 上模拟 `NXDOMAIN` 和 `SERVFAIL`，再让 TCP 应答缺少最后一个字节。待 DNS 恢复后重试同一份撤权确认。
 - [在 DNS 中断期间重启](docs/ipv6.md#restart-during-a-dns-outage)，确认待提交的撤权操作随旧控制台会话失效。恢复后比对本地 MCP 和 HTTPS 中设备 B 的会话记录。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。分别在 IPv6 UDP 迟到应答、匹配的 NAK、A 会话仍在时的 ACK、移除会话和移除端口后核对双栈流量。

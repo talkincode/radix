@@ -183,6 +183,8 @@ During a DNS outage, check the established RadSec connection separately from nam
 
 After a [RadSec timeout](m3.md#radsec-timeout-while-dns-is-silent), record the result as `unknown`. Check the original stream and the NAS inventory independently. After restart, discard the old observation. A signed Interim on a new connection does not restore control of the original session. Stop if the NAS reports a different grant, even when the old accounting entry is still open.
 
+If [DNS fails after session reuse](m3.md#offline-history-after-session-reuse), compare the local MCP viewer’s trace IDs and closure flags with the HTTPS history after recovery. MCP omits the NAS alias. Check each binding against the NAS inventory independently before acting on a late Stop.
+
 Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
 In the [UDP restart lab](m3.md#late-udp-replies-after-restart), treat a late ACK or NAK as unrelated to the new command. Before retrying, compare the current grant with the independent NAS inventory. If B now owns the slot, stop even if the audit history still lists A as open.

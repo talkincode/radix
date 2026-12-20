@@ -229,6 +229,7 @@ class SystemResolver:
         self.family = self.record = family
         self.queries = 0
         self.tcp_queries = 0
+        self.timeouts = 0
         self.errors = {fault: {} for fault in (*RCODES, "short")}
         self.truncate = False
 
@@ -270,6 +271,7 @@ class SystemResolver:
                 counts[name] = counts.get(name, 0) + 1
             elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
+                self.timeouts += 1
             else:
                 assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
         else:
@@ -422,6 +424,13 @@ def radsec_timeout(admin, db, resolve, nas, slots, shared, history):
     return prior, before
 
 
+def check_bindings(db, udp_grant, inventory):
+    expected = {("lab", session): grant for session, grant in inventory.items()}
+    assert ("lab", m2.SESSION) not in expected
+    expected["lab", m2.SESSION] = udp_grant
+    enforcement.owners(db, expected, nas_key=radsec.NAS_SECRET)
+
+
 def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
     """Keep one authenticated stream while new connections cannot resolve the server name."""
     family = resolve.family
@@ -486,11 +495,11 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
 
         # Neither the ACK nor the independent inventory update closes accounting.
         assert search(shared, m3.ADMIN) == [survivor, pending, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", a), ("lab", held), ("lab", b))
+        check_bindings(db, udp_grant, {**slots.grants, control.PRIMARY: a})
         control.account(nas, m2.STOP, control.PRIMARY, a)
         old["closed"] = True
         assert search(shared) == [survivor, pending, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", held), ("lab", b))
+        check_bindings(db, udp_grant, slots.grants)
         m2.addresses(db, a, shared, expired=True)
         m2.addresses(db, b, shared)
         authenticate(nas, cert, expected="reject_revoked")
@@ -521,23 +530,37 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
         control.account(nas, m2.START, control.HELD, fresh, (shared,))
         pending["closed"] = True
         replacement = row(fresh, 20)
-        for status in (m2.STOP, m2.START, m2.INTERIM):
-            control.account(nas, status, control.HELD, held, (shared,))
-            m2.owners(db, ("lab", udp_grant), ("lab", fresh), ("lab", b))
-            m2.addresses(db, held, shared, expired=True)
-            for grant in (fresh, b):
-                m2.addresses(db, grant, shared)
+        history = [replacement, survivor, pending, old]
         assert slots.grants == {control.HELD: fresh, control.SIBLING: b}
-        with control.operator(admin.binary, config, control.HELD, held) as proc:
-            control.expect_result(proc, "ineligible")
-        control.check_no_request(wire)
-        for token in (m3.ADMIN, m3.VIEWER):
-            assert search(shared, token) == [replacement, survivor, pending, old]
+        check_bindings(db, udp_grant, slots.grants)
+
+        # Keep one local reader open across the late events while HTTPS cannot
+        # resolve the name. Compare all four traces again after DNS recovers.
+        rows = [{k: v for k, v in event.items() if k != "nas_id"} for event in history]
+        with resolve.silence(lambda: search(shared)), operations.session(admin) as reader:
+            with operations.session(admin, m3.ADMIN) as denied:
+                denied.search(shared, denied=True)
+            assert reader.search(shared) == rows
+            for status in (m2.STOP, m2.START, m2.INTERIM):
+                control.account(nas, status, control.HELD, held, (shared,))
+                check_bindings(db, udp_grant, slots.grants)
+                m2.addresses(db, held, shared, expired=True)
+                for grant in (fresh, b):
+                    m2.addresses(db, grant, shared)
+                assert reader.search(shared) == rows
+            with control.operator(admin.binary, config, control.HELD, held) as proc:
+                control.expect_result(proc, "ineligible")
+            control.check_no_request(wire)
+        assert resolve.truncated(lambda: search(shared)) == history
+        assert search(shared, m3.ADMIN) == history
         authenticate(nas, cert, expected="reject_revoked")
         assert m3.snapshot(db)[:4] == committed[:4]
-        for session, grant in slots.grants.items():
+        for session, event in ((control.HELD, replacement), (control.SIBLING, survivor)):
+            grant = slots.grants.pop(session)
             control.account(nas, m2.STOP, session, grant)
-        m2.owners(db, ("lab", udp_grant))
+            event["closed"] = True
+            check_bindings(db, udp_grant, slots.grants)
+            assert search(shared) == history
         nas.close()
 
 
@@ -830,6 +853,8 @@ def client(binary, family):
     assert len(lab.KEY) == 48
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
+    # Nine interrupted operations and two probes per outage.
+    assert resolve.timeouts == 9 + 2 * 4, resolve.timeouts
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
@@ -847,6 +872,7 @@ def client(binary, family):
     print("DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.")
     print("RadSec Disconnect used the original stream during DNS loss. B kept its binding.")
     print("RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.")
+    print("Offline MCP and recovered HTTPS matched four traces. Each Stop closed only its own B grant.")
     print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
 
 

@@ -106,12 +106,15 @@ def record(ip, key, status, *grants):
         m2.acknowledge(send_packet, packet)
 
 
-def owners(db, slots):
+def owners(db, slots, *, nas_key=None):
     m2.owners(db, *((nas, grant) for (nas, _), grant in slots.items()))
+    # RadSec temporarily replaces lab.KEY with the packet authentication value.
+    if nas_key is None:
+        nas_key = lab.KEY
     # The grant set alone cannot detect two swapped sessions on the same NAS.
     for (nas, session), grant in slots.items():
         message = b"radix/session/v1\0" + nas.encode() + b"\0" + session
-        token = hmac.digest(lab.KEY, message, "sha256").hex()
+        token = hmac.digest(nas_key, message, "sha256").hex()
         assert db.execute("SELECT grant_id FROM online_sessions WHERE nas_id=? AND acct_session_id=?",
                           (nas, token)).fetchall() == [(grant.decode(),)]
 
