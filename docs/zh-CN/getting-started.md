@@ -170,6 +170,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。第二项在两个 HTTPS 接口均不可用时使用本地管理员撤权。预期看到 `Offline revocation, stale restore refusal and authenticated policy rollback passed`。脚本通过独立记录识别过期备份。服务端决策和实机连通性需分别验证。详见 [M5](../m5.md)。
 
+运行 [Linux 原生测量](deployment.md#隔离容器测试)时，认证前应看到 `Memory regression checks passed. Decreases retained and invalid samples rejected.`。随后检查每种网络配置各有一行 `M5 server measurements`，其中 `accepts` 为 17，`overlap_accepts` 为 8。
+
 ## 验证只读 MCP 与故障恢复
 
 在 Unix 实验主机上沿用管理接口测试依赖，保持 TCP 19443、UDP 18120–18121 及两种回环地址可用。

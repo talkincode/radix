@@ -311,7 +311,9 @@ python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and process lifetime peak while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
+The first test requires GCC, OpenSSL development headers and pkg-config. It measures startup, time from invitation to the first signed acceptance, and process memory through 17 sequential authentications outside Docker. It then samples resident memory and the reported high-water mark while eight separate sessions await their final ACK and after completion. Leave UDP 18120–18121 and TCP 18443 free.
+
+In each `M5 server measurements` line, check `idle_kib`, `after_kib`, `pending_ack_kib` and `completed_kib` in that order. Each sample requires `0 < VmRSS <= VmHWM`. The largest observed `VmHWM` is `max_observed_hwm_kib`. A phase in `hwm_decreases` means its approximate reading fell since the previous sample. Keep the raw values for comparison. These samples cannot establish capacity.
 
 The container test packages only the static program, isolates the network and runs as a non-root user. It checks invalid settings, directory permissions and persistence across restarts. If `::1` is absent, IPv6 and dual-stack binds remain gaps. The test removes the image and temporary data. RouterOS containers and wireless need separate trials.
 

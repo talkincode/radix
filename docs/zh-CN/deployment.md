@@ -311,7 +311,9 @@ python3 tests/measure.py "target/$TARGET/release/radix-server"
 python3 tests/container.py "target/$TARGET/release/radix-server"
 ```
 
-第一次测试使用 GCC、OpenSSL 开发库和 pkg-config，在容器外测量服务启动时间、从邀请到首次签名授权应答的时间，以及 17 次顺序认证期间的进程内存。接着让 8 个独立会话同时等待最终 ACK，记录等待中和完成后的常驻内存与进程累计峰值。需要释放 UDP 18120–18121 和 TCP 18443 端口。
+第一次测试使用 GCC、OpenSSL 开发库和 pkg-config，在容器外测量服务启动时间、从邀请到首次签名授权应答的时间，以及 17 次顺序认证期间的进程内存。接着让 8 个独立会话同时等待最终 ACK，记录等待中和完成后的常驻内存与系统报告的进程内存峰值。需要释放 UDP 18120–18121 和 TCP 18443 端口。
+
+每行 `M5 server measurements` 中，按顺序查看 `idle_kib`、`after_kib`、`pending_ack_kib` 和 `completed_kib`。每次采样必须满足 `0 < VmRSS <= VmHWM`。`max_observed_hwm_kib` 是四次采样中最大的 `VmHWM`。`hwm_decreases` 列出近似读数低于上一次的阶段。保留原始值供比较，不能据此推断服务容量。
 
 容器测试仅打包静态程序，隔离容器网络，以非 root 用户启动，检查错误配置、目录权限和重启后的记录。若容器没有 `::1`，IPv6 和双栈监听会标为缺口。镜像和临时数据在测试后删除。RouterOS 容器及无线网络仍需单独验证。
 

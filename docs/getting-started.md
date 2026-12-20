@@ -170,6 +170,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 Check for `Restart denied both A credentials and authorized B on VLAN 20` on all three stacks. The second exercise revokes through a local administrator while both HTTPS services are down. Expect `Offline revocation, stale restore refusal and authenticated policy rollback passed`. The test checks freshness against an independent record. Endpoint connectivity requires a hardware trial. See [M5](m5.md).
 
+For [native Linux measurements](deployment.md#isolated-container-test), expect `Memory regression checks passed. Decreases retained and invalid samples rejected.` before the authentication runs. Then check for one `M5 server measurements` line per stack with `accepts` equal to 17 and `overlap_accepts` equal to 8.
+
 ## Test read-only MCP and outage recovery
 
 Use a Unix lab host with the management test prerequisites. Keep TCP 19443 and UDP 18120–18121 available on both loopback families.
