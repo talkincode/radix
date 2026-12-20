@@ -99,9 +99,13 @@ def received_request(nas, inventory, session, observation):
     return wire, proxy
 
 
-def answer(nas, request, code):
+def response_frame(request, code):
     wire, proxy = request
-    result = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], WIRE_KEY)
+    return lab_disconnect._frame(code, wire[1], proxy, wire[4:20], WIRE_KEY)
+
+
+def answer(nas, request, code):
+    result = response_frame(request, code)
     # Split the ACK header from the rest, independent of TCP segmentation.
     write(nas, result[:2])
     write(nas, result[2:])
@@ -199,6 +203,131 @@ def recover_socket(binary, root, previous):
     control.unlink()
 
 
+def event(db, ip, grant, vlan):
+    row = diagnostics.event(db, grant, NAS, 6 if ip == lab.V6 else 4, vlan, "TLS1.3")
+    group, = db.execute("SELECT transport_tls_group FROM auth_traces WHERE id=?",
+                        (row["trace_id"],)).fetchone()
+    assert group in ("X25519", "secp256r1", "secp384r1", m1.HYBRID)
+    row.update(transport="radsec", transport_tls_version="TLS1.3", transport_tls_group=group)
+    return row
+
+
+def history(binary, db, *rows):
+    for token in (m3.VIEWER, m3.ADMIN):
+        for address in enforcement.SHARED:
+            assert diagnostics.audit(binary, db, address, token=token) == list(rows)
+
+
+def expect_closed(nas):
+    # A timeout waiting for EOF must fail, as must any further application data.
+    try:
+        nas.exact(1)
+    except (EOFError, ConnectionResetError):
+        return
+    raise AssertionError("Unexpected data after failed reverse Disconnect")
+
+
+def inflight_reuse(binary, root, ip):
+    """B takes A's session ID before the first reverse request times out."""
+    assert ip in (lab.V4, lab.V6) and not m1.PIPE
+    m1.build_peer(root)
+    lab.fixtures(root)
+    inventory = Inventory()
+    config = root / "radix.toml"
+    path = root / "test.db"
+    with radsec.service(binary, root, [ip], "preferred"), \
+            closing(sqlite3.connect(path)) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as first, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as second, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as third, \
+            patch.object(lab, "KEY", WIRE_KEY):
+        m3.enroll(root, db)
+        original, survivor, alternate = (peer(sock, root) for sock in (first, second, third))
+        a = m1.authenticate(root, db, ip, "TLS1.3", send_fn=original.send)
+        held = m1.authenticate(root, db, ip, "TLS1.3", cert="renewed", send_fn=alternate.send)
+        b = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                            send_fn=survivor.send)
+        fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                send_fn=survivor.send)
+        inventory.grants = {PRIMARY: a, HELD: held, SIBLING: b}
+        for stream, session in ((original, PRIMARY), (alternate, HELD), (survivor, SIBLING)):
+            account(stream, m2.START, session, inventory.grants[session], enforcement.SHARED)
+        m3.revoke(binary, path, expected=2)
+        committed = m3.snapshot(db)
+        old = dict(event(db, ip, a, 10), revoked=True)
+        pending = dict(event(db, ip, held, 10), revoked=True)
+        sibling, replacement = event(db, ip, b, 20), event(db, ip, fresh, 20)
+        history(binary, db, sibling, pending, old)
+
+        with operator(binary, config, PRIMARY, a) as proc:
+            observed = inventory.observe(proc, PRIMARY)
+            enforcement.send(proc, observed)
+            request = received_request(original, inventory, PRIMARY, observed)
+            assert inventory.grants.pop(PRIMARY) == a
+            delayed = response_frame(request, lab_disconnect.ACK)
+            inventory.grants[PRIMARY] = fresh
+            account(survivor, m2.START, PRIMARY, fresh, enforcement.SHARED)
+            # A signed response on the original stream proves it was still
+            # serving frames after the replacement Start, before the timeout.
+            account(original, m2.INTERIM, PRIMARY, a, (m2.ROTATED,))
+            assert proc.poll() is None
+            m2.owners(db, (NAS, fresh), (NAS, b), (NAS, held))
+            expect_result(proc, "unknown")
+        expect_closed(original)
+        old["closed"] = True
+        m2.addresses(db, a, *enforcement.SHARED, expired=True)
+        assert diagnostics.audit(binary, db, m2.ROTATED) == []
+        history(binary, db, replacement, sibling, pending, old)
+        after_start = m3.snapshot(db)
+        assert after_start[:4] == committed[:4]
+        with operator(binary, config, PRIMARY, a) as proc:
+            expect_result(proc, "ineligible")
+        with operator(binary, config, HELD, held, token=m3.VIEWER) as proc:
+            expect_result(proc, "denied")
+        check_no_request(second, third)
+
+        # Deliberately misdeliver the intact old ACK to another pending request
+        # on the same pinned NAS. Only that control stream should be lost.
+        with operator(binary, config, HELD, held) as proc:
+            observed = inventory.observe(proc, HELD)
+            enforcement.send(proc, observed)
+            current = received_request(alternate, inventory, HELD, observed)
+            assert current[1] != request[1]
+            write(alternate, delayed)
+            expect_result(proc, "unknown")
+        expect_closed(alternate)
+        with operator(binary, config, HELD, held) as proc:
+            enforcement.send(proc, inventory.observe(proc, HELD))
+            expect_result(proc, "unavailable")
+        check_no_request(second)
+        assert m3.snapshot(db) == after_start
+
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            account(survivor, status, PRIMARY, a, (m2.ROTATED,) if status == m2.INTERIM else ())
+            m2.owners(db, (NAS, fresh), (NAS, b), (NAS, held))
+        for session, grant in ((SIBLING, b), (PRIMARY, fresh)):
+            account(survivor, m2.INTERIM, session, grant)
+            m2.addresses(db, grant, *enforcement.SHARED)
+        assert diagnostics.audit(binary, db, m2.ROTATED) == []
+        history(binary, db, replacement, sibling, pending, old)
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked",
+                            send_fn=survivor.send)
+        accepted = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                   send_fn=survivor.send)
+        assert inventory.grants == {PRIMARY: fresh, SIBLING: b, HELD: held}
+        assert m3.snapshot(db)[:4] == committed[:4]
+        m2.owners(db, (NAS, fresh), (NAS, b), (NAS, held))
+    enforcement.check_log(root, [a, held, b, fresh, accepted])
+    # Both commands return unknown. Distinguish timeout from rejection of
+    # the delayed ACK without using timing thresholds on a shared runner.
+    logs = map(json.loads, (root / "service.log").read_text().splitlines())
+    reasons = [entry["reason"] for entry in logs if entry["event"] == "radsec_closed"]
+    assert reasons.count("radsec_disconnect_timeout") == 1
+    assert reasons.count("radsec_disconnect_invalid_reply") == 1
+    print(f"{ip}: RadSec timeout and late ACK preserved both B sessions on the surviving stream")
+
+
 def crash_recovery(binary, root, ip):
     """Interrupt an actual reverse request before the NAS returns its ACK."""
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
@@ -208,19 +337,6 @@ def crash_recovery(binary, root, ip):
     config = root / "radix.toml"
     path = root / "test.db"
     control = root / "control.sock"
-
-    def event(db, grant, vlan):
-        row = diagnostics.event(db, grant, NAS, 6 if ip == lab.V6 else 4, vlan, "TLS1.3")
-        group, = db.execute("SELECT transport_tls_group FROM auth_traces WHERE id=?",
-                            (row["trace_id"],)).fetchone()
-        assert group in ("X25519", "secp256r1", "secp384r1", m1.HYBRID)
-        row.update(transport="radsec", transport_tls_version="TLS1.3", transport_tls_group=group)
-        return row
-
-    def history(db, *rows):
-        for token in (m3.VIEWER, m3.ADMIN):
-            for address in enforcement.SHARED:
-                assert diagnostics.audit(binary, db, address, token=token) == list(rows)
 
     with radsec.service(binary, root, [ip], "preferred", expect_kill=True) as daemon, \
             socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
@@ -239,9 +355,11 @@ def crash_recovery(binary, root, ip):
             fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
                                     send_fn=nas.send)
             m3.revoke(binary, path, expected=2)
-            old, survivor, new = event(db, a, 10), event(db, b, 20), event(db, fresh, 20)
+            old = event(db, ip, a, 10)
+            survivor = event(db, ip, b, 20)
+            new = event(db, ip, fresh, 20)
             old["revoked"] = True
-            history(db, survivor, old)
+            history(binary, db, survivor, old)
             pending = m3.snapshot(db)
 
         with operator(binary, config, HELD, a) as proc:
@@ -268,7 +386,7 @@ def crash_recovery(binary, root, ip):
         nas = peer(wire, root)
         account(nas, m2.INTERIM, SIBLING, b)
         m2.owners(db, (NAS, a), (NAS, b))
-        history(db, survivor, old)
+        history(binary, db, survivor, old)
         with operator(binary, config, HELD, a, token=m3.VIEWER) as proc:
             expect_result(proc, "denied")
         with operator(binary, config, HELD, a) as proc:
@@ -282,14 +400,14 @@ def crash_recovery(binary, root, ip):
         assert m3.snapshot(db) == pending
         account(nas, m2.START, HELD, fresh, enforcement.SHARED)
         old["closed"] = True
-        history(db, new, survivor, old)
+        history(binary, db, new, survivor, old)
         for status in (m2.STOP, m2.START, m2.INTERIM):
             account(nas, status, HELD, a, (m2.ROTATED,) if status == m2.INTERIM else ())
             m2.owners(db, (NAS, b), (NAS, fresh))
         with operator(binary, config, HELD, a) as proc:
             expect_result(proc, "ineligible")
         check_no_request(wire)
-        history(db, new, survivor, old)
+        history(binary, db, new, survivor, old)
         assert diagnostics.audit(binary, db, m2.ROTATED) == []
         m2.addresses(db, a, *enforcement.SHARED, expired=True)
         for grant in (b, fresh):
@@ -330,9 +448,10 @@ require_accounting_selectors = true
 """)
         return config
 
-    with tempfile.TemporaryDirectory() as directory, patch.object(radsec, "write_config", configured), \
-            patch.object(radsec, "PORT", RADSEC_PORT):
-        crash_recovery(binary, Path(directory), ip)
+    with patch.object(radsec, "write_config", configured), patch.object(radsec, "PORT", RADSEC_PORT):
+        for scenario in (crash_recovery, inflight_reuse):
+            with tempfile.TemporaryDirectory() as directory:
+                scenario(binary, Path(directory), ip)
 
     config = root / "radix.toml"
     path = root / "test.db"

@@ -94,6 +94,8 @@ The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconn
 
 The fourth test also kills its own Radix child after the synthetic NAS removes A but before an ACK or Stop. It checks the stale socket, restarts with the original database and presents B’s new ownership before B’s delayed Start. Expect `RadSec daemon crash left the result unknown. Fresh inventory protected B.` The test uses a private temporary directory. No manual socket cleanup is needed.
 
+Look for `RadSec timeout and late ACK preserved both B sessions on the surviving stream` on both loopbacks. The [three-stream test](m3.md#radsec-session-reuse-before-timeout) uses one synthetic NAS. B takes A’s session ID before timeout. The delayed ACK must leave a different request unresolved.
+
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
 ## Test enrollment and rotation
