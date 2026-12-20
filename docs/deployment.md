@@ -179,6 +179,8 @@ During a DNS outage, check the established RadSec connection separately from nam
 
 Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
+In the [UDP restart lab](m3.md#late-udp-replies-after-restart), treat a late ACK or NAK as unrelated to the new command. Before retrying, compare the current grant with the independent NAS inventory. If B now owns the slot, stop even if the audit history still lists A as open.
+
 For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), set `require_accounting_selectors = true` and supply the matching port, caller and username evidence in both controller frames.
 
 Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. If the NAS reports a different grant, stop even when local accounting still points to A. Never use a late ACK to close a new attempt. After a restart, discard previous observations. A new accounting Start can invalidate an observation even when all port selectors still match. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.

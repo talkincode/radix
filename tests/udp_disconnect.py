@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
+import diagnostics
 import enforcement
 import lab_disconnect
 import m1
@@ -96,13 +97,21 @@ class Peer:
         assert session in self.slots
         return wire, sender, attr(33, nonce)
 
-    def reply(self, session, *, code=lab_disconnect.ACK, drop=False, selectors=None):
+    def reply(self, session, *, code=lab_disconnect.ACK, hold=False, selectors=None):
         wire, sender, proxy = self.request(session, selectors)
+        response = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY)
         if code == lab_disconnect.ACK:
             del self.slots[session]
-        if not drop:
-            self.sock.sendto(lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY),
-                             sender)
+        if hold:
+            return response
+        self.sock.sendto(response, sender)
+
+    def deliver_late(self, session, response):
+        # Deliberately deliver the old datagram to the new CLI socket. Do not
+        # rely on the OS reusing the previous attempt's ephemeral port.
+        _, sender, proxy = self.request(session)
+        assert response[20:20 + len(proxy)] != proxy
+        self.sock.sendto(response, sender)
 
     def expect_no_datagram(self):
         assert not select.select([self.sock], [], [], 0)[0], "Unexpected Disconnect datagram"
@@ -133,6 +142,26 @@ def check_accounting_selectors(binary, config, peer, grant):
         peer.reply(BOUND_PORT, selectors=SELECTORS)
         enforcement.result(proc, "ack")
     peer.expect_no_datagram()
+
+
+def check_history(binary, db, ip, slots, replacements=None):
+    # Both devices reported the same addresses. Order by the original grant
+    # trace, independently of the order in which the NAS sent its Starts.
+    family = 6 if ip == lab.V6 else 4
+    rows = []
+    for session, grant in slots.items():
+        revoked = session != SIBLING
+        event = diagnostics.event(db, grant, NAS, family, 10 if revoked else 20, "TLS1.2")
+        event.update(revoked=revoked, closed=revoked and replacements is not None)
+        rows.append(event)
+    if replacements is not None:
+        for grant in replacements.values():
+            rows.append(diagnostics.event(db, grant, NAS, family, 20, "TLS1.2"))
+    rows.sort(key=lambda row: row["trace_id"], reverse=True)
+    for token in (m3.VIEWER, m3.ADMIN):
+        for address in enforcement.SHARED:
+            assert diagnostics.audit(binary, db, address, token=token) == rows
+        assert diagnostics.audit(binary, db, m2.ROTATED, token=token) == []
 
 
 def scenario(binary, root, ip):
@@ -211,7 +240,7 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
             with start(LOST) as proc:
                 prior = peer.observe(proc, LOST)
                 enforcement.send(proc, prior)
-                peer.reply(LOST, drop=True)
+                old_ack = peer.reply(LOST, hold=True)
                 enforcement.result(proc, "unknown")
             peer.expect_no_datagram()
             assert LOST not in peer.slots and peer.slots[SIBLING] == slots[SIBLING]
@@ -220,10 +249,22 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 enforcement.result(proc, "ineligible")
             peer.expect_no_datagram()
 
+            with start() as proc:
+                enforcement.send(proc, peer.observe(proc, PRIMARY))
+                old_nak = peer.reply(PRIMARY, code=lab_disconnect.NAK, hold=True)
+                enforcement.result(proc, "unknown")
+            peer.expect_no_datagram()
+            assert peer.slots[PRIMARY] == slots[PRIMARY] and m3.snapshot(db) == committed
+            check_history(binary, db, ip, slots)
+
         # The server died without a Stop. B took the slot while it was down.
         peer.slots[LOST] = replacements[LOST]
         with lab.server(binary, root, [ip], port=auth_port, fragment_size=300) as db:
             assert m3.snapshot(db) == committed
+            check_history(binary, db, ip, slots)
+            with start(token=m3.VIEWER) as proc:
+                enforcement.result(proc, "denied")
+            peer.expect_no_datagram()
             with start(LOST) as proc:
                 peer.observe(proc, LOST)
                 enforcement.send(proc, prior)
@@ -233,6 +274,17 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 enforcement.send(proc, peer.observe(proc, LOST))
                 enforcement.result(proc, "ineligible")
             peer.expect_no_datagram()
+
+            # Neither a different session's ACK nor the same session's NAK
+            # can settle a new request. B's delayed Start has yet to arrive.
+            before = peer.slots.copy()
+            for delayed in (old_ack, old_nak):
+                with start() as proc:
+                    enforcement.send(proc, peer.observe(proc, PRIMARY))
+                    peer.deliver_late(PRIMARY, delayed)
+                    enforcement.result(proc, "unknown")
+                peer.expect_no_datagram()
+                assert peer.slots == before and m3.snapshot(db) == committed
 
             with start() as proc:
                 enforcement.send(proc, peer.observe(proc, PRIMARY))
@@ -253,6 +305,7 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
             check_accounting_selectors(binary, enriched, peer, slots[BOUND_PORT])
             assert peer.slots == survivors
             assert m3.snapshot(db) == committed, "CLI altered accounting state without a NAS Stop"
+            check_history(binary, db, ip, slots)
             for session in (PRIMARY, BOUND_PORT):
                 enforcement.record(ip, (NAS, session), m2.STOP, slots[session])
             enforcement.record(ip, (NAS, LOST), m2.START, replacements[LOST])
@@ -272,12 +325,18 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
                 for status in (m2.STOP, m2.START):
                     enforcement.record(ip, (NAS, session), status, slots[session])
                     m2.owners(db, *((NAS, grant) for grant in expected.values()))
+                with m2.accounting(ip) as send:
+                    late = m2.request(m2.INTERIM, slots[session], session=session,
+                                      addresses=(m2.ROTATED,))
+                    m2.acknowledge(send, late)
+                m2.owners(db, *((NAS, grant) for grant in expected.values()))
                 with start(session) as proc:
                     enforcement.result(proc, "ineligible")
                 peer.expect_no_datagram()
                 m2.addresses(db, slots[session], *enforcement.SHARED, expired=True)
             for grant in expected.values():
                 m2.addresses(db, grant, *enforcement.SHARED)
+            check_history(binary, db, ip, slots, replacements)
             assert m3.snapshot(db)[:4] == committed[:4]
             m1.authenticate(root, db, ip, "TLS1.2", expected="reject_revoked")
             m1.authenticate(root, db, ip, "TLS1.2", cert="renewed", expected="reject_revoked")
@@ -285,6 +344,7 @@ endpoint = "{endpoint(ip, control.getsockname()[1])}"
     stack = "IPv6" if ip == lab.V6 else "IPv4"
     print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
     print(f"{stack} restart and reassignment preserved B without a second Disconnect")
+    print(f"{stack} late UDP ACK and NAK left fresh attempts unknown and B's history intact")
 
 
 if __name__ == "__main__":

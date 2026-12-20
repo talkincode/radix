@@ -88,6 +88,8 @@ The second test uses temporary loopback ports for synthetic UDP and RadSec peers
 
 The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on IPv4 and IPv6 loopback. Keep UDP ports 18146–18147 free. It tests ACK, NAK, timeout and refusal before dispatch. Expect `IPv4 restart and reassignment preserved B without a second Disconnect` and the same message for IPv6. The [single-stack runner](#verify-each-stack-without-fallback) repeats this test without a fallback route.
 
+Check for `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history intact` and the corresponding IPv6 line. The peer holds two replies across restart. Compare the shared address history before and after the delayed accounting updates.
+
 The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. Leave TCP port 18644 free. It checks reverse Disconnect ACK, NAK, loss, roles and accounting. Expect `RadSec restart refused stream inheritance and preserved both B bindings` after each loopback address. The isolated runner repeats the check with the other address family unreachable.
 
 The fourth test also kills its own Radix child after the synthetic NAS removes A but before an ACK or Stop. It checks the stale socket, restarts with the original database and presents B’s new ownership before B’s delayed Start. Expect `RadSec daemon crash left the result unknown. Fresh inventory protected B.` The test uses a private temporary directory. No manual socket cleanup is needed.
