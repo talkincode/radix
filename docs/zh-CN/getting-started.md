@@ -218,7 +218,9 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 同一实验在每次建立 RadSec 连接时解析 `radix.test`。合成 NAS 先尝试错误的服务器名称和未固定的证书，再使用已固定的凭据。重连期间 DNS 失败，B 的两个计费绑定都应保持打开。预期输出 `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.`。审计结果中另一地址族的地址来自合成计费数据。
 
-[反向请求测试](../m3.md#reverse-radsec-during-dns-loss)保留原 RadSec 连接。脚本确认新连接无法解析服务端名称，只读用户无权发送请求。管理员首次收到 NAK，重新核对会话后再次请求并收到 ACK。预期输出 `RadSec Disconnect used the original stream during DNS loss. B kept its binding.`。DNS 恢复后核对审计结果，只有匹配 A 的 Stop 才应关闭其计费记录。测试在清理阶段关闭额外的 B 会话。
+[反向请求测试](../m3.md#reverse-radsec-during-dns-loss)保留原 RadSec 连接。脚本确认新连接无法解析服务端名称，只读用户无权发送请求。管理员首次收到 NAK，重新核对会话后再次请求并收到 ACK。预期输出 `RadSec Disconnect used the original stream during DNS loss. B kept its binding.`。DNS 恢复后核对审计结果，确认只有匹配的 Stop 才会关闭 A 的第一条会话。
+
+针对 A 的第二条会话，[超时测试](../m3.md#radsec-timeout-while-dns-is-silent)在 DNS 持续无应答时重启服务。每种单栈环境都应输出 `RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.`。将三条离线记录与重连后的 HTTPS 查询结果逐条核对。B 复用会话号后，B 的两条会话应仍然开放，A 的两条会话均已关闭且授权已撤销。测试最后关闭 B 的两条合成 RadSec 会话。
 
 第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 

@@ -177,6 +177,8 @@ If the RadSec daemon stops during a request, record the pending result as `unkno
 
 During a DNS outage, check the established RadSec connection separately from name resolution for new connections. The [isolated lab](m3.md#reverse-radsec-during-dns-loss) keeps the original pinned stream open. After DNS recovery, check the grant and accounting status for each device, even if both reported the same address. An ACK alone cannot establish session closure or loss of access.
 
+After a [RadSec timeout](m3.md#radsec-timeout-while-dns-is-silent), record the result as `unknown`. Check the original stream and the NAS inventory independently. After restart, discard the old observation. A signed Interim on a new connection does not restore control of the original session. Stop if the NAS reports a different grant, even when the old accounting entry is still open.
+
 Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
 In the [UDP restart lab](m3.md#late-udp-replies-after-restart), treat a late ACK or NAK as unrelated to the new command. Before retrying, compare the current grant with the independent NAS inventory. If B now owns the slot, stop even if the audit history still lists A as open.

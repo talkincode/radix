@@ -177,6 +177,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
 
+[RadSec 超时](../m3.md#radsec-timeout-while-dns-is-silent)后，将结果记录为 `unknown`。分别核查原连接与 NAS 会话清单。重启后丢弃旧观测。新连接上带签名的 Interim 无法恢复对原会话的控制。即使旧计费记录尚未关闭，只要 NAS 报告的授权发生变化，就应停止操作。
+
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 在 [UDP 重启实验](../m3.md#late-udp-replies-after-restart)中，迟到的 ACK 或 NAK 不能用于判定新命令的结果。重试前，请将当前授权记录与独立查询的 NAS 会话清单核对。若 B 已接管该会话号，即使审计记录仍显示 A 的会话未关闭，也应停止。

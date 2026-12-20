@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing, contextmanager
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import socket
@@ -34,7 +35,7 @@ import radsec_disconnect as control
 ROOT = Path("/run/radix-lab")
 SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
-PHASES = ("initial", "renewal", "retry", "retired", "restored")
+PHASES = ("initial", "renewal", "retry", "recheck", "retired", "restored")
 RCODES = {"servfail": 2, "nxdomain": 3}
 
 
@@ -377,9 +378,9 @@ def console_revocation(root, db, address, resolve):
 
 
 @contextmanager
-def radsec_socket(resolve):
+def radsec_socket(resolve, *, truncated=False):
     # Resolve on every connection. Never use the UDP peer as a fallback.
-    host = resolve("radix.test")
+    host = resolve.truncated(lambda: resolve("radix.test")) if truncated else resolve("radix.test")
     with socket.create_connection((host, radsec.PORT), timeout=5) as wire, \
             patch.object(lab, "KEY", b"radsec"):
         assert wire.family == SERVER[resolve.family][0]
@@ -392,6 +393,33 @@ def radsec_socket(resolve):
 def radsec_link(resolve):
     with radsec_socket(resolve) as wire:
         yield wire.sendall, lambda: wire.recv(65536)
+
+
+def radsec_timeout(admin, db, resolve, nas, slots, shared, history):
+    # Withhold the response for A's second session. DNS cannot supply a replacement
+    # connection before the deadline or during the following restart.
+    config = admin.root / "enrollment.toml"
+    held = slots.grants[control.HELD]
+    before = m3.snapshot(db)
+    with resolve.silence():
+        with control.operator(admin.binary, config, control.HELD, held) as proc:
+            prior = slots.observe(proc, control.HELD)
+            enforcement.send(proc, prior)
+            control.received_request(nas, slots, control.HELD, prior)
+            control.expect_result(proc, "unknown")
+        control.expect_closed(nas)
+        assert m3.snapshot(db) == before
+        restart("recheck")
+        logs = map(json.loads, admin.log.read_text().splitlines())
+        reasons = [entry["reason"] for entry in logs if entry["event"] == "radsec_closed"]
+        assert reasons.count("radsec_disconnect_timeout") == 1
+        admin.log = admin.root / "recheck.log"
+        control.check_lost_stream(admin.binary, config, slots, prior)
+        assert m3.snapshot(db) == before
+        rows = [{k: v for k, v in event.items() if k != "nas_id"} for event in history]
+        with operations.session(admin) as reader:
+            assert reader.search(shared) == rows
+    return prior, before
 
 
 def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
@@ -408,31 +436,35 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
                      transport_tls_version="TLS1.3", transport_tls_group=m1.HYBRID)
         return event
 
-    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve) as wire:
+    def connect(wire):
         nas = radsec.Nas(admin.root, (wire.sendall, lambda: wire.recv(65536)), groups=m1.BOTH)
         nas.run(nas.tls.do_handshake)
         assert nas.tls.version() == "TLSv1.3"
+        return nas
 
-        def authenticate(name, **options):
-            return m1.authenticate(peer_dir, db, host, "TLS1.3", cert=name, send_fn=nas.send,
-                                   mode="required", groups=m1.BOTH, **options)
+    def authenticate(stream, name, **options):
+        return m1.authenticate(peer_dir, db, host, "TLS1.3", cert=name, send_fn=stream.send,
+                               mode="required", groups=m1.BOTH, **options)
 
-        a = authenticate(cert)
-        b = authenticate("b", expected_vlan=20)
-        admin.private.extend((a, b, shared.encode()))
-        slots.grants = {control.HELD: a, control.SIBLING: b}
+    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve) as wire:
+        nas = connect(wire)
+        a = authenticate(nas, cert)
+        held = authenticate(nas, cert)
+        b = authenticate(nas, "b", expected_vlan=20)
+        admin.private.extend((a, held, b, shared.encode()))
+        slots.grants = {control.PRIMARY: a, control.HELD: held, control.SIBLING: b}
         for session, grant in slots.grants.items():
             control.account(nas, m2.START, session, grant, (shared,))
-        old, survivor = row(a, 10), row(b, 20)
-        old["policy_version"] = 3
-        assert search(shared) == [survivor, old]
+        old, pending, survivor = row(a, 10), row(held, 10), row(b, 20)
+        old["policy_version"] = pending["policy_version"] = 3
+        assert search(shared) == [survivor, pending, old]
         admin.private.extend(console_revocation(admin.root, db, host, resolve))
-        old["revoked"] = True
-        assert search(shared) == [survivor, old]
+        old["revoked"] = pending["revoked"] = True
+        assert search(shared) == [survivor, pending, old]
         committed = m3.snapshot(db)
 
         def attempt(token=m3.ADMIN):
-            return control.operator(admin.binary, config, control.HELD, a, token=token)
+            return control.operator(admin.binary, config, control.PRIMARY, a, token=token)
 
         with resolve.silence():
             with attempt(m3.VIEWER) as proc:
@@ -440,32 +472,71 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
             control.check_no_request(wire)
             for code, outcome in ((lab_disconnect.NAK, "nak"), (lab_disconnect.ACK, "ack")):
                 with attempt() as proc:
-                    observed = slots.observe(proc, control.HELD)
+                    observed = slots.observe(proc, control.PRIMARY)
                     enforcement.send(proc, observed)
-                    request = control.received_request(nas, slots, control.HELD, observed)
+                    request = control.received_request(nas, slots, control.PRIMARY, observed)
                     if code == lab_disconnect.ACK:
-                        assert slots.grants.pop(control.HELD) == a
+                        assert slots.grants.pop(control.PRIMARY) == a
                     control.answer(nas, request, code)
                     control.expect_result(proc, outcome)
                 control.account(nas, m2.INTERIM, control.SIBLING, b)
                 assert m3.snapshot(db) == committed
-            assert slots.grants == {control.SIBLING: b}
+            assert slots.grants == {control.HELD: held, control.SIBLING: b}
         assert m3.snapshot(db) == committed
 
         # Neither the ACK nor the independent inventory update closes accounting.
-        assert search(shared, m3.ADMIN) == [survivor, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", a), ("lab", b))
-        control.account(nas, m2.STOP, control.HELD, a)
+        assert search(shared, m3.ADMIN) == [survivor, pending, old]
+        m2.owners(db, ("lab", udp_grant), ("lab", a), ("lab", held), ("lab", b))
+        control.account(nas, m2.STOP, control.PRIMARY, a)
         old["closed"] = True
-        assert search(shared) == [survivor, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", b))
+        assert search(shared) == [survivor, pending, old]
+        m2.owners(db, ("lab", udp_grant), ("lab", held), ("lab", b))
         m2.addresses(db, a, shared, expired=True)
         m2.addresses(db, b, shared)
-        authenticate(cert, expected="reject_revoked")
-        admin.private.append(authenticate("b", expected_vlan=20))
+        authenticate(nas, cert, expected="reject_revoked")
+        admin.private.append(authenticate(nas, "b", expected_vlan=20))
         assert m3.snapshot(db)[:4] == committed[:4]
-        # Close only the extra lab session after proving B survived.
-        control.account(nas, m2.STOP, control.SIBLING, b)
+
+        history = [survivor, pending, old]
+        prior, before = radsec_timeout(admin, db, resolve, nas, slots, shared, history)
+
+    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve, truncated=True) as wire:
+        nas = connect(wire)
+        control.account(nas, m2.INTERIM, control.SIBLING, b)
+        control.account(nas, m2.INTERIM, control.HELD, held)
+        control.check_lost_stream(admin.binary, config, slots, prior)
+        control.check_no_request(wire)
+        assert m3.snapshot(db) == before
+        assert search(shared) == history
+
+        # The NAS now reports B before the replacement Start reaches Radix.
+        fresh = authenticate(nas, "b", expected_vlan=20)
+        admin.private.append(fresh)
+        slots.grants[control.HELD] = fresh
+        with control.operator(admin.binary, config, control.HELD, held) as proc:
+            enforcement.send(proc, slots.observe(proc, control.HELD))
+            control.expect_result(proc, "ineligible")
+        control.check_no_request(wire)
+        assert m3.snapshot(db) == before
+        control.account(nas, m2.START, control.HELD, fresh, (shared,))
+        pending["closed"] = True
+        replacement = row(fresh, 20)
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            control.account(nas, status, control.HELD, held, (shared,))
+            m2.owners(db, ("lab", udp_grant), ("lab", fresh), ("lab", b))
+            m2.addresses(db, held, shared, expired=True)
+            for grant in (fresh, b):
+                m2.addresses(db, grant, shared)
+        assert slots.grants == {control.HELD: fresh, control.SIBLING: b}
+        with control.operator(admin.binary, config, control.HELD, held) as proc:
+            control.expect_result(proc, "ineligible")
+        control.check_no_request(wire)
+        for token in (m3.ADMIN, m3.VIEWER):
+            assert search(shared, token) == [replacement, survivor, pending, old]
+        authenticate(nas, cert, expected="reject_revoked")
+        assert m3.snapshot(db)[:4] == committed[:4]
+        for session, grant in slots.grants.items():
+            control.account(nas, m2.STOP, session, grant)
         m2.owners(db, ("lab", udp_grant))
         nas.close()
 
@@ -775,6 +846,7 @@ def client(binary, family):
     print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
     print("DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.")
     print("RadSec Disconnect used the original stream during DNS loss. B kept its binding.")
+    print("RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.")
     print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
 
 
