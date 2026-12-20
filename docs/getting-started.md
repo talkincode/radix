@@ -247,7 +247,9 @@ A keeps its original TCP connection across IPv6 rotation. Expect `IPv6 rotation 
 
 After restart, the delayed NAK must leave a new attempt unknown. Check both endpoints in `nak` and `ack_only`. Expect `IPv6 UDP ACK verified. A still owns the session and both devices pass traffic.` The harness then removes A from the synthetic inventory. Expect `Synthetic NAS removed A. Accounting still open. Retry suppressed.` Both devices must still pass traffic during `revoked`.
 
-Only the harness removes A from VLAN 10. Follow the `removed` and `late` results for both families. New IPv6 probes from A use the rotated address first and then the deprecated original. Only B should reach its resource over existing and new TCP connections and UDP. Expect `Late accounting preserved both B bindings and dual-stack isolation.` Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
+Only the harness removes A from VLAN 10. Follow the `removed`, `stop_failed` and `late` results for both families. New IPv6 probes from A use the rotated address first and then the deprecated original. Only B should reach its resource over existing and new TCP connections and UDP. Expect `Late accounting preserved both B bindings and dual-stack isolation.` Expect `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.` See the [traffic checks](ipv6.md#isolated-virtual-vlans) for the evidence required at each step.
+
+In the [failed Stop exercise](ipv6.md#traffic-after-a-failed-accounting-stop), check five TCP receipts for A and four for B during `ack_only`. A holds one IPv4 connection and two IPv6 connections, one per address. In `removed`, `stop_failed` and `late`, expect zero TCP and UDP receipts for A, four TCP and two UDP receipts for B. The service is offline during `stop_failed`. After restart expect `Stop rollback survived restart. Retry closed only A without another Disconnect.`
 
 ## Check a wired RouterOS pilot record
 

@@ -16,6 +16,7 @@ import m2
 import m3
 import management
 import operations
+import recovery
 import udp_disconnect as udp
 import vlan_probes
 
@@ -200,7 +201,7 @@ def exercise(binary, root, control, wire):
     # Only the lab server was killed. Keep the witnesses and sockets alive.
     membership(10, 20)
     vlan_probes.check("offline")
-    with lab.server(binary, root, **config) as db:
+    with lab.server(binary, root, **config, crash=True) as db:
         assert m3.snapshot(db) == committed
         m3.revoke(binary, root / "test.db", expected=0)
         for cert in ("a", "renewed"):
@@ -219,8 +220,32 @@ def exercise(binary, root, control, wire):
         vlan_probes.check("removed")
         owners(db, slots)
         check_history(binary, root, db, slots[A], closed=False)
-        enforcement.record(lab.V6, (udp.NAS, A), m2.STOP, slots[A])
+        stop = m2.request(m2.STOP, slots[A], session=A)
+        before_stop = recovery.checkpoint(db)
+        with m2.accounting(lab.V6) as send:
+            m2.fail_write(db, send, stop, "UPDATE ON accounting_bindings")
+        assert recovery.checkpoint(db) == before_stop
+
+    # A is absent from the peer and the bridge even though its Stop rolled
+    # back. Keep all client sockets open across this second service loss.
+    membership(None, 20)
+    vlan_probes.check("stop_failed")
+    with lab.server(binary, root, **config) as db:
+        assert recovery.checkpoint(db) == before_stop
+        owners(db, slots)
+        check_history(binary, root, db, slots[A], closed=False)
+        with udp.attempt(binary, disconnect, A, slots[A], token=m3.VIEWER) as proc:
+            enforcement.result(proc, "denied")
+        with udp.attempt(binary, disconnect, A, slots[A]) as proc:
+            enforcement.send(proc, peer.observe(proc, A))
+            enforcement.result(proc, "ineligible")
+        peer.expect_no_datagram()
+        assert peer.slots == {B: slots[B]} and recovery.checkpoint(db) == before_stop
+        with m2.accounting(lab.V6) as send:
+            m2.acknowledge(send, stop)
         owners(db, peer.slots)
+        check_history(binary, root, db, slots[A], closed=True)
+        print("Stop rollback survived restart. Retry closed only A without another Disconnect.", flush=True)
         reuse_after_stop(binary, disconnect, db, peer, slots, replacements[lab.V4])
         assert m3.snapshot(db)[:4] == committed[:4]
         membership(None, 20)

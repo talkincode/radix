@@ -247,7 +247,9 @@ A 在 IPv6 地址轮换期间保留原 TCP 连接。预期输出 `IPv6 rotation 
 
 重启后，迟到的 NAK 应让新请求的结果保持未知。检查两台终端在 `nak` 和 `ack_only` 阶段的流量。预期输出 `IPv6 UDP ACK verified. A still owns the session and both devices pass traffic.`。脚本随后从合成会话表移除 A。预期输出 `Synthetic NAS removed A. Accounting still open. Retry suppressed.`。在 `revoked` 阶段两台终端仍应能访问各自的资源。
 
-由脚本将 A 移出 VLAN 10。核对两种地址族的 `removed` 和 `late` 结果。A 的新 IPv6 探针先使用轮换后的地址，再使用已弃用的原地址。只有 B 的 UDP 报文仍能送达授权资源，已有和新建 TCP 连接也仅 B 能正常传输数据。预期输出 `Late accounting preserved both B bindings and dual-stack isolation.`。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+由脚本将 A 移出 VLAN 10。核对两种地址族的 `removed`、`stop_failed` 和 `late` 结果。A 的新 IPv6 探针先使用轮换后的地址，再使用已弃用的原地址。只有 B 的 UDP 报文仍能送达授权资源，已有和新建 TCP 连接也仅 B 能正常传输数据。预期输出 `Late accounting preserved both B bindings and dual-stack isolation.`。预期输出为 `Virtual dual-stack isolation and removal passed. Hardware results remain unknown.`。各阶段需核对的证据见[流量验证说明](../ipv6.md#isolated-virtual-vlans)。
+
+[Stop 写入失败演练](../ipv6.md#traffic-after-a-failed-accounting-stop)中，`ack_only` 阶段应收到 A 的 5 条、B 的 4 条 TCP 回执。A 保留 1 条 IPv4 长连接和 2 条分别绑定原地址与轮换地址的 IPv6 长连接。在 `removed`、`stop_failed` 和 `late` 阶段，资源端均不应收到 A 的 TCP 或 UDP 探针，B 则应有 4 条 TCP 回执和 2 条 UDP 送达记录。`stop_failed` 阶段服务处于离线状态。重启后预期输出 `Stop rollback survived restart. Retry closed only A without another Disconnect.`。
 
 ## 核对 RouterOS 有线试点记录
 

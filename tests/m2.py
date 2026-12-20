@@ -88,9 +88,9 @@ def addresses(db, grant, *expected, expired=False):
     assert all((end is not None) == expired for _, _, _, end in rows)
 
 
-def fail_then_retry(db, send, packet, operation):
+def fail_write(db, send, packet, operation):
     # Trigger the failure after the transaction has begun. Neither trace nor
-    # state may survive. Retrying the exact packet must perform the write.
+    # state may survive. Some scenarios restart the daemon before retrying.
     def snapshot():
         return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                 for table in ("auth_traces", "online_sessions", "session_addresses",
@@ -106,6 +106,10 @@ def fail_then_retry(db, send, packet, operation):
     finally:
         with db:
             db.execute("DROP TRIGGER fail_accounting")
+
+
+def fail_then_retry(db, send, packet, operation):
+    fail_write(db, send, packet, operation)
     acknowledge(send, packet)
 
 

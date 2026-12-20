@@ -92,20 +92,28 @@ Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable
 | --- | --- | --- | --- |
 | No access VLANs | Blocked | Blocked | Blocked |
 | A on VLAN 10, B on VLAN 20 | Existing and new TCP succeed, UDP arrives | Existing and new TCP succeed, UDP arrives | Blocked |
-| A adds a second IPv6 address | Held TCP uses the old address, new IPv6 probes use the new address | Both families still succeed | Blocked |
+| A adds a second IPv6 address | Hold TCP on both IPv6 addresses and send fresh probes from the new address | Both families still succeed | Blocked |
 | A revoked, CLI timed out waiting for UDP reply and Radix stopped | Both families still succeed | Both families still succeed | Blocked |
 | Radix restarted, both A credentials denied, current NAK received (`nak`) | All three still succeed | All three still succeed | Blocked |
 | Current ACK received, A still present on the synthetic NAS (`ack_only`) | All three still succeed | All three still succeed | Blocked |
 | A removed from the NAS inventory only (`revoked`) | All three still succeed | All three still succeed | Blocked |
 | Test harness removes A from VLAN 10 | No data on existing TCP, no new connections or UDP delivery | All three still succeed | Blocked |
+| Stop rolls back and Radix stops again (`stop_failed`) | All three held flows, new connections and UDP stay blocked | Existing and new TCP succeed, UDP arrives | Blocked |
 | B reuses A’s session ID and late reports arrive | Held TCP stays blocked. New probes from the original IPv6 address and IPv4 still fail | All three still succeed | Blocked |
 
-The `offline` phase runs between killing the test server and launching its replacement. The [operator CLI](m3.md#virtual-traffic-after-a-udp-ack) rejects the old observation and cannot use the delayed NAK to settle a fresh request. The peer answers on IPv6 loopback. Each of `nak`, `ack_only` and `revoked` requires four TCP replies and two UDP deliveries per device across both address families. After A leaves the inventory, a fresh observation must suppress dispatch even before accounting closes. The `removed` phase exercises A’s rotated IPv6 address for new connections and datagrams. After a separate Stop, the simulated NAS assigns B a second binding with A’s old session ID. B stays on virtual port `b0`. A late Start, Interim and Stop must leave both B grants open. The `late` phase repeats the checks with A’s original IPv6 address explicitly bound.
+The `offline` phase runs between killing the test server and launching its replacement. The [operator CLI](m3.md#virtual-traffic-after-a-udp-ack) rejects the old observation and cannot use the delayed NAK to settle a fresh request. The peer answers on IPv6 loopback. Each of `nak`, `ack_only` and `revoked` requires five TCP replies for A, four for B and two UDP deliveries per device across both families. After A leaves the inventory, a fresh observation must suppress dispatch even before accounting closes. The `removed` phase exercises A’s rotated IPv6 address for new connections and datagrams. After a separate Stop, the simulated NAS assigns B a second binding with A’s old session ID. B stays on virtual port `b0`. A late Start, Interim and Stop must leave both B grants open. The `late` phase repeats the checks with A’s original IPv6 address explicitly bound.
 
 The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. For each permitted TCP pair the held connection must retain its source address and port from admission, while the fresh connection must have a different source tuple. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
 
 For A10 the runner keeps the original IPv6 address assigned with zero preferred lifetime and adds a second IPv6 address. The NAS reports the second address in an Interim-Update. An injected storage failure must leave the session intact. Retrying and receiving a late report for the original address must yield one grant for both addresses. Both history searches must show the same revoked and closed grant after Stop. The target is selected by device and verified session ownership throughout.
 
+### Traffic after a failed accounting Stop
+
+Run `bash tests/isolated-vlans.sh target/debug/radix-server` with the [virtual VLAN prerequisites](getting-started.md#test-virtual-vlans). In [check_tcp](../tests/vlan_probes.py), identify the original IPv4 and IPv6 connections by their source addresses and ports at the resource during `admitted`. Record A’s second held IPv6 connection during `rotated`. A fresh connection on either address cannot replace a held one. After port removal, require a write and a read timeout on each original socket and the rotated socket. Reject EOF, any reply, a different source tuple or any resource receipt. A read timeout alone cannot detect one-way delivery.
+
+In [exercise](../tests/vlan_lab.py), fail the accounting binding update for A’s Stop after the harness removes A from VLAN 10. Require no reply and no committed change. Kill only the test daemon. During `stop_failed` compare the held sockets with their baselines. Check new IPv4 and IPv6 connections and UDP independently. B must keep both original connections and retain access only to resource 20.
+
+Restart from the same database. Check that A remains revoked with accounting open in CLI and MCP history. Deny viewer dispatch and suppress the administrator’s request after an empty inventory observation. Resend the identical signed Stop and verify that only A closes. Verify both B bindings after session reuse and repeat the probes in `late`. These are observations on an isolated Linux bridge. Hardware enforcement remains unknown.
 
 ## Evidence
 
