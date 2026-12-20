@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import sqlite3
 import ssl
@@ -66,7 +67,7 @@ post_quantum = "preferred"
 
 
 @contextmanager
-def service(binary, root, ips, mode, family=None, denied=False, mixed=False):
+def service(binary, root, ips, mode, family=None, denied=False, mixed=False, *, expect_kill=False):
     config = write_config(root, ips, mode, mixed)
     args = [binary, "--config", config]
     if family:
@@ -83,7 +84,9 @@ def service(binary, root, ips, mode, family=None, denied=False, mixed=False):
                     raise RuntimeError("RadSec lab server failed to become ready")
                 time.sleep(0.02)
             yield proc
-            if family:
+            if expect_kill:
+                assert not family and proc.poll() == -signal.SIGKILL
+            elif family:
                 proc.stdin.close()
                 assert proc.wait(timeout=5) == int(denied)
             else:
@@ -91,7 +94,7 @@ def service(binary, root, ips, mode, family=None, denied=False, mixed=False):
                 proc.terminate()
                 assert proc.wait(timeout=5) == 0
             logs = log.read_bytes()
-            assert b'"stopped"' in logs
+            assert (b'"stopped"' in logs) == (not expect_kill)
             assert all(token not in logs for token in (NAS_SECRET, m2.SESSION, b"PRIVATE KEY"))
         finally:
             if proc.poll() is None:

@@ -16,6 +16,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [在本地审核与批准 TLS 变更](docs/zh-CN/deployment.md#审批-tls-变更)。启用审批后，重启时会核对各服务的模式、信任根、服务端证书链、签发机构和 NAS 证书绑定。
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
 - 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)，覆盖会话号复用后的重复请求和对端移除会话后的进程崩溃。对照恢复后的审计记录与对端会话清单。在两种隔离单栈环境中用合成 NAS 验证 [UDP 会话复用](docs/m3.md#operator-restart-and-session-reuse)和 [RadSec 重启恢复](docs/m3.md#radsec-restart-and-session-reuse)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)，确认解析故障会阻止控制台撤权。恢复后验证 A 的两张证书均被拒绝，通过审计接口追踪 B 复用会话号和地址后的归属。用 DNS 重连合成 RadSec 对端，确认结束其计费会话时 B 的 UDP 会话仍保持打开。
+- [模拟 RadSec 守护进程崩溃](docs/m3.md#interrupted-radsec-command)。反向 Disconnect 等待应答时进程退出，控制程序应报告结果未知。计费记录更新前，重新核对 NAS 会话，确认不会向 B 重发断开请求。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。在控制请求超时、服务重启、移除端口和会话号复用各阶段，核对两台终端的 IPv4、IPv6 新旧 TCP 连接及 UDP 送达情况。
 - [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
 - 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。

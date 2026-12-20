@@ -90,6 +90,8 @@ The third test runs the [operator UDP command](m3.md#send-one-udp-disconnect) on
 
 The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. Leave TCP port 18644 free. It checks reverse Disconnect ACK, NAK, loss, roles and accounting. Expect `RadSec restart refused stream inheritance and preserved both B bindings` after each loopback address. The isolated runner repeats the check with the other address family unreachable.
 
+The fourth test also kills its own Radix child after the synthetic NAS removes A but before an ACK or Stop. It checks the stale socket, restarts with the original database and presents B’s new ownership before B’s delayed Start. Expect `RadSec daemon crash left the result unknown. Fresh inventory protected B.` The test uses a private temporary directory. No manual socket cleanup is needed.
+
 The test checks permissions, rollback, safe retries and reauthentication over an existing RadSec connection. After a forced restart, both certificates for device A must fail authentication while device B under the same account must succeed. See [how to revoke one device](deployment.md#revoke-one-device) for the command and its limits.
 
 ## Test enrollment and rotation

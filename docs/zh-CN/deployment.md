@@ -173,6 +173,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如需在兼容的 NAS 上尝试立即移除会话，请配置 [UDP 控制端点](../m3.md#send-one-udp-disconnect)，由受信任的本地控制程序运行 `radix-server disconnect-session --config radix.toml`。使用 [RadSec 控制套接字](../m3.md#send-one-radsec-disconnect)时，配置 `[radsec_disconnect]`，并以守护进程的操作系统用户运行 `radix-server disconnect-session --config radix.toml --transport radsec`。套接字的父目录须已存在，归守护进程用户所有，权限为 `0700`。目标会话的 Accounting Start 须已在当前经过证书指纹校验的 RadSec 连接上提交。重启后，新连接上的 Interim-Update 无法恢复原控制路径。收到 `unavailable` 时应停止操作，独立核对当前会话归属。
 
+如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
+
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。

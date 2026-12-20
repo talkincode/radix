@@ -90,6 +90,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
 
+第四项测试还会在合成 NAS 移除 A 后、发回 ACK 或 Stop 前强制终止测试启动的 Radix 子进程。脚本检查遗留套接字，用原数据库重启，在收到 B 迟到的 Start 前核对 B 已接手的会话。预期输出 `RadSec daemon crash left the result unknown. Fresh inventory protected B.`。测试使用私有临时目录，无需手动清理套接字。
+
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
 ## 验证证书登记和轮换
