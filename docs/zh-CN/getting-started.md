@@ -145,7 +145,7 @@ python3 tests/operator_console.py target/debug/radix-server
 
 每种网络配置均应输出 `Restore rejected extra audit access and a missing invitation. Operator roles preserved.`。测试先检查两个内容不一致的副本，再从正确的备份恢复并启动服务。分别验证仅有诊断权限的只读用户和管理员的访问范围，以及已停用的操作员无法登录。
 
-要在浏览器中试用操作员，请按[启用浏览器管理台](deployment.md#启用浏览器管理台)配置独立监听器，从可信主机创建第一位管理员。在 **操作员管理** 中创建独立操作员并分配权限，在 **我的操作员账户** 中使用受信任的认证器登记 Passkey。
+要在浏览器中试用操作员，请按[启用浏览器管理台](deployment.md#启用浏览器管理台)配置独立监听器，从可信主机创建第一位管理员。在 **操作员** 中创建独立操作员并分配权限，在右上角 **操作员设置** 中使用受信任的认证器登记 Passkey。
 
 ## 验证 TLS 审批
 

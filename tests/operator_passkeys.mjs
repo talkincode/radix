@@ -238,6 +238,24 @@ try {
   await submit(login, credentials);
   await pageAt(home, "main h1", "password sign-in");
   await layout(1440, "Desktop overview");
+  const chromeCheck = await inBrowser(() => {
+    const logo = document.querySelector(".rx-sidebar img.rx-mark");
+    const sidebarOperators = document.querySelector('.rx-sidebar a[href="/console/operators"]');
+    const sidebarAccount = document.querySelector('.rx-sidebar a[href="/console/account"]');
+    const headerAccount = document.querySelector('header.rx-top a[href="/console/account"]');
+    return {
+      logoLoaded: Boolean(logo && logo.complete && logo.naturalWidth > 0),
+      operatorsLabel: sidebarOperators?.textContent.trim() ?? null,
+      hasSidebarAccount: Boolean(sidebarAccount),
+      hasHeaderAccount: Boolean(headerAccount && headerAccount.checkVisibility()),
+    };
+  });
+  assert.deepEqual(chromeCheck, {
+    logoLoaded: true,
+    operatorsLabel: "Operators",
+    hasSidebarAccount: false,
+    hasHeaderAccount: true,
+  });
   await capture("desktop-overview");
 
   const createOperator = 'form[action="/console/operators/create"]';
@@ -402,8 +420,22 @@ try {
   }, audit, auditForm));
 
   await navigate("/console/operators", createOperator);
-  assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "操作员管理");
+  assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "操作员");
+  assert.equal(
+    await inBrowser(() => document.querySelector('.rx-sidebar a[href="/console/operators"]')?.textContent.trim()),
+    "操作员",
+  );
+  assert.equal(
+    await inBrowser(() => Boolean(document.querySelector('.rx-sidebar a[href="/console/account"]'))),
+    false,
+  );
+  assert.ok(
+    await inBrowser(() => document.querySelector('header.rx-top a[href="/console/account"]')?.textContent.includes("操作员设置")),
+  );
   await capture("desktop-operators-zh-dark");
+  await navigate(account, register);
+  await layout(1440, "Desktop Chinese dark operator settings");
+  await capture("desktop-account-zh-dark");
   await viewport(390, 844, true);
 
   const filtered = `${devices}?q=private&limit=1`;

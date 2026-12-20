@@ -237,7 +237,13 @@ def inspect_pages(fixture, db, client, ids, grants):
     _, diagnostics = client.post("/console/diagnostics", address=m2.PREFIX, limit=20)
     assert "2 matching grants returned" in diagnostics and m3.DEVICE not in diagnostics
     client.post("/console/diagnostics", address="2001:db8::1/64", limit=20, expect=400)
-    for filename, content_type in (("console.css", "text/css"), ("console.js", "text/javascript")):
+    for filename, content_type in (
+        ("console.css", "text/css"),
+        ("console.js", "text/javascript"),
+        ("logo.svg", "image/svg+xml"),
+        ("favicon.svg", "image/svg+xml"),
+        ("site.webmanifest", "application/manifest+json"),
+    ):
         headers, body = client.request(f"/console/assets/{filename}")
         assert headers["Content-Type"].startswith(content_type) and len(body) > 100
 

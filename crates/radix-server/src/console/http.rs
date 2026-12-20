@@ -22,6 +22,22 @@ fn cookie_name(host: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asset {
+    Styles,
+    Script,
+    PasskeyScript,
+    LogoSvg,
+    FaviconSvg,
+    FaviconIco,
+    Icon32,
+    AppleTouchIcon,
+    Icon192,
+    Icon512,
+    IconMaskable512,
+    Manifest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Endpoint {
     Page(Page),
     Login,
@@ -29,9 +45,7 @@ pub(super) enum Endpoint {
     Diagnostics,
     Review(Page),
     Apply(Page),
-    Styles,
-    Script,
-    PasskeyScript,
+    Asset(Asset),
     Preferences,
     Operator(OperatorRoute),
     Passkey(PasskeyRoute),
@@ -180,9 +194,12 @@ pub(crate) fn valid_origin(origin: &str) -> bool {
 }
 
 pub(crate) fn is_console(raw: &[u8]) -> bool {
-    raw.split(|byte| *byte == b' ')
-        .nth(1)
-        .is_some_and(|path| path == b"/console" || path.starts_with(b"/console/"))
+    raw.split(|byte| *byte == b' ').nth(1).is_some_and(|path| {
+        path == b"/console"
+            || path.starts_with(b"/console/")
+            || path == b"/favicon.ico"
+            || path == b"/apple-touch-icon.png"
+    })
 }
 
 impl Request {
@@ -235,9 +252,22 @@ impl Request {
         } else {
             match path {
                 "/console/login" => Endpoint::Login,
-                "/console/assets/console.css" => Endpoint::Styles,
-                "/console/assets/console.js" => Endpoint::Script,
-                "/console/assets/passkeys.js" => Endpoint::PasskeyScript,
+                "/console/assets/console.css" => Endpoint::Asset(Asset::Styles),
+                "/console/assets/console.js" => Endpoint::Asset(Asset::Script),
+                "/console/assets/passkeys.js" => Endpoint::Asset(Asset::PasskeyScript),
+                "/console/assets/logo.svg" => Endpoint::Asset(Asset::LogoSvg),
+                "/console/assets/favicon.svg" => Endpoint::Asset(Asset::FaviconSvg),
+                "/console/assets/favicon.ico" | "/favicon.ico" => {
+                    Endpoint::Asset(Asset::FaviconIco)
+                }
+                "/console/assets/icon-32.png" => Endpoint::Asset(Asset::Icon32),
+                "/console/assets/apple-touch-icon.png" | "/apple-touch-icon.png" => {
+                    Endpoint::Asset(Asset::AppleTouchIcon)
+                }
+                "/console/assets/icon-192.png" => Endpoint::Asset(Asset::Icon192),
+                "/console/assets/icon-512.png" => Endpoint::Asset(Asset::Icon512),
+                "/console/assets/icon-maskable-512.png" => Endpoint::Asset(Asset::IconMaskable512),
+                "/console/assets/site.webmanifest" => Endpoint::Asset(Asset::Manifest),
                 "/console/preferences" => Endpoint::Preferences,
                 path => Page::from_path(path).map_or(Endpoint::Missing, Endpoint::Page),
             }
@@ -419,7 +449,7 @@ impl Response {
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
              Cache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\
              Permissions-Policy: publickey-credentials-get=(self), publickey-credentials-create=(self)\r\n\
-             Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
+             Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self'; \
              base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
             self.status,
             self.reason(),

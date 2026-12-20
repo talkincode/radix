@@ -17,11 +17,22 @@ window.addEventListener("pageshow", () => {
   }
 });
 
-const menu = document.querySelector(".rx-mobile-nav");
-menu?.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && menu.open) {
-    menu.open = false;
-    menu.querySelector("summary").focus();
+for (const disclosure of document.querySelectorAll(".rx-mobile-nav, .rx-preferences")) {
+  disclosure.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && disclosure.open) {
+      disclosure.open = false;
+      disclosure.querySelector("summary")?.focus();
+    }
+  });
+}
+
+document.addEventListener("click", (event) => {
+  const target = event.target;
+  if (!(target instanceof Node)) return;
+  for (const disclosure of document.querySelectorAll(".rx-mobile-nav[open], .rx-preferences[open]")) {
+    if (!disclosure.contains(target)) {
+      disclosure.open = false;
+    }
   }
 });
 

@@ -146,7 +146,7 @@ fn operator(account: &OperatorAccount, context: &Context<'_>) -> String {
             r#"<div class="rx-operator rx-operator-self rx-stack"><div class="rx-operator-summary">{username}<div class="rx-actions">{state}{role_badge}{password_state}</div></div><div class="rx-actions">{permissions}</div>{}</div>"#,
             link(
                 Page::Account.path(),
-                locale.text("My operator account"),
+                locale.text("Operator settings"),
                 "rx-button rx-quiet rx-operator-account-link"
             ),
         );

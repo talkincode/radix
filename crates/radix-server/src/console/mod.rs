@@ -108,8 +108,8 @@ impl Page {
             Self::Diagnostics => "Diagnostics",
             Self::Audit => "Audit",
             Self::System => "System",
-            Self::Operators => "Operator management",
-            Self::Account => "My operator account",
+            Self::Operators => "Operators",
+            Self::Account => "Operator settings",
         }
     }
 
@@ -536,15 +536,9 @@ impl Console {
             return Err(Error::Forbidden);
         }
         match request.endpoint {
-            Endpoint::Styles => return Ok(Response::asset("text/css; charset=utf-8", ui::CSS)),
-            Endpoint::Script => {
-                return Ok(Response::asset("text/javascript; charset=utf-8", ui::JS));
-            }
-            Endpoint::PasskeyScript => {
-                return Ok(Response::asset(
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("../../assets/console/passkeys.js"),
-                ));
+            Endpoint::Asset(asset) => {
+                let (mime, bytes) = ui::asset(asset);
+                return Ok(Response::asset(mime, bytes));
             }
             Endpoint::Preferences => return set_preferences(&request.query),
             Endpoint::Missing => return Err(Error::Missing),

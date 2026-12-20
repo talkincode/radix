@@ -165,6 +165,18 @@ class Client:
         self.preference = None
         self.csrf = None
 
+    def request_raw(self, path, *, expect=200):
+        headers = {}
+        cookies = "; ".join(value for value in (self.cookie, self.preference) if value)
+        if cookies:
+            headers["Cookie"] = cookies
+        with closing(ConsoleConnection(self.fixture, self.ip)) as connection:
+            connection.request("GET", path, None, headers)
+            response = connection.getresponse()
+            payload = response.read()
+        assert response.status == expect, ("GET", path, response.status, expect)
+        return response.headers, payload
+
     def request(self, path, *, form=None, json_body=None, expect=200, origin=True, headers=None):
         headers = dict(headers or {})
         cookies = "; ".join(value for value in (self.cookie, self.preference) if value)
@@ -365,6 +377,12 @@ def test_delegated_access(fixture, db, ip):
     _, viewer_home = viewer.request("/console/")
     assert 'href="/console/diagnostics"' in viewer_home
     assert 'href="/console/audit"' not in viewer_home and audit_marker not in viewer_home
+    assert 'href="/console/operators"' not in viewer_home
+    assert 'href="/console/account"' in viewer_home
+    viewer_sidebar = viewer_home.split('<aside class="rx-sidebar"', 1)[1].split("</aside>", 1)[0]
+    viewer_header = viewer_home.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
+    assert 'href="/console/account"' not in viewer_sidebar
+    assert 'href="/console/account"' in viewer_header
     assert "Recent operator activity" not in viewer_home
     audit_query = {"from": AUDIT_MINUTE, "to": AUDIT_MINUTE, "limit": 5}
     filtered_audit = f"/console/audit?{urlencode(audit_query)}"
@@ -376,6 +394,8 @@ def test_delegated_access(fixture, db, ip):
     assert 'href="/console/audit"' in operator_home and audit_marker in operator_home
     assert 'href="/console/diagnostics"' not in operator_home
     assert 'href="/console/operators"' not in operator_home
+    operator_header = operator_home.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
+    assert 'href="/console/account"' in operator_header
     _, audit = operator.request(filtered_audit)
     assert audit_marker in audit
     operator.request("/console/diagnostics", expect=403)
@@ -654,6 +674,27 @@ def exercise(fixture):
             operator.login(OWNER, OWNER_PASSWORD)
             _, listing = operator.request("/console/operators")
             assert OWNER in listing and "viewer" in listing
+            admin_sidebar = listing.split('<aside class="rx-sidebar"', 1)[1].split("</aside>", 1)[0]
+            admin_header = listing.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
+            assert 'href="/console/operators"' in admin_sidebar
+            assert 'href="/console/account"' not in admin_sidebar
+            assert 'href="/console/account"' in admin_header
+            for path, content_type, signature in (
+                ("/console/assets/logo.svg", "image/svg+xml", b"<svg"),
+                ("/console/assets/favicon.svg", "image/svg+xml", b"<svg"),
+                ("/console/assets/favicon.ico", "image/x-icon", b"\x00\x00\x01\x00"),
+                ("/favicon.ico", "image/x-icon", b"\x00\x00\x01\x00"),
+                ("/console/assets/icon-32.png", "image/png", b"\x89PNG"),
+                ("/console/assets/apple-touch-icon.png", "image/png", b"\x89PNG"),
+                ("/apple-touch-icon.png", "image/png", b"\x89PNG"),
+                ("/console/assets/icon-192.png", "image/png", b"\x89PNG"),
+                ("/console/assets/icon-512.png", "image/png", b"\x89PNG"),
+                ("/console/assets/icon-maskable-512.png", "image/png", b"\x89PNG"),
+                ("/console/assets/site.webmanifest", "application/manifest+json", b'"Radix Console"'),
+            ):
+                asset_headers, asset_body = operator.request_raw(path)
+                assert asset_headers["Content-Type"].startswith(content_type), (path, asset_headers["Content-Type"])
+                assert signature in asset_body, path
             for route, title in console.PAGES.items():
                 _, view = operator.request(f"/console/{route}")
                 assert f"<h1>{title}</h1>" in view, route

@@ -16,12 +16,16 @@ pub(super) fn chinese(message: &str) -> &str {
         "Audit" => "审计",
         "System" => "系统",
         "Operators" => "操作员",
-        "Operator management" => "操作员管理",
-        "My operator account" => "我的操作员账户",
+        "Operator settings" => "操作员设置",
         "Account" => "个人账户",
         "Console pages" => "管理台页面",
         "Console navigation" => "管理台导航",
+        "Breadcrumb" => "页面路径",
         "Local management console" => "本地管理台",
+        "Password update required" => "需修改密码",
+        "Complete the password change before using other console pages." => {
+            "完成密码修改后才能访问其他管理台页面。"
+        }
         "Console" => "管理台",
         "Sign in" => "登录",
         "Sign out" => "退出",
@@ -386,8 +390,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Back to system" => "返回系统",
         "Back to operators" => "返回操作员",
         "Back to account" => "返回个人账户",
-        "Back to operator management" => "返回操作员管理",
-        "Back to my operator account" => "返回我的操作员账户",
+        "Back to operator settings" => "返回操作员设置",
         "Result pages" => "结果分页",
         "Previous" => "上一页",
         "Next" => "下一页",

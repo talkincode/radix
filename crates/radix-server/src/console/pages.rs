@@ -350,11 +350,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         Page::Audit => ("Audit", "Recorded operator actions and their outcomes."),
         Page::System => ("System", "Loaded listeners, TLS policy and host recovery."),
         Page::Operators => (
-            "Operator management",
+            "Operators",
             "Manage console operator accounts and their permissions.",
         ),
         Page::Account => (
-            "My operator account",
+            "Operator settings",
             "Review your access and manage your sign-in credentials.",
         ),
     };
@@ -540,8 +540,8 @@ pub(super) fn back_link(page: Page, href: &str, locale: Locale) -> String {
         Page::Diagnostics => "Back to diagnostics",
         Page::Audit => "Back to audit",
         Page::System => "Back to system",
-        Page::Operators => "Back to operator management",
-        Page::Account => "Back to my operator account",
+        Page::Operators => "Back to operators",
+        Page::Account => "Back to operator settings",
     });
     format!(
         r#"<a class="rx-button rx-quiet rx-back" href="{}"><span aria-hidden="true">←</span>{}</a>"#,
@@ -705,10 +705,39 @@ mod tests {
         assert!(html.contains("Devices&lt;&amp;&gt;"));
         assert!(html.contains("/console/devices?device=Devices%3C%26%3E"));
         assert!(html.contains("<code>alice</code>"));
-        assert!(html.contains("我的操作员账户"));
+        assert!(html.contains(r#"href="/console/account""#));
+        assert!(html.contains("操作员设置"));
         assert!(!html.contains(r#"href="/console/diagnostics""#));
         assert!(!html.contains(r#"href="/console/audit""#));
         assert!(!html.contains(r#"href="/console/operators""#));
+    }
+
+    #[test]
+    fn admin_navigation_places_operators_in_sidebar_and_settings_in_header() {
+        let html = render(
+            Page::Devices,
+            PageData::Devices {
+                rows: vec![],
+                selected: None,
+            },
+            &chinese_context(OperatorAccess::standard(OperatorLevel::Admin)),
+        );
+        let sidebar = html
+            .split("<aside class=\"rx-sidebar\"")
+            .nth(1)
+            .and_then(|part| part.split("</aside>").next())
+            .expect("sidebar markup");
+        let header = html
+            .split("<header class=\"rx-top\">")
+            .nth(1)
+            .and_then(|part| part.split("</header>").next())
+            .expect("top bar markup");
+        assert!(sidebar.contains(r#"href="/console/operators""#));
+        assert!(sidebar.contains("操作员"));
+        assert!(!sidebar.contains("操作员管理"));
+        assert!(!sidebar.contains(r#"href="/console/account""#));
+        assert!(header.contains(r#"href="/console/account""#));
+        assert!(header.contains("操作员设置"));
     }
 
     #[test]

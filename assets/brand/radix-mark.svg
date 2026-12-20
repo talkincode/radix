@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="rx-bg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4E58FF"/>
+      <stop offset="48%" stop-color="#2E34C8"/>
+      <stop offset="100%" stop-color="#141856"/>
+    </linearGradient>
+    <linearGradient id="rx-facet" x1="2" y1="2" x2="54" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rx-branch" x1="28" y1="39.5" x2="48.5" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6AF7E8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="rx-rim" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D6DCFF" stop-opacity="0.46"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#6AF7E8" stop-opacity="0.3"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#rx-bg)"/>
+  <path d="M17 2H47C55.284 2 62 8.716 62 17V25L2 46V17C2 8.716 8.716 2 17 2Z" fill="url(#rx-facet)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="url(#rx-rim)" stroke-width="1.5"/>
+  <path d="M18.75 14H23.5C24.052 14 24.5 14.448 24.5 15V49C24.5 49.552 24.052 50 23.5 50H18.75C17.231 50 16 48.769 16 47.25V16.75C16 15.231 17.231 14 18.75 14Z" fill="#FFFFFF"/>
+  <path d="M29 14H35.5C43.35 14 48.5 18.65 48.5 25.25C48.5 31.85 43.35 36.5 35.5 36.5H29C28.448 36.5 28 36.052 28 35.5V29.8C28 29.248 28.448 28.8 29 28.8H35C38.2 28.8 40.1 27.38 40.1 25.25C40.1 23.12 38.2 21.7 35 21.7H29C28.448 21.7 28 21.252 28 20.7V15C28 14.448 28.448 14 29 14Z" fill="#FFFFFF"/>
+  <path d="M28.6 39.75H38.25C38.66 39.75 39.05 39.92 39.33 40.22L48.1 48.92C48.58 49.4 48.24 50 47.56 50H38.2C37.79 50 37.4 49.83 37.12 49.53L28.08 40.82C27.6 40.35 27.93 39.75 28.6 39.75Z" fill="url(#rx-branch)"/>
+</svg>
