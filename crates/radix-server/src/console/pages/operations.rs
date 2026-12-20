@@ -1,4 +1,5 @@
 use super::*;
+use crate::console::AUDIT_RESULTS_ID;
 
 const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("", "All actions"),
@@ -340,7 +341,7 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
             Locale::Zh => format!("最多显示 {page_size} 条匹配的审计记录。"),
         },
         &format!(
-            "<div class=\"rx-stack\">{filter}{records}</div>{}",
+            "<div class=\"rx-stack\">{filter}<div id=\"{AUDIT_RESULTS_ID}\" tabindex=\"-1\">{records}</div></div>{}",
             context.pager()
         ),
     )

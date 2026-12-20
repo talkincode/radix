@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 const DEFAULT_LIMIT: u16 = 25;
 const LOGIN: &str = "/console/login";
 const HOME: &str = "/console/";
+const AUDIT_RESULTS_ID: &str = "audit-results";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -1455,10 +1456,15 @@ impl Query {
                 page: Some(number),
                 ..self.filters()
             };
-            match &back {
+            let mut href = match &back {
                 Some(href) => filters.href(page, &[("back", href)]),
                 None => filters.href(page, &[]),
+            };
+            if page == Page::Audit {
+                href.push('#');
+                href.push_str(AUDIT_RESULTS_ID);
             }
+            href
         };
         let previous = (number > 1).then(|| link(number - 1));
         let next = number.checked_add(1).filter(|_| has_next).map(link);
