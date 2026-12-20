@@ -175,6 +175,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
 
+DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
+
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。

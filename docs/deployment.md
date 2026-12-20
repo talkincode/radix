@@ -175,6 +175,8 @@ To attempt immediate removal on a compatible NAS, configure the [UDP control end
 
 If the RadSec daemon stops during a request, record the pending result as `unknown`. A later command may report `unavailable` while the daemon is down. Before clearing a stale socket, confirm the old daemon has exited and the path still identifies its socket in the private directory. Leave an unexpected file or replacement socket untouched. After restart, discard the old observation. If the NAS shows B on the same session ID, stop even if accounting still shows A. See the [crash rehearsal](m3.md#interrupted-radsec-command).
 
+During a DNS outage, check the established RadSec connection separately from name resolution for new connections. The [isolated lab](m3.md#reverse-radsec-during-dns-loss) keeps the original pinned stream open. After DNS recovery, check the grant and accounting status for each device, even if both reported the same address. An ACK alone cannot establish session closure or loss of access.
+
 Both commands require an administrator token and a fresh independent NAS observation. A validated `ack` or `nak` describes the protocol reply. A timeout leaves the result `unknown` and requires a fresh observation before a separate attempt. Confirm the affected session and both clients' traffic independently.
 
 For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), set `require_accounting_selectors = true` and supply the matching port, caller and username evidence in both controller frames.
