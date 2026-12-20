@@ -119,15 +119,44 @@ origins = ["{console.ORIGIN}"]
 """)
 
 
-def respond(dns, udp, request, source):
+def read_exact(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            raise EOFError("Incomplete DNS query")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def respond(dns, tcp_dns, udp, listener, request, source):
     mode = (ROOT / "record").read_text()
-    # Count and validate even the deliberately unanswered question. Keep
-    # the socket open so the caller sees silence, not an ICMP rejection.
-    dns.record = None if mode == "timeout" else int(mode) or None
+    # Count and validate even a deliberately unanswered question. Silence
+    # must not trigger a TCP retry. Only a truncated response requests one.
+    truncated = mode.startswith("tcp:")
+    dns.record = None if truncated or mode == "timeout" else int(mode) or None
     reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-    (ROOT / "queries").write_text(str(dns.queries))
-    if mode != "timeout":
-        udp.sendto(reply, source)
+    counts = ROOT / "queries"
+    if not truncated:
+        counts.write_text(f"{dns.queries} {tcp_dns.queries}")
+        if mode != "timeout":
+            udp.sendto(reply, source)
+        return
+
+    # Set TC on a response containing only the original question.
+    udp.sendto(reply[:2] + bytes([reply[2] | 0x02]) + reply[3:], source)
+    stream, client = listener.accept()
+    with stream:
+        stream.settimeout(3)
+        assert client[0] == source[0]
+        size = int.from_bytes(read_exact(stream, 2), "big")
+        assert size == len(request)
+        repeated = read_exact(stream, size)
+        assert repeated[2:] == request[2:]
+        tcp_dns.record = int(mode.removeprefix("tcp:")) or None
+        answer = tcp_dns.answer(repeated, addresses=SERVER, recursion_desired=True)
+        counts.write_text(f"{dns.queries} {tcp_dns.queries}")
+        stream.sendall(len(answer).to_bytes(2, "big") + answer)
 
 
 def peer(binary, family):
@@ -141,7 +170,11 @@ def peer(binary, family):
     af, address = SERVER[family]
     service = enrollment.Lab(binary, ROOT, [address])
     dns = LabDNS(family, pipe=False)
-    with socket.socket(af, socket.SOCK_DGRAM) as udp:
+    tcp_dns = LabDNS(family, pipe=False)
+    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp:
+        tcp.bind((address, 53))
+        tcp.listen(1)
+        tcp.settimeout(3)
         udp.bind((address, 53))
         udp.settimeout(0.2)
         deadline = time.monotonic() + 90
@@ -157,8 +190,8 @@ def peer(binary, family):
                     except socket.timeout:
                         continue
                     assert source[0] == CLIENT[family]
-                    respond(dns, udp, request, source)
-        assert dns.queries == int((ROOT / "expected").read_text())
+                    respond(dns, tcp_dns, udp, tcp, request, source)
+        assert (ROOT / "expected").read_text() == f"{dns.queries} {tcp_dns.queries}"
         (ROOT / "finished").touch()
 
 
@@ -180,18 +213,23 @@ class SystemResolver:
     def __init__(self, family):
         self.family = self.record = family
         self.queries = 0
+        self.tcp_queries = 0
+        self.truncate = False
 
     def __call__(self, name):
         assert name == "radix.test"
         af, address = SERVER[self.family]
-        (ROOT / "record").write_text(str(self.record))
+        prefix = "tcp:" if self.truncate else ""
+        (ROOT / "record").write_text(prefix + str(self.record))
+        if self.truncate:
+            self.tcp_queries += 1
         self.queries += 1
         try:
             # The absolute name suppresses search suffixes. Require an actual
             # question at the peer, including for retries after negative data.
             answers = socket.getaddrinfo(name + ".", None, af, socket.SOCK_STREAM)
         finally:
-            assert int((ROOT / "queries").read_text()) == self.queries
+            assert (ROOT / "queries").read_text() == f"{self.queries} {self.tcp_queries}"
         assert [(item[0], item[4][0]) for item in answers] == [(af, address)]
         return answers[0][4][0]
 
@@ -208,12 +246,28 @@ class SystemResolver:
             raise AssertionError("Operation succeeded without a matching DNS record")
         assert self.queries == prior + 1
 
+    def truncated(self, operation):
+        prior = self.tcp_queries
+        self.truncate = True
+        try:
+            result = operation()
+            assert self.tcp_queries == prior + 1
+            return result
+        finally:
+            self.truncate = False
+
     def interrupt(self, operation, snapshot):
         before = snapshot()
-        for self.record in (0, 6 if self.family == 4 else 4, "timeout"):
-            self.expect_failure(operation)
-            assert snapshot() == before
-        self.record = self.family
+        other = 6 if self.family == 4 else 4
+        try:
+            for self.record in (0, other, "timeout"):
+                self.expect_failure(operation)
+                assert snapshot() == before
+            for self.record in (0, other):
+                self.truncated(lambda: self.expect_failure(operation))
+                assert snapshot() == before
+        finally:
+            self.record = self.family
 
     @contextmanager
     def silence(self):
@@ -243,7 +297,7 @@ def audit_window(admin, db, resolve):
 
     assert m3.DEVICE not in page(stamp - 60)
     resolve.interrupt(lambda: page(stamp), lambda: m3.snapshot(db))
-    assert m3.DEVICE in page(stamp)
+    assert m3.DEVICE in resolve.truncated(lambda: page(stamp))
     assert m3.DEVICE not in page(stamp + 60)
 
 
@@ -270,7 +324,7 @@ def console_revocation(root, db, address, resolve):
         return admin.apply("enforcement", confirmation, expect=303)
 
     resolve.interrupt(apply, lambda: m3.snapshot(db))
-    headers, _ = apply()
+    headers, _ = resolve.truncated(apply)
     assert headers["Location"] == f"/console/enforcement?device={m3.DEVICE}"
     _, page = admin.request(headers["Location"])
     assert "Revocation committed" in page and "Unknown" in page
@@ -424,7 +478,7 @@ def radsec_history(root, peer_dir, db, resolve, certs, udp_grant, search, privat
     m2.owners(db, ("lab", udp_grant), ("lab", grant))
     m2.addresses(db, grant, reported)
     assert search(reported, m3.ADMIN) == [row]
-    stop()
+    resolve.truncated(stop)
     m2.owners(db, ("lab", udp_grant))
     m2.addresses(db, grant, reported, expired=True)
     row["closed"] = True
@@ -490,6 +544,7 @@ def session_history(root, db, resolve, post, certs, admin):
             m2.addresses(db, b, shared)
         search(shared, m3.DISABLED, expected=403)
         resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
+        assert resolve.truncated(lambda: search(shared)) == [current, old]
         for token in (m3.VIEWER, m3.ADMIN):
             assert search(shared, token) == search(prefix, token) == [current, old]
             assert search(rotated, token) == [old]
@@ -521,7 +576,7 @@ def rotate_issuer(issuer, db, address, resolve):
 
     resolve.interrupt(issue, lambda: enrollment.snapshot(db))
     issue(name="wrong.test", expected=None)
-    original = issue()
+    original = resolve.truncated(issue)
     assert issue() == original
     old = enrollment.install(root, "first", original, "prior")
     issued = enrollment.snapshot(db)
@@ -541,7 +596,7 @@ def rotate_issuer(issuer, db, address, resolve):
     renew(name="wrong.test", expected=None)
     resolve.interrupt(renew, lambda: enrollment.snapshot(db))
     assert enrollment.snapshot(db) == pending
-    replacement = renew()
+    replacement = resolve.truncated(renew)
     committed = enrollment.snapshot(db)
 
     # Model a lost response. Reuse the original proof only after restarting
@@ -549,7 +604,7 @@ def rotate_issuer(issuer, db, address, resolve):
     restart("retry")
     issuer.log = root / "retry.log"
     resolve.interrupt(renew, lambda: enrollment.snapshot(db))
-    assert renew() == replacement and enrollment.snapshot(db) == committed
+    assert resolve.truncated(renew) == replacement and enrollment.snapshot(db) == committed
     new = enrollment.install(root, "second", replacement, "ca")
 
     def issuer_id(name):
@@ -582,19 +637,22 @@ def exercise(binary, root, family, resolve):
         key = dict(device=m3.DEVICE)
         change = dict(key, expected_version=1, vlan=30)
         post(management.GET, key, cert=None, expected=None)
-        post(management.SET, change, token=m3.VIEWER, expected=403)
+        before = management.snapshot(db)
+        resolve.truncated(lambda: post(management.SET, change, token=m3.VIEWER, expected=403))
+        assert management.snapshot(db) == before
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=1)
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
-        assert post(management.SET, change) == dict(vlan=30, policy_version=2)
+        assert resolve.truncated(lambda: post(management.SET, change)) == dict(vlan=30, policy_version=2)
         undo = dict(key, expected_version=2, restore_version=1)
         resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
-        assert post(management.ROLLBACK, undo) == dict(vlan=10, policy_version=3)
+        restored = resolve.truncated(lambda: post(management.ROLLBACK, undo))
+        assert restored == dict(vlan=10, policy_version=3)
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
         session_history(root, db, resolve, post, certs, admin)
         assert post(management.GET, dict(device="b"), token=m3.VIEWER) == dict(vlan=20, policy_version=1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    (root / "expected").write_text(str(resolve.queries))
+    (root / "expected").write_text(f"{resolve.queries} {resolve.tcp_queries}")
     (root / "done-restored").touch()
     wait_for("finished")
     for phase in PHASES:
@@ -610,7 +668,9 @@ def client(binary, family):
     assert len(lab.KEY) == 48
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
-    print(f"IPv{family} system DNS across veth: {resolve.queries} single-family queries.")
+    print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
+          f"{resolve.tcp_queries} same-family TCP retries.")
+    print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")

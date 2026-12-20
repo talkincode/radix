@@ -65,7 +65,7 @@ for family in 4 6; do
             printf "%s\n" "$8" > "$policy/radix.json"
             script=tests/browser_mtls.py
         else
-            # Permit the DNS fixture to bind UDP 53 only in the peer namespace.
+            # Permit the DNS fixture to bind UDP and TCP 53 only in the peer namespace.
             ip netns exec radix-peer sysctl -qw net.ipv4.ip_unprivileged_port_start=53
             script=tests/resolver.py
         fi
