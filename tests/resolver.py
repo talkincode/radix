@@ -26,6 +26,7 @@ import m1_lab as lab
 import m2
 import m3
 import management
+import operations
 import radsec
 import radsec_disconnect as control
 
@@ -289,18 +290,20 @@ class SystemResolver:
             self.record = self.family
 
     @contextmanager
-    def silence(self):
+    def silence(self, probe=None):
         def reconnect():
             with radsec_socket(self):
                 raise AssertionError("Unexpected reconnect during DNS loss")
 
+        if probe is None:
+            probe = reconnect
         self.record = "timeout"
         try:
-            self.expect_failure(reconnect)
+            self.expect_failure(probe)
             count = self.queries
             yield
             assert self.queries == count
-            self.expect_failure(reconnect)
+            self.expect_failure(probe)
         finally:
             self.record = self.family
 
@@ -504,6 +507,44 @@ def radsec_history(root, peer_dir, db, resolve, certs, udp_grant, search, privat
     assert search(reported) == [row]
 
 
+@contextmanager
+def restart_offline(admin, db, resolve):
+    """Hold an uncommitted review for synthetic B across the trust change."""
+    committed = m3.snapshot(db)
+    client = console.Client(admin.root, SERVER[resolve.family][1], resolve=resolve)
+    client.login(m3.ADMIN)
+    fields = dict(device="b", reason="retired")
+    pending, _ = client.review("enforcement", **fields)
+
+    def protect_session(confirmation):
+        admin.private.extend((client.cookie.split("=", 1)[1].encode(), client.csrf.encode(),
+                              confirmation.encode()))
+
+    protect_session(pending)
+
+    def submit():
+        return client.apply("enforcement", pending, expect=403)
+
+    with resolve.silence(submit):
+        assert m3.snapshot(db) == committed
+        restart("retired")
+        admin.log = admin.root / "retired.log"
+        assert m3.snapshot(db) == committed
+        yield
+    assert m3.snapshot(db) == committed
+
+    # The old session fails CSRF validation. A fresh session still cannot
+    # consume its confirmation, even for the same administrator and device.
+    resolve.truncated(submit)
+    client.login(m3.ADMIN)
+    client.apply("enforcement", pending, expect=409)
+    fresh, _ = client.review("enforcement", **fields)
+    assert fresh != pending
+    protect_session(fresh)
+    client.post("/console/logout", expect=303)
+    assert m3.snapshot(db) == committed
+
+
 def session_history(root, db, resolve, post, certs, admin):
     private = admin.private
     family = resolve.family
@@ -556,11 +597,15 @@ def session_history(root, db, resolve, post, certs, admin):
         current["tls_group"] = m1.HYBRID
         m2.acknowledge(send, m2.request(m2.START, b, addresses=(shared,)))
         old["closed"] = True
-        for status in (m2.START, m2.INTERIM, m2.STOP):
-            m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
-            m2.owners(db, ("lab", b))
-            m2.addresses(db, a, shared, rotated, expired=True)
-            m2.addresses(db, b, shared)
+
+        def late_reports():
+            for status in (m2.START, m2.INTERIM, m2.STOP):
+                m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
+                m2.owners(db, ("lab", b))
+                m2.addresses(db, a, shared, rotated, expired=True)
+                m2.addresses(db, b, shared)
+
+        late_reports()
         search(shared, m3.DISABLED, expected=403)
         resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
         assert resolve.truncated(lambda: search(shared)) == [current, old]
@@ -572,16 +617,34 @@ def session_history(root, db, resolve, post, certs, admin):
 
         # The UDP accounting session must outlive both changes to EAP trust.
         committed = m3.snapshot(db)
-        for phase, reason in (("retired", "reject_untrusted"), ("restored", "reject_revoked")):
-            restart(phase)
-            admin.log = root / f"{phase}.log"
+
+        def check_trust(reason):
             authenticate(certs[0], expected=reason)
             authenticate(certs[1], expected="reject_revoked")
             private.append(authenticate("b", expected_vlan=20))
-            assert search(shared) == [current, old]
             m2.owners(db, ("lab", b))
             m2.addresses(db, b, shared)
             assert m3.snapshot(db) == committed
+
+        with restart_offline(admin, db, resolve):
+            late_reports()
+            check_trust("reject_untrusted")
+            # Compare local diagnostics while HTTPS is unavailable. The MCP
+            # viewer receives the same history with the NAS identifier removed.
+            rows = [{k: v for k, v in row.items() if k != "nas_id"} for row in (current, old)]
+            private.extend((rotated.encode(), prefix.encode()))
+            version = db.execute("PRAGMA data_version").fetchone()
+            with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
+                denied.search(shared, denied=True)
+                assert reader.search(shared) == reader.search(prefix) == rows
+                assert reader.search(rotated) == rows[1:]
+            assert db.execute("PRAGMA data_version").fetchone() == version
+        assert search(shared) == [current, old]
+        assert search(rotated, m3.ADMIN) == [old]
+        restart("restored")
+        admin.log = root / "restored.log"
+        check_trust("reject_revoked")
+        assert search(shared) == [current, old]
 
 
 def rotate_issuer(issuer, db, address, resolve):
@@ -698,6 +761,7 @@ def client(binary, family):
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")
     print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
+    print("DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.")
     print("RadSec Disconnect used the original stream during DNS loss. B kept its binding.")
     print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
 

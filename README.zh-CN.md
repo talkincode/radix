@@ -21,6 +21,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [验证重启后迟到的 UDP 应答](docs/m3.md#late-udp-replies-after-restart)。在 B 复用 A 的会话号前后，对照合成 NAS 的会话清单与管理员、只读用户的审计结果。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。
 - UDP 应答被截断后，[验证 DNS 改用 TCP](docs/ipv6.md#isolated-system-resolver)，确认登记、撤权和 RadSec 重连均在原地址族内恢复。在 UDP 和 TCP 上模拟 `SERVFAIL`，待 DNS 恢复后重试同一份撤权确认。
+- [在 DNS 中断期间重启](docs/ipv6.md#restart-during-a-dns-outage)，确认待提交的撤权操作随旧控制台会话失效。恢复后比对本地 MCP 和 HTTPS 中设备 B 的会话记录。
 - 在一次性 Linux 网桥上[验证虚拟 VLAN](docs/zh-CN/getting-started.md#验证虚拟-vlan)。在控制请求超时、服务重启、移除端口和会话号复用各阶段，核对两台终端的 IPv4、IPv6 新旧 TCP 连接及 UDP 送达情况。
 - [离线核对 RouterOS 有线试点记录](docs/routeros.md#offline-record-checks)，检查 VLAN、撤权目标、保留会话和撤权前后的双栈流量记录有无遗漏或矛盾。实机准入仍需人工复核。
 - 在保留独立管理链路时[断开登记链路](docs/m5.md#separate-management-link)。验证重启后能回滚策略，恢复登记后仍拒绝重放已撤权设备的邀请。

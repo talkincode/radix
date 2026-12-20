@@ -68,6 +68,13 @@ In `rotate_issuer`, keep the DNS peer and database across five server starts. En
 
 The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
 
+## Restart during a DNS outage
+
+Run the [isolated resolver lab](getting-started.md#verify-each-stack-without-fallback). In [restart_offline](../tests/resolver.py), prepare a revocation for synthetic B after B takes over A’s session ID. Keep the DNS peer silent across the restart that retires the first issuer. Submitting the review on either side of the restart must produce one unanswered question and `EAI_AGAIN` each time. Neither submission reaches HTTPS.
+
+Before restoring DNS, send new Start, Interim and Stop reports for A over the configured UDP link. Check B’s exact grant and address after every report. Repeat full EAP-TLS for both A credentials and B. The local MCP viewer must see B then A at the shared host and prefix, and only A at its rotated host. Deny the administrator over MCP and check the SQLite data version before and after the searches.
+
+Restore DNS with a truncated reply and a same-family TCP retry. The old session must receive HTTP 403. After sign-in, the old confirmation must receive HTTP 409. Obtain a new review and sign out without applying it. Compare devices, audit, revocations, outbox and accounting bindings with the original snapshot. Compare HTTPS history with the MCP results, allowing only the extra `nas_id` field. This lab measures no endpoint traffic.
 
 ## Isolated virtual VLANs
 
