@@ -127,6 +127,14 @@ python3 tests/console.py target/debug/radix-server
 
 IPv4、IPv6 和双栈监听配置各应输出 `Console pages, roles, workflows and recovery passed`。如需用自己的实验凭据在浏览器中打开管理台，参见[启用浏览器管理台](deployment.md#启用浏览器管理台)。
 
+用一次性 Linux 环境测试浏览器原生选证。准备 Google Chrome、`libnss3-tools`、OpenSSL、`iproute2` 和用于建立命名空间的 `sudo`。确认 Chrome 沙箱可用，以非 root 用户运行。
+
+```sh
+bash tests/isolated-resolver.sh target/debug/radix-server --browser
+```
+
+预期输出 `IPv6 Chrome mTLS passed. Missing certificate denied. Fresh profile recovered.`。IPv4 轮次的行首为 `IPv4`。Chrome 使用临时配置和静态主机名映射直连登录页。独立 HTTPS 客户端检查停用账号、只读用户和管理员的令牌权限，不提交撤权。另行运行[系统 DNS 测试](#验证单栈无回退)。
+
 要验证独立管理台监听器上的操作员访问、按项授权和记录分页，请在现有令牌管理台测试完成后运行操作员管理台测试。
 
 ```sh

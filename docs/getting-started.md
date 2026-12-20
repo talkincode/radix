@@ -127,6 +127,14 @@ python3 tests/console.py target/debug/radix-server
 
 Expect `Console pages, roles, workflows and recovery passed` for each IPv4, IPv6 and dual-stack listener configuration. To open the console in a browser with your own lab credentials, follow [Enable the browser console](deployment.md#enable-the-browser-console).
 
+To test native client certificate selection, use a disposable Linux runner with Google Chrome, `libnss3-tools`, OpenSSL, `iproute2` and `sudo` for namespace setup. Run as a non-root user with a working Chrome sandbox.
+
+```sh
+bash tests/isolated-resolver.sh target/debug/radix-server --browser
+```
+
+Expect `IPv6 Chrome mTLS passed. Missing certificate denied. Fresh profile recovered.` The IPv4 run prints the same line with `IPv4`. Chrome opens the sign-in page directly using a temporary profile and a static hostname mapping. A separate HTTPS client checks disabled, viewer and administrator tokens. No revocation is applied. Run the [system DNS test](#verify-each-stack-without-fallback) separately.
+
 For managed operator access, delegated capabilities and record pagination on the separate console listener, run the operator console test after the existing token-based test.
 
 ```sh
