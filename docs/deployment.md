@@ -177,6 +177,8 @@ If the RadSec daemon stops during a request, record the pending result as `unkno
 
 If the same NAS reports `Accounting-On` or `Accounting-Off` after observation but before dispatch, discard the observation. Do not retry the old claim over another transport. Reconcile current NAS inventory with the grant and record accounting and endpoint traffic separately. See the [synthetic peer exercise](m3.md#nas-accounting-changes-before-dispatch).
 
+For [two NAS devices](m3.md#accounting-events-on-two-nas-devices) that advertise the same NAS-Identifier, check the registered source, opaque session ID and grant together. Verify the other NAS independently. A Disconnect-ACK does not close the accounting record. Check for a matching Stop and measure endpoint traffic on each family separately.
+
 During a DNS outage, check the established RadSec connection separately from name resolution for new connections. The [isolated lab](m3.md#reverse-radsec-during-dns-loss) keeps the original pinned stream open. After DNS recovery, check the grant and accounting status for each device, even if both reported the same address. An ACK alone cannot establish session closure or loss of access.
 
 After a [RadSec timeout](m3.md#radsec-timeout-while-dns-is-silent), record the result as `unknown`. Check the original stream and the NAS inventory independently. After restart, discard the old observation. A signed Interim on a new connection does not restore control of the original session. Stop if the NAS reports a different grant, even when the old accounting entry is still open.

@@ -88,6 +88,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。请留出 UDP 18146–18147 端口。预期输出为 `IPv4 restart and reassignment preserved B without a second Disconnect`，IPv6 也应有对应输出。[单栈测试](#验证单栈无回退)在无回退路由时重复验证。
 
+第三项测试中的[双 NAS 场景](../m3.md#accounting-events-on-two-nas-devices)需要同时启用 IPv4 和 IPv6 回环，并留出 UDP 18146–18147 端口。预期输出为 `Accounting status 7 blocked only lab. Both B bindings survived restart.` 和 `Accounting status 8 blocked only other. Both B bindings survived restart.`。单栈测试跳过此场景。
+
 检查是否出现 `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history intact` 和对应的 IPv6 输出。合成对端将两条应答保留到重启后再发送。对比迟到的计费更新前后共享地址的授权历史。
 
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。

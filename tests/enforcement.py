@@ -1,6 +1,7 @@
 """A04, A06, A08, A10 and A11. Rehearse revocation with synthetic UDP and RadSec peers."""
 import argparse
 from contextlib import contextmanager, nullcontext
+import hmac
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,12 @@ def record(ip, key, status, *grants):
 
 def owners(db, slots):
     m2.owners(db, *((nas, grant) for (nas, _), grant in slots.items()))
+    # The grant set alone cannot detect two swapped sessions on the same NAS.
+    for (nas, session), grant in slots.items():
+        message = b"radix/session/v1\0" + nas.encode() + b"\0" + session
+        token = hmac.digest(lab.KEY, message, "sha256").hex()
+        assert db.execute("SELECT grant_id FROM online_sessions WHERE nas_id=? AND acct_session_id=?",
+                          (nas, token)).fetchall() == [(grant.decode(),)]
 
 
 def check_log(root, grants):

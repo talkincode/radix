@@ -18,6 +18,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)，覆盖会话号复用后的重复请求和对端移除会话后的进程崩溃。对照恢复后的审计记录与对端会话清单。在两种隔离单栈环境中用合成 NAS 验证 [UDP 会话复用](docs/m3.md#operator-restart-and-session-reuse)和 [RadSec 重启恢复](docs/m3.md#radsec-restart-and-session-reuse)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)，确认解析故障会阻止控制台撤权。恢复后验证 A 的两张证书均被拒绝，通过审计接口追踪 B 复用会话号和地址后的归属。用 DNS 重连合成 RadSec 对端，确认结束其计费会话时 B 的 UDP 会话仍保持打开。
 - [模拟 RadSec 守护进程崩溃](docs/m3.md#interrupted-radsec-command)。反向 Disconnect 等待应答时进程退出，控制程序应报告结果未知。计费记录更新前，重新核对 NAS 会话，确认不会向 B 重发断开请求。
 - [验证 NAS 计费服务重启](docs/m3.md#nas-accounting-changes-before-dispatch)，确认 Accounting-On 和 Accounting-Off 都能阻止尚未发出的 UDP 与 RadSec 断开请求。
+- [验证两台 NAS 的会话隔离](docs/m3.md#accounting-events-on-two-nas-devices)。即使会话标识和地址相同，计费启停也应只阻止上报方的待发请求。
 - [验证 RadSec 超时前的会话号复用](docs/m3.md#radsec-session-reuse-before-timeout)。将迟到的 ACK 或 NAK 交给另一条待处理请求，重启服务后核对 B 的两条计费会话均保持打开。
 - [验证重启后迟到的 UDP 应答](docs/m3.md#late-udp-replies-after-restart)。在 B 复用 A 的会话号前后，对照合成 NAS 的会话清单与管理员、只读用户的审计结果。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。

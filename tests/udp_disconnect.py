@@ -42,13 +42,13 @@ def endpoint(ip, port):
 
 @contextmanager
 def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE,
-            selectors=None):
+            selectors=None, nas=NAS):
     env = dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode("ascii"))
     args = [binary, "disconnect-session", "--config", config]
     with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
-            intent = dict(token=token.hex(), device=device, nas=NAS, session=session.hex(),
+            intent = dict(token=token.hex(), device=device, nas=nas, session=session.hex(),
                           grant=grant.decode(), port=PORT)
             if selectors is not None:
                 intent["selectors"] = selectors
@@ -65,7 +65,8 @@ def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE,
 class Peer:
     """Provide an independent session inventory and answer only exact requests."""
 
-    def __init__(self, sock, ip, slots):
+    def __init__(self, sock, ip, slots, *, nas=NAS):
+        self.nas = nas
         self.sock = sock
         self.ip = ip
         self.slots = slots.copy()
@@ -78,7 +79,7 @@ class Peer:
         assert message == dict(event="observe", id=nonce)
         assert len(nonce) == 32 and len(bytes.fromhex(nonce)) == 16 and nonce not in self.ids
         self.ids.add(nonce)
-        return dict(id=nonce, nas=NAS, nas_identifier=NAS_IDENTIFIER, session=session.hex(),
+        return dict(id=nonce, nas=self.nas, nas_identifier=NAS_IDENTIFIER, session=session.hex(),
                     grant=self.slots.get(session, b"").decode(), port=PORT)
 
     def request(self, session, selectors=None):
@@ -246,18 +247,119 @@ def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
     print(f"{ip}: stale ownership refused, restored CLI and MCP retained all three B grants")
 
 
-def control_config(root, control):
+def control_config(root, control, *, nas=NAS):
     ip, port = control.getsockname()[:2]
     assert ip in (lab.V4, lab.V6) and port
-    config = root / "disconnect.toml"
+    assert nas in (NAS, "other")
+    config = root / ("disconnect.toml" if nas == NAS else "other.toml")
     config.write_text((root / "radix.toml").read_text() + f"""
 [udp_disconnect]
-nas = "{NAS}"
+nas = "{nas}"
 nas_identifier = "{NAS_IDENTIFIER}"
 bind = "{endpoint(ip, 0)}"
 endpoint = "{endpoint(ip, port)}"
 """)
     return config
+
+
+def scoped_accounting(binary, root, status):
+    """Both peers report the same NAS-Identifier, session bytes and addresses."""
+    assert not m1.PIPE and status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF)
+    m1.build_peer(root)
+    lab.fixtures(root)
+    hosts = {NAS: lab.V4, "other": lab.V6}
+    affected, unaffected = (NAS, "other") if status == m2.ACCOUNTING_ON else ("other", NAS)
+    options = dict(ips=list(hosts.values()), separate_nas=True, fragment_size=300, port=18146)
+    grants, rows, peers, configs = {}, {}, {}, {}
+
+    def start(nas, token=m3.ADMIN):
+        return attempt(binary, configs[nas], RACE, grants[nas, RACE], token=token, nas=nas)
+
+    def quiet():
+        for peer in peers.values():
+            peer.expect_no_datagram()
+
+    with patch.object(lab, "PORT", options["port"]), \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as v4, \
+            socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as v6:
+        with lab.server(binary, root, **options, crash=True) as db:
+            m3.enroll(root, db)
+            for nas, sock in ((NAS, v4), ("other", v6)):
+                ip = hosts[nas]
+                sock.bind((ip, 0))
+                sock.settimeout(4)
+                configs[nas] = control_config(root, sock, nas=nas)
+                slots = {}
+                for session, cert, vlan in ((RACE, "a", 10), (SIBLING, "b", 20)):
+                    grant = m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected_vlan=vlan)
+                    slots[session] = grants[nas, session] = grant
+                    enforcement.record(ip, (nas, session), m2.START, grant)
+                    rows[nas, session] = diagnostics.event(
+                        db, grant, nas, 6 if ip == lab.V6 else 4, vlan, "TLS1.3")
+                peers[nas] = Peer(sock, ip, slots, nas=nas)
+            m3.revoke(binary, root / "test.db", expected=2)
+            for nas in hosts:
+                rows[nas, RACE]["revoked"] = True
+            committed = m3.snapshot(db)
+            enforcement.owners(db, grants)
+
+            # Both commands pass the initial check. Only the reporting NAS
+            # loses eligibility between observation and the final read.
+            with start(affected) as blocked, start(unaffected) as allowed:
+                first = peers[affected].observe(blocked, RACE)
+                second = peers[unaffected].observe(allowed, RACE)
+                with m2.accounting(hosts[affected]) as send:
+                    m2.fail_then_retry(db, send, m2.request(status, session=None),
+                                       "INSERT ON auth_traces")
+                assert db.execute("""SELECT nas_id,acct_status,session_token FROM auth_traces
+                                     WHERE acct_status IN (7,8)""").fetchall() == [(affected, status, None)]
+                enforcement.send(blocked, first)
+                enforcement.send(allowed, second)
+                peers[unaffected].reply(RACE, code=lab_disconnect.NAK)
+                enforcement.result(allowed, "nak")
+                enforcement.result(blocked, "ineligible")
+            quiet()
+            assert m3.snapshot(db) == committed
+
+        with lab.server(binary, root, **options) as db:
+            assert m3.snapshot(db) == committed
+            for nas in hosts:
+                with start(nas, m3.VIEWER) as proc:
+                    enforcement.result(proc, "denied")
+            with start(affected) as proc:
+                enforcement.result(proc, "ineligible")
+            quiet()
+            with start(unaffected) as proc:
+                enforcement.send(proc, peers[unaffected].observe(proc, RACE))
+                peers[unaffected].reply(RACE)
+                enforcement.result(proc, "ack")
+            quiet()
+            assert m3.snapshot(db) == committed
+            assert RACE not in peers[unaffected].slots
+            assert peers[affected].slots[RACE] == grants[affected, RACE]
+
+            # The same session bytes and even a valid signature from the
+            # other source cannot close either grant.
+            removed = grants[unaffected, RACE]
+            enforcement.record(hosts[affected], (affected, RACE), m2.STOP, removed)
+            enforcement.owners(db, grants)
+            enforcement.record(hosts[unaffected], (unaffected, RACE), m2.STOP, removed)
+            rows[unaffected, RACE]["closed"] = True
+            remaining = {(nas, sid): grant for nas, peer in peers.items()
+                         for sid, grant in peer.slots.items()}
+            for nas, ip in hosts.items():
+                enforcement.record(ip, (nas, SIBLING), m2.INTERIM, grants[nas, SIBLING])
+                enforcement.owners(db, remaining)
+                m2.addresses(db, grants[nas, SIBLING], *enforcement.SHARED)
+                m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+                m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+            assert m3.snapshot(db)[:4] == committed[:4]
+            history = sorted(rows.values(), key=lambda row: row["trace_id"], reverse=True)
+            for address in enforcement.SHARED:
+                for token in (m3.ADMIN, m3.VIEWER):
+                    assert diagnostics.audit(binary, db, address, token=token) == history
+            quiet()
+    print(f"Accounting status {status} blocked only {affected}. Both B bindings survived restart.")
 
 
 def scenario(binary, root, ip):
@@ -446,6 +548,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if m1.PIPE or not __debug__:
         raise SystemExit("This test requires assertions and UDP loopback")
+    for status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF):
+        with tempfile.TemporaryDirectory() as directory:
+            scoped_accounting(args.binary.resolve(), Path(directory), status)
     for ip in (lab.V4, lab.V6):
         with tempfile.TemporaryDirectory() as directory:
             scenario(args.binary.resolve(), Path(directory), ip)

@@ -1,6 +1,5 @@
 """A03–A06 and A09–A11. Drive the disposable Linux bridge in isolated-vlans.sh."""
 import argparse
-import hmac
 import json
 import os
 from pathlib import Path
@@ -27,12 +26,7 @@ B = m2.SESSION + b"-b"
 
 
 def owners(db, slots):
-    m2.owners(db, *((udp.NAS, grant) for grant in slots.values()))
-    # Comparing the set of open grants alone would miss swapped bindings.
-    for session, grant in slots.items():
-        token = hmac.digest(lab.KEY, b"radix/session/v1\0lab\0" + session, "sha256")
-        assert db.execute("SELECT grant_id FROM online_sessions WHERE nas_id=? AND acct_session_id=?",
-                          (udp.NAS, token.hex())).fetchall() == [(grant.decode(),)]
+    enforcement.owners(db, {(udp.NAS, session): grant for session, grant in slots.items()})
 
 
 def transition(control, command):

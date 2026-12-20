@@ -554,7 +554,7 @@ def nas_accounting_change(binary, root, ip, status):
             m2.fail_then_retry(db, send, packet, "INSERT ON session_addresses")
             for late in (m2.STOP, m2.START, m2.INTERIM):
                 m2.acknowledge(send, m2.request(late, a, session=HELD, addresses=(m2.ROTATED,)))
-                m2.owners(db, (NAS, fresh), (NAS, b))
+                enforcement.owners(db, {(NAS, HELD): fresh, (NAS, SIBLING): b})
             old["closed"] = True
             current = diagnostics.event(db, fresh, NAS, family, 20, "TLS1.3")
             history(binary, db, current, sibling, old)

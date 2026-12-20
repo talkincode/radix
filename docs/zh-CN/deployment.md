@@ -177,6 +177,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如果同一 NAS 在采集观测后、发送控制请求前报告 `Accounting-On` 或 `Accounting-Off`，应丢弃原观测。不要切换到另一条控制路径重试旧请求。重新核对 NAS 会话清单和授权记录，分别记录计费状态与终端流量。参见[合成对端演练](../m3.md#nas-accounting-changes-before-dispatch)。
 
+若[两台 NAS](../m3.md#accounting-events-on-two-nas-devices) 上报相同的 NAS-Identifier，请同时核对已登记的来源、会话标识原始字节和授权记录。独立核验另一台 NAS。Disconnect-ACK 不会关闭计费记录。请核对匹配的 Stop，并分别测量两个地址族的终端流量。
+
 DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
 
 [RadSec 超时](../m3.md#radsec-timeout-while-dns-is-silent)后，将结果记录为 `unknown`。分别核查原连接与 NAS 会话清单。重启后丢弃旧观测。新连接上带签名的 Interim 无法恢复对原会话的控制。即使旧计费记录尚未关闭，只要 NAS 报告的授权发生变化，就应停止操作。
