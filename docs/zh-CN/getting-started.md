@@ -88,9 +88,13 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 第三项测试在 IPv4 和 IPv6 回环上运行[操作员 UDP 命令](../m3.md#send-one-udp-disconnect)，测试有效 ACK、NAK、超时以及发送前的拒绝。请留出 UDP 18146–18147 端口。预期输出为 `IPv4 restart and reassignment preserved B without a second Disconnect`，IPv6 也应有对应输出。[单栈测试](#验证单栈无回退)在无回退路由时重复验证。
 
+检查是否出现 `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history intact` 和对应的 IPv6 输出。合成对端将两条应答保留到重启后再发送。对比迟到的计费更新前后共享地址的授权历史。
+
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
 
 第四项测试还会在合成 NAS 移除 A 后、发回 ACK 或 Stop 前强制终止测试启动的 Radix 子进程。脚本检查遗留套接字，用原数据库重启，在收到 B 迟到的 Start 前核对 B 已接手的会话。预期输出 `RadSec daemon crash left the result unknown. Fresh inventory protected B.`。测试使用私有临时目录，无需手动清理套接字。
+
+在两种回环地址上均应看到 `RadSec timeout and late ACK preserved both B sessions on the surviving stream`。[三连接测试](../m3.md#radsec-session-reuse-before-timeout)使用同一台合成 NAS。B 在超时前接管 A 的会话号，迟到的 ACK 不能用于确认另一条请求。
 
 测试覆盖权限检查、写入失败回滚、安全重试和已有 RadSec 连接上的重新认证。强制重启后，设备 A 的两张证书都应被拒绝，同一账户下的设备 B 仍应通过认证。实际操作命令和限制见[撤销单台设备的访问权限](deployment.md#撤销单台设备的访问权限)。
 
@@ -170,6 +174,10 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 在三种网络配置中检查 `Restart denied both A credentials and authorized B on VLAN 20`。第二项在两个 HTTPS 接口均不可用时使用本地管理员撤权。预期看到 `Offline revocation, stale restore refusal and authenticated policy rollback passed`。脚本通过独立记录识别过期备份。服务端决策和实机连通性需分别验证。详见 [M5](../m5.md)。
 
+第一项还应输出 `Disabled NAS and missing IPv4 or IPv6 sources rejected before restore`。留出 UDP 18146–18147 端口，运行 `python3 tests/udp_disconnect.py target/debug/radix-server` [验证会话恢复](../m5.md#restore-after-session-reuse)。两种回环地址均应输出 `stale ownership refused, restored CLI and MCP retained all three B grants`。测试使用合成对端，自行启动只读 MCP 客户端。
+
+运行 [Linux 原生测量](deployment.md#隔离容器测试)时，认证前应看到 `Memory regression checks passed. Decreases retained and invalid samples rejected.`。随后检查每种网络配置各有一行 `M5 server measurements`，其中 `accepts` 为 17，`overlap_accepts` 为 8。
+
 ## 验证只读 MCP 与故障恢复
 
 在 Unix 实验主机上沿用管理接口测试依赖，保持 TCP 19443、UDP 18120–18121 及两种回环地址可用。
@@ -194,7 +202,7 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 测试前后另有两次查询超时。每种单栈环境约多用 22 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
 
-第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。
+第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。在 `DNS SERVFAIL resolver results` 中分别汇总 UDP 和 TCP 的错误计数，每种传输应各有 9 次失败。两条隔离链路均应输出 `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.`。恢复后待确认的撤权应只提交一次，再次提交返回 HTTP 409。
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 
