@@ -81,16 +81,24 @@ class _Channel:
             raise PermissionError("Unregistered synthetic NAS")
 
     def to_nas(self, packet):
+        self.queue_request(packet)
+        return self.nas.reply()
+
+    def queue_request(self, packet, *, trailing=b""):
         # Split the reverse request header across two TLS records.
         assert self.server.write(packet[:2]) == 2
-        assert self.server.write(packet[2:]) == len(packet) - 2
-        return self.nas.reply()
+        remaining = packet[2:] + trailing
+        assert self.server.write(remaining) == len(remaining)
 
     def to_server(self, packet):
         assert self.nas.run(self.nas.tls.write, packet) == len(packet)
+        return self.read_server_frame()
+
+    def read_server_frame(self):
         header = self.server.read(4)
+        assert len(header) == 4
         size = int.from_bytes(header[2:], "big")
-        assert len(header) == 4 and 20 <= size <= 4096
+        assert 20 <= size <= 4096
         data = self.server.read(size - 4)
         assert len(data) == size - 4
         return header + data

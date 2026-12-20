@@ -24,6 +24,7 @@ PRIMARY = ("lab", m2.SESSION)
 LOST = ("lab", m2.SESSION + b"-lost\x00\xff")
 BEFORE = ("lab", m2.SESSION + b"-before")
 AFTER = ("lab", m2.SESSION + b"-after")
+QUEUED = ("lab", m2.SESSION + b"-queued")
 AMBIGUOUS = ("lab", m2.SESSION + b"-ambiguous")
 
 
@@ -126,6 +127,26 @@ def duplicate_after_reuse(exchange, ip, slots, replacement, lost_ack):
     assert duplicate["request"] == lost_ack["request"]
     assert bytes.fromhex(duplicate["response"])[0] == lab_disconnect.NAK
     assert slots == expected
+
+
+def queued_duplicate(exchange, slots, reassign):
+    channel = exchange.channel
+    wire = exchange.request()
+    assert slots[QUEUED] == exchange.grant
+    channel.queue_request(wire, trailing=wire)
+    request = channel.nas.reply()
+    assert request == wire
+    ack = exchange.answer(request, slots)
+    assert ack == exchange.response(wire, lab_disconnect.ACK) and QUEUED not in slots
+    reassign()
+    expected = slots.copy()
+    request = channel.nas.reply()
+    assert request == wire
+    nak = exchange.answer(request, slots)
+    assert nak == exchange.response(wire, lab_disconnect.NAK) and slots == expected
+    assert channel.to_server(ack + nak) == ack
+    assert channel.read_server_frame() == nak
+    return dict(id=exchange.nonce.hex(), request=wire.hex(), response=nak.hex())
 
 
 def exercise(binary, root, ips):
@@ -237,10 +258,13 @@ def scenario(binary, root, ips, *, radsec):
     driver = binary.parent / "examples/packet_driver" if m1.PIPE else binary
     config = dict(ips=ips, separate_nas=len(ips) == 2, fragment_size=300)
     sibling = ("other", m2.SESSION) if len(ips) == 2 else ("lab", m2.SESSION + b"-b")
+    reassigned = [BEFORE, AFTER, LOST]
+    if radsec:
+        reassigned.append(QUEUED)
     slots = {}
     with lab.server(driver, root, **config, crash=True) as db:
         m3.enroll(root, db)
-        for key in (PRIMARY, LOST, BEFORE, AFTER, AMBIGUOUS):
+        for key in (PRIMARY, *reassigned, AMBIGUOUS):
             cert = "renewed" if key == LOST else "a"
             slots[key] = m1.authenticate(root, db, ips[0], "TLS1.3", cert=cert)
             record(ips[0], key, m2.START, slots[key])
@@ -248,7 +272,7 @@ def scenario(binary, root, ips, *, radsec):
         record(ips[-1], sibling, m2.START, slots[sibling])
         # New grants for B are accepted but their Starts have not arrived yet.
         replacements = {key: m1.authenticate(root, db, ips[0], "TLS1.3", cert="b",
-                                              expected_vlan=20) for key in (BEFORE, AFTER, LOST)}
+                                              expected_vlan=20) for key in reassigned}
         owners(db, slots)
         for grant in slots.values():
             m2.addresses(db, grant, *SHARED)
@@ -394,6 +418,16 @@ def scenario(binary, root, ips, *, radsec):
             assert peer.slots[AFTER] == replacements[AFTER]
             send(proc, reply)
             result(proc, "nak")
+        if channel:
+            with start(QUEUED) as proc:
+                observed = peer.observe(proc, QUEUED)
+                send(proc, observed)
+                exchange = peer.challenge(proc, observed)
+                send(proc, queued_duplicate(exchange, peer.slots, lambda: replace(QUEUED)))
+                result(proc, "nak")
+            owners(db, peer.slots)
+            assert m3.snapshot(db)[:4] == committed[:4]
+            print("Queued TLS duplicate and coalesced replies preserved B")
         for key, grant in replacements.items():
             assert peer.slots[key] == grant
             for status in (m2.STOP, m2.START):
