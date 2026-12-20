@@ -1,6 +1,7 @@
 """A04, A07, A08, A10 and A11. Rehearse an isolated upgrade and restore."""
 import argparse
 from contextlib import closing
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -36,7 +37,14 @@ def bindings(db):
                               for name in tables]
 
 
-def checkpoint(db):
+def schema(db):
+    # A non-unique index can share the name and columns of the unique index
+    # protecting active bindings. Compare the full application definitions.
+    return db.execute("""SELECT type,name,tbl_name,sql FROM sqlite_schema
+                         WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name""").fetchall()
+
+
+def saved_rows(db):
     # Keep credential state in memory only. A matching audit tail cannot
     # establish that the restored permissions and invitation bindings match.
     tables = ("policy_history", "auth_traces", "grants", "tls_approvals",
@@ -49,6 +57,10 @@ def checkpoint(db):
                               ORDER BY nas_id,purpose,transport,family,address,scope,port""").fetchall()
     return bindings(db) + [db.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()
                             for name in tables] + [devices, endpoints]
+
+
+def checkpoint(db):
+    return schema(db), saved_rows(db)
 
 
 def failed_start(driver, root, reason, **kwargs):
@@ -104,24 +116,98 @@ def legacy_fixture(driver, cli, root):
     return before
 
 
-def backup(db, destination):
+def backup(db, destination, *, progress=None):
     destination.touch(mode=0o600, exist_ok=False)
     with closing(sqlite3.connect(destination)) as target:
-        db.backup(target)
+        db.backup(target, pages=1 if progress else -1, progress=progress)
         assert target.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not target.execute("PRAGMA foreign_key_check").fetchall()
 
 
-def restore(source, destination, expected):
-    # Test harness only. A structurally valid backup may predate a revocation.
+def restore(source, destination, expected, *, progress=None):
+    # Test harness only. Check the schema before reading any application table.
+    definitions, rows = expected
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone() != (10,) or checkpoint(db) != expected:
+        if db.execute("PRAGMA user_version").fetchone() != (10,) or schema(db) != definitions:
             return False
-        backup(db, destination)
-    with closing(sqlite3.connect(destination)) as db:
-        assert checkpoint(db) == expected
+        if saved_rows(db) != rows:
+            return False
+        # Use a private directory on the same filesystem. Link only the closed,
+        # verified database and never replace a target created during the copy.
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            staged = Path(directory) / "copy.db"
+            backup(db, staged, progress=progress)
+            with closing(sqlite3.connect(staged)) as copy:
+                assert checkpoint(copy) == expected
+            for path in (staged, destination):
+                if any(os.path.lexists(path.with_name(path.name + suffix))
+                       for suffix in ("-wal", "-shm", "-journal")):
+                    return False
+            destination.hardlink_to(staged)
     return True
+
+
+def reject_schema_drift(db, root, target, expected):
+    """All three synthetic backups keep the audit and outbox at the current revision."""
+    for name, change in (
+        ("missing-queue", "DROP TRIGGER queue_revocation"),
+        ("changed-index", """DROP INDEX accounting_active;
+                             CREATE INDEX accounting_active ON accounting_bindings(nas_id,acct_session_id)
+                             WHERE closed_at IS NULL"""),
+        ("missing-table", "DROP TABLE operator_passkeys"),
+    ):
+        candidate = root / f"{name}.db"
+        backup(db, candidate)
+        with closing(sqlite3.connect(candidate)) as altered:
+            altered.executescript(change)
+            assert altered.execute("PRAGMA user_version").fetchone() == (10,)
+            assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not altered.execute("PRAGMA foreign_key_check").fetchall()
+            assert m3.snapshot(altered) == m3.snapshot(db)
+            if name != "missing-table":
+                assert saved_rows(altered) == saved_rows(db)
+        assert not restore(candidate, target, expected) and not target.exists()
+    assert checkpoint(db) == expected
+
+
+def retry_restore(source, target, expected):
+    """Interrupt a real page copy, then retry without overwriting any existing file."""
+    class Interrupted(Exception):
+        pass
+
+    def interrupt(status, remaining, total):
+        assert status == sqlite3.SQLITE_OK and 0 < remaining < total
+        assert not target.exists()
+        raise Interrupted
+
+    before = set(target.parent.iterdir())
+    try:
+        restore(source, target, expected, progress=interrupt)
+    except Interrupted:
+        assert set(target.parent.iterdir()) == before
+    else:
+        raise AssertionError("Restore did not stop mid-copy")
+
+    for suffix in ("-wal", "-shm", "-journal"):
+        leftover = target.with_name(target.name + suffix)
+        leftover.touch(mode=0o600, exist_ok=False)
+        assert not restore(source, target, expected) and not target.exists()
+        assert set(target.parent.iterdir()) == before | {leftover}
+        leftover.unlink()
+
+    assert restore(source, target, expected)
+    original = target.stat()
+    assert original.st_mode & 0o077 == 0
+    try:
+        restore(source, target, expected)
+    except FileExistsError:
+        assert target.stat().st_ino == original.st_ino
+        assert set(target.parent.iterdir()) == before | {target}
+    else:
+        raise AssertionError("Existing restore target replaced")
+    with closing(sqlite3.connect(target)) as db:
+        assert checkpoint(db) == expected
 
 
 def reject_registry_drift(db, root, target, expected):
@@ -182,6 +268,7 @@ def exercise(binary, root):
         expected = checkpoint(db)
         backup(db, latest)
         reject_registry_drift(db, root, target, expected)
+        reject_schema_drift(db, root, target, expected)
 
     # Treat the original database as lost. Retain the lab keys and client
     # fixtures separately. Never copy the SQLite files or WAL.
@@ -189,7 +276,8 @@ def exercise(binary, root):
                      "renewed.pem", "renewed.key", "b.pem", "b.key"):
         shutil.copy(live / filename, recovered)
     assert not restore(stale, target, expected) and not target.exists()
-    assert restore(latest, target, expected)
+    retry_restore(latest, target, expected)
+    print("Schema drift rejected. Interrupted restore retried without replacing the verified database.")
     print("Disabled NAS and missing IPv4 or IPv6 sources rejected before restore")
     failed_start(cli, recovered, b"invalid EAP-TLS settings", mode="invalid")
     print("Stale backup blocked, fresh backup restored and invalid TLS settings refused")

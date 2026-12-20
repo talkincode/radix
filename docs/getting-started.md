@@ -176,6 +176,8 @@ Check for `Restart denied both A credentials and authorized B on VLAN 20` on all
 
 The first exercise also prints `Disabled NAS and missing IPv4 or IPv6 sources rejected before restore`. Run `python3 tests/udp_disconnect.py target/debug/radix-server` with UDP 18146–18147 free for [session recovery](m5.md#restore-after-session-reuse). Expect `stale ownership refused, restored CLI and MCP retained all three B grants` for both loopbacks. The test uses a synthetic peer and starts its own read-only MCP clients.
 
+In the [same restore exercise](m5.md#schema-and-copy-failures), use a temporary filesystem that supports hard links. Expect `Schema drift rejected. Interrupted restore retried without replacing the verified database.` The harness interrupts the copy after one page, checks that no partial database remains and tests three leftover SQLite files separately. It retries with a clean destination and verifies that another restore cannot overwrite it.
+
 For [native Linux measurements](deployment.md#isolated-container-test), expect `Memory regression checks passed. Decreases retained and invalid samples rejected.` before the authentication runs. Then check for one `M5 server measurements` line per stack with `accepts` equal to 17 and `overlap_accepts` equal to 8.
 
 ## Test read-only MCP and outage recovery

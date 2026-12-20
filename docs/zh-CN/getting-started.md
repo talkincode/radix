@@ -176,6 +176,8 @@ python3 tests/independent_recovery.py target/debug/radix-server
 
 第一项还应输出 `Disabled NAS and missing IPv4 or IPv6 sources rejected before restore`。留出 UDP 18146–18147 端口，运行 `python3 tests/udp_disconnect.py target/debug/radix-server` [验证会话恢复](../m5.md#restore-after-session-reuse)。两种回环地址均应输出 `stale ownership refused, restored CLI and MCP retained all three B grants`。测试使用合成对端，自行启动只读 MCP 客户端。
 
+[同一恢复演练](../m5.md#schema-and-copy-failures)需要在支持硬链接的临时文件系统上运行。预期输出 `Schema drift rejected. Interrupted restore retried without replacing the verified database.`。脚本在复制一页后中断，确认目标目录没有新增文件，并分别测试三类 SQLite 残留文件。清除模拟的残留文件后重试，再验证已有数据库不会被覆盖。
+
 运行 [Linux 原生测量](deployment.md#隔离容器测试)时，认证前应看到 `Memory regression checks passed. Decreases retained and invalid samples rejected.`。随后检查每种网络配置各有一行 `M5 server measurements`，其中 `accepts` 为 17，`overlap_accepts` 为 8。
 
 ## 验证只读 MCP 与故障恢复

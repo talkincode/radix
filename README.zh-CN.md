@@ -30,6 +30,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - 在隔离的纯 IPv4 和纯 IPv6 链路上用临时配置文件[测试 Chrome 客户端证书选择](docs/zh-CN/getting-started.md#验证浏览器管理台)。
 - 使用合成凭据[演练数据库升级与恢复](docs/m5.md)，模拟 HTTPS 故障期间由本地操作员恢复服务，并在隔离的 Linux 测试机上验证非 root 容器。核对恢复后的操作员权限与原授权一致，并确认待使用的邀请仍在。
 - [核对恢复后的 NAS 和会话归属](docs/m5.md#restore-after-session-reuse)。即使撤权记录一致，也要拒绝会话绑定过期的备份，并对照恢复后的 CLI 和只读 MCP 查询结果。
+- [模拟 SQLite 恢复中断](docs/m5.md#schema-and-copy-failures)。拒绝结构定义不符的备份和留有旧日志的恢复目录，重试时保留已有数据库。
 - 在 17 次顺序认证和 8 次重叠认证期间[测量 Linux 服务进程内存](docs/m5.md#native-authentication-measurements)，查看原始读数及内存峰值读数回落的阶段。
 - 通过独立进程[连接只读 MCP 客户端](docs/m6.md)。查询当前策略和修改策略均通过独立的管理接口执行。读取进程不可用时仍能认证。轮换只读令牌后，先核对备份中的只读凭据是否最新，再恢复并重启读取进程，确认旧令牌已失效。
 
