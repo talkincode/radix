@@ -175,6 +175,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
 
+如果同一 NAS 在采集观测后、发送控制请求前报告 `Accounting-On` 或 `Accounting-Off`，应丢弃原观测。不要切换到另一条控制路径重试旧请求。重新核对 NAS 会话清单和授权记录，分别记录计费状态与终端流量。参见[合成对端演练](../m3.md#nas-accounting-changes-before-dispatch)。
+
 DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
 
 [RadSec 超时](../m3.md#radsec-timeout-while-dns-is-silent)后，将结果记录为 `unknown`。分别核查原连接与 NAS 会话清单。重启后丢弃旧观测。新连接上带签名的 Interim 无法恢复对原会话的控制。即使旧计费记录尚未关闭，只要 NAS 报告的授权发生变化，就应停止操作。

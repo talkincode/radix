@@ -92,6 +92,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
 
+第四项测试还需留出 UDP 18120–18121 端口。[NAS 计费启停测试](../m3.md#nas-accounting-changes-before-dispatch)在每个地址族分别输出 `Accounting-On over udp blocked both pending Disconnects. B retained both grants.` 和 `Accounting-Off over radsec blocked both pending Disconnects. B retained both grants.`，行首为 `IPv4` 或 `IPv6`。核对两条控制路径均未发出新的断开请求，并在重启后核对 B 的两条会话绑定。
+
 第四项测试还会在合成 NAS 移除 A 后、发回 ACK 或 Stop 前强制终止测试启动的 Radix 子进程。脚本检查遗留套接字，用原数据库重启，在收到 B 迟到的 Start 前核对 B 已接手的会话。预期输出 `RadSec daemon crash left the result unknown. Fresh inventory protected B.`。测试使用私有临时目录，无需手动清理套接字。
 
 在两种回环地址上均应看到 `RadSec timeout and late ACK preserved both B sessions on the surviving stream and after restart` 和 `RadSec timeout and late NAK preserved both B sessions on the surviving stream and after restart`。[三连接测试](../m3.md#radsec-session-reuse-before-timeout)使用同一台合成 NAS。B 在超时前接管 A 的会话号，迟到的 ACK 或 NAK 都不能用于判定另一条请求的结果。重启后分别核对失效授权、旧观测和 B 的两条会话绑定。

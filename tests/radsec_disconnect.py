@@ -23,6 +23,7 @@ import m1_lab as lab
 import m2
 import m3
 import radsec
+import udp_disconnect as udp
 from m0 import ZERO, attr
 from udp_disconnect import NAS, NAS_IDENTIFIER, PORT, SELECTORS
 
@@ -465,6 +466,105 @@ def crash_recovery(binary, root, ip):
     print(f"{ip}: RadSec daemon crash left the result unknown. Fresh inventory protected B.")
 
 
+def nas_accounting_change(binary, root, ip, status):
+    """Invalidate two accurate observations with one NAS-wide accounting event."""
+    assert ip in (lab.V4, lab.V6) and not m1.PIPE
+    assert status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF)
+    m1.build_peer(root)
+    lab.fixtures(root)
+    path = root / "test.db"
+    family = 6 if ip == lab.V6 else 4
+    inventory = Inventory()
+    with socket.socket(socket.AF_INET6 if family == 6 else socket.AF_INET,
+                       socket.SOCK_DGRAM) as sock:
+        sock.bind((ip, 0))
+        sock.settimeout(4)
+        with radsec.service(binary, root, [ip], "preferred", mixed=True), \
+                closing(sqlite3.connect(path)) as db, \
+                socket.create_connection((ip, radsec.PORT), timeout=5) as wire:
+            config = udp.control_config(root, sock)
+            m3.enroll(root, db)
+            nas = peer(wire, root)
+            with patch.object(lab, "KEY", WIRE_KEY):
+                a = m1.authenticate(root, db, ip, "TLS1.3", send_fn=nas.send)
+                b = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                    send_fn=nas.send)
+                inventory.grants = {HELD: a, SIBLING: b}
+                for session, grant in inventory.grants.items():
+                    account(nas, m2.START, session, grant, enforcement.SHARED)
+            datagrams = udp.Peer(sock, ip, inventory.grants)
+            m3.revoke(binary, path, expected=2)
+            committed = m3.snapshot(db)
+            old = dict(event(db, ip, a, 10), revoked=True)
+            sibling = event(db, ip, b, 20)
+
+            # Prove both paths can dispatch this exact claim before the event.
+            with udp.attempt(binary, config, HELD, a) as proc:
+                enforcement.send(proc, datagrams.observe(proc, HELD))
+                datagrams.reply(HELD, code=lab_disconnect.NAK)
+                enforcement.result(proc, "nak")
+            with operator(binary, config, HELD, a) as proc:
+                seen = inventory.observe(proc, HELD)
+                enforcement.send(proc, seen)
+                answer(nas, received_request(nas, inventory, HELD, seen), lab_disconnect.NAK)
+                expect_result(proc, "nak")
+
+            # Hold both responses until the signed, sessionless event commits.
+            with udp.attempt(binary, config, HELD, a) as direct, \
+                    operator(binary, config, HELD, a) as reverse:
+                local = datagrams.observe(direct, HELD)
+                pinned = inventory.observe(reverse, HELD)
+                if status == m2.ACCOUNTING_ON:
+                    transport = "udp"
+                    with m2.accounting(ip) as send:
+                        m2.acknowledge(send, m2.request(status, session=None))
+                else:
+                    transport = "radsec"
+                    with patch.object(lab, "KEY", WIRE_KEY):
+                        m2.acknowledge(nas.send, m2.request(status, session=None))
+                assert db.execute("""SELECT nas_id,family,transport,acct_status,session_token
+                                     FROM auth_traces ORDER BY id DESC LIMIT 1""").fetchone() == (
+                    NAS, family, transport, status, None)
+                enforcement.send(direct, local)
+                enforcement.send(reverse, pinned)
+                enforcement.result(direct, "ineligible")
+                expect_result(reverse, "ineligible")
+            datagrams.expect_no_datagram()
+            check_no_request(wire)
+            with patch.object(lab, "KEY", WIRE_KEY):
+                account(nas, m2.INTERIM, SIBLING, b)
+            assert datagrams.slots == inventory.grants == {HELD: a, SIBLING: b}
+            assert m3.snapshot(db) == committed
+            history(binary, db, sibling, old)
+            nas.close()
+
+        with radsec.service(binary, root, [ip], "preferred", mixed=True), \
+                closing(sqlite3.connect(path)) as db, m2.accounting(ip) as send:
+            assert m3.snapshot(db) == committed
+            for token, outcome in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
+                with udp.attempt(binary, config, HELD, a, token=token) as proc:
+                    enforcement.result(proc, outcome)
+                with operator(binary, config, HELD, a, token=token) as proc:
+                    expect_result(proc, outcome)
+            datagrams.expect_no_datagram()
+            m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+            fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+            inventory.grants[HELD] = datagrams.slots[HELD] = fresh
+            packet = m2.request(m2.START, fresh, session=HELD, addresses=enforcement.SHARED)
+            m2.fail_then_retry(db, send, packet, "INSERT ON session_addresses")
+            for late in (m2.STOP, m2.START, m2.INTERIM):
+                m2.acknowledge(send, m2.request(late, a, session=HELD, addresses=(m2.ROTATED,)))
+                m2.owners(db, (NAS, fresh), (NAS, b))
+            old["closed"] = True
+            current = diagnostics.event(db, fresh, NAS, family, 20, "TLS1.3")
+            history(binary, db, current, sibling, old)
+            assert diagnostics.audit(binary, db, m2.ROTATED) == []
+            assert m3.snapshot(db)[:4] == committed[:4]
+            datagrams.expect_no_datagram()
+    label = "Accounting-On" if status == m2.ACCOUNTING_ON else "Accounting-Off"
+    print(f"IPv{family} {label} over {transport} blocked both pending Disconnects. B retained both grants.")
+
+
 def exercise(binary, root, ip):
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
@@ -489,6 +589,9 @@ require_accounting_selectors = true
         return config
 
     with patch.object(radsec, "write_config", configured), patch.object(radsec, "PORT", RADSEC_PORT):
+        for status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF):
+            with tempfile.TemporaryDirectory() as directory:
+                nas_accounting_change(binary, Path(directory), ip, status)
         with tempfile.TemporaryDirectory() as directory:
             crash_recovery(binary, Path(directory), ip)
         for code in (lab_disconnect.ACK, lab_disconnect.NAK):
