@@ -177,6 +177,8 @@ To attempt immediate removal on a compatible NAS, configure the [UDP control end
 
 If the RadSec daemon stops during a request, record the pending result as `unknown`. A later command may report `unavailable` while the daemon is down. Before clearing a stale socket, confirm the old daemon has exited and the path still identifies its socket in the private directory. Leave an unexpected file or replacement socket untouched. After restart, discard the old observation. If the NAS shows B on the same session ID, stop even if accounting still shows A. See the [crash rehearsal](m3.md#interrupted-radsec-command).
 
+If a [Start or Stop lacks Class](m3.md#accounting-without-class-before-dispatch), check the NAS and session digest against the latest inventory. An open binding alone cannot authorize a Disconnect. During [recovery](m5.md#restore-after-a-report-without-class), compare the individual reports even when the trace counter and revocation queue match.
+
 If the same NAS reports `Accounting-On` or `Accounting-Off` after observation but before dispatch, discard the observation. Do not retry the old claim over another transport. Reconcile current NAS inventory with the grant and record accounting and endpoint traffic separately. See the [synthetic peer exercise](m3.md#nas-accounting-changes-before-dispatch).
 
 For [two NAS devices](m3.md#accounting-events-on-two-nas-devices) that advertise the same NAS-Identifier, check the registered source, opaque session ID and grant together. Verify the other NAS independently. A Disconnect-ACK does not close the accounting record. Check for a matching Stop and measure endpoint traffic on each family separately.

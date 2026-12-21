@@ -17,6 +17,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [在本地撤销单台设备的访问权限](docs/zh-CN/deployment.md#撤销单台设备的访问权限)。Radix 会拒绝该设备凭证书再次认证，重启后依然生效。NAS 上的现有会话可能仍然在线。
 - 使用回环 UDP 和 RadSec 合成对端[校验 Disconnect 应答](docs/m3.md#synthetic-disconnect-evidence)，覆盖会话号复用后的重复请求和对端移除会话后的进程崩溃。对照恢复后的审计记录与对端会话清单。在两种隔离单栈环境中用合成 NAS 验证 [UDP 会话复用](docs/m3.md#operator-restart-and-session-reuse)和 [RadSec 重启恢复](docs/m3.md#radsec-restart-and-session-reuse)。在两个 Linux 网络命名空间之间[验证系统 DNS 解析无回退](docs/ipv6.md#isolated-system-resolver)，确认解析故障会阻止控制台撤权。恢复后验证 A 的两张证书均被拒绝，通过审计接口追踪 B 复用会话号和地址后的归属。用 DNS 重连合成 RadSec 对端，确认结束其计费会话时 B 的 UDP 会话仍保持打开。
 - [模拟 RadSec 守护进程崩溃](docs/m3.md#interrupted-radsec-command)。反向 Disconnect 等待应答时进程退出，控制程序应报告结果未知。计费记录更新前，重新核对 NAS 会话，确认不会向 B 重发断开请求。
+- [验证缺少 Class 的计费事件](docs/m3.md#accounting-without-class-before-dispatch)，确认哪条会话不再允许发送断开请求，并在恢复后复查。
 - [验证 NAS 计费服务重启](docs/m3.md#nas-accounting-changes-before-dispatch)，确认 Accounting-On 和 Accounting-Off 都能阻止尚未发出的 UDP 与 RadSec 断开请求。
 - [验证两台 NAS 的会话隔离](docs/m3.md#accounting-events-on-two-nas-devices)。即使会话标识和地址相同，计费启停也应只阻止上报方的待发请求。
 - [验证 RadSec 超时前的会话号复用](docs/m3.md#radsec-session-reuse-before-timeout)。将迟到的 ACK 或 NAK 交给另一条待处理请求，重启服务后核对 B 的两条计费会话均保持打开。从已核验的副本恢复，第二个会话号也转给 B 后核对其三条绑定。

@@ -567,10 +567,63 @@ def crash_recovery(binary, root, ip):
     print(f"{ip}: RadSec daemon crash left the result unknown. Fresh inventory protected B.")
 
 
+def report_without_class(db, nas, ip, status, session=None):
+    """Record signed accounting without identifying a grant."""
+    previous, = db.execute("SELECT max(id) FROM auth_traces").fetchone()
+    if status in (m2.START, m2.ACCOUNTING_ON):
+        transport = "udp"
+        with m2.accounting(ip) as send:
+            m2.acknowledge(send, m2.request(status, session=session))
+    else:
+        transport = "radsec"
+        with patch.object(lab, "KEY", WIRE_KEY):
+            m2.acknowledge(nas.send, m2.request(status, session=session))
+    [(trace, source, family, kind, recorded, token)] = db.execute("""
+        SELECT id,nas_id,family,transport,acct_status,session_token FROM auth_traces
+        WHERE id>? AND decision='accounting_recorded'""", (previous,)).fetchall()
+    assert (source, family, kind, recorded) == (NAS, 6 if ip == lab.V6 else 4, transport, status)
+    if session is None:
+        assert token is None
+    else:
+        assert token == enforcement.session_token(NAS, session, lab.KEY)
+    return trace, transport
+
+
+def restore_session_report(root, trace, sibling_trace):
+    """A correct outbox and trace sequence cannot establish which session was reported."""
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    current, changed = root / "current.db", root / "misattributed.db"
+    with closing(sqlite3.connect((root / "test.db").as_uri() + "?mode=ro", uri=True)) as db:
+        expected = recovery.checkpoint(db)
+        recovery.backup(db, current)
+        recovery.backup(db, changed)
+        with closing(sqlite3.connect(changed)) as wrong:
+            with wrong:
+                assert wrong.execute("""UPDATE auth_traces SET session_token=(
+                    SELECT session_token FROM auth_traces WHERE id=?) WHERE id=?""",
+                    (sibling_trace, trace)).rowcount == 1
+            assert wrong.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not wrong.execute("PRAGMA foreign_key_check").fetchall()
+            assert recovery.bindings(wrong) == recovery.bindings(db)
+            assert recovery.trace_sequence(wrong) == recovery.trace_sequence(db)
+    for candidate in (root / "before-report.db", changed):
+        assert not recovery.restore(candidate, target, expected)
+        assert not list(restored.iterdir())
+    assert recovery.restore(current, target, expected)
+    for name in ("ca.pem", "server.pem", "server.key", "a.pem", "untrusted.pem", "mismatch.pem"):
+        shutil.copy(root / name, restored)
+    return restored, expected
+
+
 def nas_accounting_change(binary, root, ip, status):
-    """Invalidate two accurate observations with one NAS-wide accounting event."""
+    """Distinguish competing reports on one session from NAS-wide events."""
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
-    assert status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF)
+    labels = {m2.ACCOUNTING_ON: "Accounting-On", m2.ACCOUNTING_OFF: "Accounting-Off",
+              m2.START: "Start without Class", m2.STOP: "Stop without Class"}
+    scoped = status in (m2.START, m2.STOP)
+    assert status in labels
     m1.build_peer(root)
     lab.fixtures(root)
     path = root / "test.db"
@@ -599,6 +652,12 @@ def nas_accounting_change(binary, root, ip, status):
             old = dict(event(db, ip, a, 10), revoked=True)
             sibling = event(db, ip, b, 20)
 
+            if scoped:
+                # The same status on B's session must not suppress either command for A.
+                sibling_trace, _ = report_without_class(db, nas, ip, status, SIBLING)
+                assert m3.snapshot(db) == committed
+                recovery.backup(db, root / "before-report.db")
+
             # Prove both paths can dispatch this exact claim before the event.
             with udp.attempt(binary, config, HELD, a) as proc:
                 enforcement.send(proc, datagrams.observe(proc, HELD))
@@ -610,22 +669,12 @@ def nas_accounting_change(binary, root, ip, status):
                 answer(nas, received_request(nas, inventory, HELD, seen), lab_disconnect.NAK)
                 expect_result(proc, "nak")
 
-            # Hold both responses until the signed, sessionless event commits.
+            # Hold both observations until the competing report commits.
             with udp.attempt(binary, config, HELD, a) as direct, \
                     operator(binary, config, HELD, a) as reverse:
                 local = datagrams.observe(direct, HELD)
                 pinned = inventory.observe(reverse, HELD)
-                if status == m2.ACCOUNTING_ON:
-                    transport = "udp"
-                    with m2.accounting(ip) as send:
-                        m2.acknowledge(send, m2.request(status, session=None))
-                else:
-                    transport = "radsec"
-                    with patch.object(lab, "KEY", WIRE_KEY):
-                        m2.acknowledge(nas.send, m2.request(status, session=None))
-                assert db.execute("""SELECT nas_id,family,transport,acct_status,session_token
-                                     FROM auth_traces ORDER BY id DESC LIMIT 1""").fetchone() == (
-                    NAS, family, transport, status, None)
+                trace, transport = report_without_class(db, nas, ip, status, HELD if scoped else None)
                 enforcement.send(direct, local)
                 enforcement.send(reverse, pinned)
                 enforcement.result(direct, "ineligible")
@@ -639,8 +688,14 @@ def nas_accounting_change(binary, root, ip, status):
             history(binary, db, sibling, old)
             nas.close()
 
-        with radsec.service(binary, root, [ip], "preferred", mixed=True), \
-                closing(sqlite3.connect(path)) as db, m2.accounting(ip) as send:
+        startup = root
+        if scoped:
+            startup, expected = restore_session_report(root, trace, sibling_trace)
+        with radsec.service(binary, startup, [ip], "preferred", mixed=True), \
+                closing(sqlite3.connect(startup / "test.db")) as db, m2.accounting(ip) as send:
+            config = udp.control_config(startup, sock)
+            if scoped:
+                assert recovery.checkpoint(db) == expected
             assert m3.snapshot(db) == committed
             for token, outcome in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
                 with udp.attempt(binary, config, HELD, a, token=token) as proc:
@@ -660,9 +715,22 @@ def nas_accounting_change(binary, root, ip, status):
             current = diagnostics.event(db, fresh, NAS, family, 20, "TLS1.3")
             history(binary, db, current, sibling, old)
             assert diagnostics.audit(binary, db, m2.ROTATED) == []
+            if scoped:
+                test = management.Management(binary, startup, [ip])
+                test.private.extend((a, b, fresh))
+                redacted = [{k: v for k, v in row.items() if k != "nas_id"}
+                            for row in (current, sibling, old)]
+                with operations.session(test) as reader, operations.session(test, m3.ADMIN) as denied:
+                    for address in enforcement.SHARED:
+                        denied.search(address, denied=True)
+                        assert reader.search(address) == redacted
+                    assert reader.search(m2.ROTATED) == []
             assert m3.snapshot(db)[:4] == committed[:4]
             datagrams.expect_no_datagram()
-    label = "Accounting-On" if status == m2.ACCOUNTING_ON else "Accounting-Off"
+        if scoped:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as original:
+                assert recovery.checkpoint(original) == expected
+    label = labels[status]
     print(f"IPv{family} {label} over {transport} blocked both pending Disconnects. B retained both grants.")
 
 
@@ -690,7 +758,7 @@ require_accounting_selectors = true
         return config
 
     with patch.object(radsec, "write_config", configured), patch.object(radsec, "PORT", RADSEC_PORT):
-        for status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF):
+        for status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF, m2.START, m2.STOP):
             with tempfile.TemporaryDirectory() as directory:
                 nas_accounting_change(binary, Path(directory), ip, status)
         with tempfile.TemporaryDirectory() as directory:

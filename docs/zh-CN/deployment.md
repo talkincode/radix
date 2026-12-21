@@ -177,6 +177,8 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
 
+如果 [Start 或 Stop 缺少 Class](../m3.md#accounting-without-class-before-dispatch)，应对照最新清单核实 NAS 和会话摘要。仅凭尚未关闭的绑定无法确认可以发送断开请求。[恢复时](../m5.md#restore-after-a-report-without-class)，即使追踪计数器和撤权队列一致，也要逐条比对计费事件。
+
 如果同一 NAS 在采集观测后、发送控制请求前报告 `Accounting-On` 或 `Accounting-Off`，应丢弃原观测。不要切换到另一条控制路径重试旧请求。重新核对 NAS 会话清单和授权记录，分别记录计费状态与终端流量。参见[合成对端演练](../m3.md#nas-accounting-changes-before-dispatch)。
 
 若[两台 NAS](../m3.md#accounting-events-on-two-nas-devices) 上报相同的 NAS-Identifier，请同时核对已登记的来源、会话标识原始字节和授权记录。独立核验另一台 NAS。Disconnect-ACK 不会关闭计费记录。请核对匹配的 Stop，并分别测量两个地址族的终端流量。
