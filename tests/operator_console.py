@@ -393,12 +393,14 @@ def test_delegated_access(fixture, db, ip):
     _, operator_home = operator.request("/console/")
     assert 'href="/console/audit"' in operator_home and audit_marker in operator_home
     assert 'href="/console/diagnostics"' not in operator_home
+    assert "data-access-event" not in operator_home
     assert 'href="/console/operators"' not in operator_home
     operator_header = operator_home.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
     assert 'href="/console/account"' in operator_header
     _, audit = operator.request(filtered_audit)
     assert audit_marker in audit
     operator.request("/console/diagnostics", expect=403)
+    operator.request("/console/diagnostics?event=1", expect=403)
     operator.post("/console/diagnostics", address=m2.PREFIX, limit=20, expect=403)
     operator.request("/console/operators", expect=403)
     operator.post("/console/operators/create", username="forbidden-delegation", role="viewer",
@@ -535,6 +537,72 @@ def pagination_link(page, relation):
     return None
 
 
+def access_link(page, attribute, value=None):
+    for attributes in re.findall(r"<a\b([^>]+)>", page):
+        if attribute not in attributes:
+            continue
+        href = re.search(r'\bhref="([^"]+)"', attributes)
+        if href is not None:
+            url = unescape(href[1])
+            if value is None or parse_qs(urlsplit(url).query).get("event") == [str(value)]:
+                return url
+    raise AssertionError((attribute, value))
+
+
+def test_access_ticket(admin, viewer, db, trace_id):
+    device = m3.DEVICE
+    device_url = "/console/devices?" + urlencode({"device": device})
+    route = "/console/devices/profile"
+    profile = dict(device=device, name="Lobby kiosk", kind="Kiosk", version=0, back=device_url)
+    viewer.post(route, expect=403, **profile)
+    _, unnamed = admin.request(device_url)
+    assert "Lobby kiosk" not in unnamed
+    with console.injected_failure(db, "INSERT ON audit_logs", "WHEN NEW.action = 'device_profile_updated'"):
+        admin.post(route, expect=503, **profile)
+        assert db.execute("SELECT count(*) FROM device_profiles WHERE device_id=?", (device,)).fetchone() == (0,)
+    headers, _ = admin.post(route, **profile)
+    assert headers["Location"] == device_url
+    admin.post(route, expect=409, **dict(profile, name="Stale name"))
+    _, search = admin.request("/console/devices?" + urlencode({"q": "Kiosk"}))
+    assert "Lobby kiosk" in search and "Stale name" not in search
+
+    accepted_time, switch = db.execute(
+        "SELECT created_at,nas_id FROM auth_traces WHERE id=?", (trace_id,),
+    ).fetchone()
+    minute = datetime.fromtimestamp(accepted_time, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    with db:
+        denied = db.execute(
+            """INSERT INTO auth_traces (nas_id,family,identifier,decision,eap,framed_count,mode,created_at)
+               VALUES (?,4,12,'reject_revoked',1,0,'preferred',?)""", (switch, accepted_time),
+        ).lastrowid
+    headers, _ = admin.request("/", expect=303)
+    assert headers["Location"] == "/console/"
+    _, home = admin.request(headers["Location"])
+    home_record = access_link(home, "data-access-event", denied)
+    _, denied_detail = admin.request(home_record)
+    assert "revoked" in denied_detail.lower()
+    assert "data-access-device" not in denied_detail.split('data-access-filters', 1)[0]
+
+    filters = dict(range="custom", **{"from": minute}, to=minute, nas=switch)
+    query = "/console/diagnostics?" + urlencode(filters)
+    _, records = admin.request(query)
+    assert access_link(records, "data-access-event", denied)
+    accepted = access_link(records, "data-access-event", trace_id)
+    _, accepted_detail = admin.request(accepted)
+    _, named_device = admin.request(access_link(accepted_detail, "data-access-device"))
+    assert "Lobby kiosk" in named_device and "Kiosk" in named_device
+    assert "VLAN 10" in named_device
+    assert all(name not in parse_qs(urlsplit(accepted).query) for name in ("address", "ip"))
+
+    admin.request(query + "&event=9223372036854775807", expect=404)
+    admin.request("/console/diagnostics?range=custom&from=" + minute, expect=400)
+    _, empty = admin.request("/console/diagnostics?" + urlencode(dict(filters, nas="other-switch")))
+    assert "data-access-event" not in empty
+    # A malformed or missing record does not break the saved time and switch search.
+    _, retried = admin.request(query)
+    assert access_link(retried, "data-access-event", denied)
+
+
 def test_record_pagination(fixture, db, ip, trace_ids):
     admin = Client(fixture, ip)
     admin.login(OWNER, OWNER_RECOVERED)
@@ -619,9 +687,10 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     assert devices_next and "pagination-device-a" in first_list and "pagination-device-b" not in first_list
     assert parse_qs(urlsplit(devices_next).query)["page"] == ["2"]
     _, second_list = admin.request(devices_next)
-    detail = re.search(r'<a class="rx-code" href="([^"]+)">pagination-device-b</a>', second_list)
+    detail = next((unescape(href) for href in re.findall(r'\bhref="([^"]+)"', second_list)
+                   if parse_qs(urlsplit(unescape(href)).query).get("device") == ["pagination-device-b"]), None)
     assert detail and "pagination-device-a" not in second_list
-    _, device = admin.request(unescape(detail[1]))
+    _, device = admin.request(detail)
     assert "Device details" in device
     returned = console.back_link(device)
     assert urlsplit(returned).path == "/console/devices"
@@ -725,7 +794,7 @@ def exercise(fixture):
         headers, _ = viewer.login(VIEWER, VIEWER_INITIAL)
         assert headers["Location"] == "/console/account"
         _, blocked = viewer.request("/console/", expect=303)
-        assert "Admission decisions" not in blocked
+        assert "Recent access records" not in blocked
         _, error = viewer.post("/console/account/password", current_password=VIEWER_INITIAL,
                                password=VIEWER_CHANGED, password_confirm=VIEWER_RESET, expect=400)
         assert console.back_link(error) == "/console/account"
@@ -739,6 +808,7 @@ def exercise(fixture):
         viewer.post("/console/operators/create", expect=403,
                     **dict(fields, username="forbidden-user"))
         assert account(db, "forbidden-user") is None
+        test_access_ticket(admin, viewer, db, trace_ids[0])
 
         def rotate_access(expected, enabled, role="viewer"):
             return admin.post("/console/operators/access", expect=expected,

@@ -17,9 +17,10 @@ use crate::{
 use http::{Endpoint, Fields};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
-    AuditError, ConsoleAuditTimeRange, ConsoleError, ConsolePage, ConsoleSessionFilter,
-    EnrollmentError, OperatorAccess, OperatorAuth, OperatorCapability, OperatorLevel, Paged,
-    PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError, Store,
+    AuditError, ConsoleAccessFilter, ConsoleAuditTimeRange, ConsoleError, ConsolePage,
+    ConsoleSessionFilter, EnrollmentError, OperatorAccess, OperatorAuth, OperatorCapability,
+    OperatorLevel, Paged, PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError,
+    Store,
 };
 use rustls::pki_types::UnixTime;
 use sessions::{Identity, Peer, Proof, Sessions, hex, secret};
@@ -125,6 +126,13 @@ impl Page {
 
     fn require_change(self, access: OperatorAccess) -> Result<()> {
         let capability = match self {
+            Self::Devices => {
+                return if access.level() == OperatorLevel::Admin {
+                    Ok(())
+                } else {
+                    Err(Error::Forbidden)
+                };
+            }
             Self::Policies => OperatorCapability::ChangePolicy,
             Self::Credentials => OperatorCapability::IssueInvitation,
             Self::Enforcement => OperatorCapability::RevokeDevice,
@@ -233,6 +241,12 @@ impl From<PolicyError> for Error {
 type Result<T> = std::result::Result<T, Error>;
 
 enum Action {
+    DeviceProfile {
+        device: String,
+        version: i64,
+        name: String,
+        kind: String,
+    },
     Policy {
         device: String,
         expected_version: i64,
@@ -253,6 +267,7 @@ enum Action {
 impl Action {
     fn page(&self) -> Page {
         match self {
+            Self::DeviceProfile { .. } => Page::Devices,
             Self::Policy { .. } => Page::Policies,
             Self::Invite { .. } => Page::Credentials,
             Self::Revoke { .. } => Page::Enforcement,
@@ -261,6 +276,7 @@ impl Action {
 }
 
 enum Applied {
+    DeviceProfile(String),
     Policy(String, bool),
     Invite {
         device: String,
@@ -322,6 +338,15 @@ impl Job {
             return Err(Error::Forbidden);
         }
         match &self.action {
+            Action::DeviceProfile {
+                device,
+                version,
+                name,
+                kind,
+            } => {
+                db.update_device_profile_as(identity.auth(), device, *version, name, kind)?;
+                Ok(Applied::DeviceProfile(device.clone()))
+            }
             Action::Policy {
                 device,
                 expected_version,
@@ -537,6 +562,7 @@ impl Console {
             return Err(Error::Forbidden);
         }
         match request.endpoint {
+            Endpoint::Home => return Ok(Response::redirect(HOME)),
             Endpoint::Asset(asset) => {
                 let (mime, bytes) = ui::asset(asset);
                 return Ok(Response::asset(mime, bytes));
@@ -684,9 +710,17 @@ impl Console {
                 }
                 let mut query = Query::parse(page, &request.query)?;
                 let back = BackTarget::field(&request.query)?;
-                let view = self
+                let view = match self
                     .page(page, query.clone(), identity.clone(), &resources)
-                    .await?;
+                    .await
+                {
+                    Err(Error::Missing) if page == Page::Diagnostics && query.event.is_some() => {
+                        query.event = None;
+                        return Ok(Error::Missing
+                            .response_to(preferences, Some(&BackTarget { page, query })));
+                    }
+                    result => result?,
+                };
                 query.snapshot = view.snapshot.or(query.snapshot);
                 let pagination = query.pagination(page, view.has_next, back.as_ref());
                 let notice = self
@@ -790,18 +824,27 @@ impl Console {
                     ),
                 ))
             }
-            Endpoint::Apply(page) => {
+            Endpoint::Apply(_) | Endpoint::DeviceProfile => {
+                let page = match request.endpoint {
+                    Endpoint::Apply(page) => page,
+                    _ => Page::Devices,
+                };
                 page.require_change(identity.access)?;
-                if !form.only(&["csrf", "confirmation", "back"]) {
-                    return Err(Error::Invalid);
-                }
                 let back = BackTarget::change_source(page, &form)?;
-                let confirmation = form
-                    .get("confirmation")
-                    .and_then(|value| hex32(value.as_bytes()))
-                    .ok_or(Error::Invalid)?;
-                let Some(action) = self.sessions().consume(&proof, page, &confirmation) else {
-                    return Ok(Error::Conflict.response_to(preferences, back.as_ref()));
+                let action = if page == Page::Devices {
+                    device_profile_action(&form)?
+                } else {
+                    if !form.only(&["csrf", "confirmation", "back"]) {
+                        return Err(Error::Invalid);
+                    }
+                    let confirmation = form
+                        .get("confirmation")
+                        .and_then(|value| hex32(value.as_bytes()))
+                        .ok_or(Error::Invalid)?;
+                    let Some(action) = self.sessions().consume(&proof, page, &confirmation) else {
+                        return Ok(Error::Conflict.response_to(preferences, back.as_ref()));
+                    };
+                    action
                 };
                 let (reply, result) = oneshot::channel();
                 if resources
@@ -824,6 +867,13 @@ impl Console {
                     .and_then(|result| result);
                 match applied {
                     Err(error) => Ok(error.response_to(preferences, back.as_ref())),
+                    Ok(Applied::DeviceProfile(device)) => Ok(self.redirect_after_change(
+                        &proof,
+                        page,
+                        device,
+                        "Device name and type saved.",
+                        back,
+                    )),
                     Ok(Applied::Policy(device, rollback)) => {
                         let message = if rollback {
                             "Earlier VLAN restored as a new revision. Existing sessions may retain earlier settings."
@@ -967,9 +1017,20 @@ impl Console {
             let device = query.device.as_deref();
             let window = query.window();
             Ok(match page {
-                Page::Overview => PageView::plain(PageData::Overview(
-                    db.console_overview(identity.auth(), window.limit)?,
-                )),
+                Page::Overview => {
+                    let overview = db.console_overview(identity.auth(), window.limit)?;
+                    let summary = identity
+                        .access
+                        .allows(OperatorCapability::Diagnostics)
+                        .then(|| {
+                            db.console_access_summary(
+                                identity.auth(),
+                                Query::default().access_filter(),
+                            )
+                        })
+                        .transpose()?;
+                    PageView::plain(PageData::Overview { overview, summary })
+                }
                 Page::Devices => {
                     let rows =
                         db.console_devices_page(identity.auth(), query.q.as_deref(), None, window)?;
@@ -982,7 +1043,16 @@ impl Console {
                     } else {
                         None
                     };
-                    PageView::paged(rows, |rows| PageData::Devices { rows, selected })
+                    let access = device
+                        .filter(|_| identity.access.allows(OperatorCapability::Diagnostics))
+                        .map(|id| db.console_device_access(identity.auth(), id))
+                        .transpose()?
+                        .map(Box::new);
+                    PageView::paged(rows, |rows| PageData::Devices {
+                        rows,
+                        selected,
+                        access,
+                    })
                 }
                 Page::Sessions => {
                     let rows = db.console_sessions_page(
@@ -1052,10 +1122,25 @@ impl Console {
                         },
                     )
                 }
-                Page::Diagnostics => PageView::plain(PageData::Diagnostics {
-                    address: String::new(),
-                    results: None,
-                }),
+                Page::Diagnostics => {
+                    let filter = query.access_filter();
+                    let (rows, summary) =
+                        db.console_access_records(identity.auth(), filter, window)?;
+                    let selected = query
+                        .event
+                        .map(|id| {
+                            db.console_access_event(identity.auth(), id)?
+                                .ok_or(Error::Missing)
+                        })
+                        .transpose()?;
+                    let switches = db.console_access_switches(identity.auth())?;
+                    PageView::paged(rows, |rows| PageData::AccessRecords {
+                        rows,
+                        selected,
+                        switches,
+                        summary,
+                    })
+                }
                 Page::Audit => {
                     let (rows, snapshot) = db.console_audit_page_in_range(
                         identity.auth(),
@@ -1241,6 +1326,24 @@ fn review_policy(
     ))
 }
 
+fn device_profile_action(form: &Fields) -> Result<Action> {
+    if !form.only(&["csrf", "device", "version", "name", "kind", "back"]) {
+        return Err(Error::Invalid);
+    }
+    let device = field_id(form.get("device"))?.ok_or(Error::Invalid)?;
+    let version = form
+        .get("version")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|version| *version >= 0)
+        .ok_or(Error::Invalid)?;
+    Ok(Action::DeviceProfile {
+        device: device.to_owned(),
+        version,
+        name: form.get("name").ok_or(Error::Invalid)?.to_owned(),
+        kind: form.get("kind").ok_or(Error::Invalid)?.to_owned(),
+    })
+}
+
 struct BackTarget {
     page: Page,
     query: Query,
@@ -1320,6 +1423,9 @@ struct Query {
     open: Option<String>,
     transport: Option<String>,
     action: Option<String>,
+    range: Option<String>,
+    status: Option<String>,
+    event: Option<i64>,
     audit_from: Option<AuditMinute>,
     audit_to: Option<AuditMinute>,
     limit: Option<u16>,
@@ -1350,6 +1456,9 @@ impl Query {
             Page::Audit => &[
                 "action", "q", "from", "to", "limit", "page", "snapshot", "back",
             ],
+            Page::Diagnostics => &[
+                "range", "from", "to", "nas", "status", "event", "limit", "page", "back",
+            ],
             Page::Operators => &["limit", "page", "back"],
             _ => &["back"],
         }) {
@@ -1374,19 +1483,49 @@ impl Query {
         }
         let audit_from = AuditMinute::field(fields, "from")?;
         let audit_to = AuditMinute::field(fields, "to")?;
-        if let (Some(from), Some(to)) = (&audit_from, &audit_to)
-            && from.unix_seconds > to.unix_seconds
+        let range = field_id(fields.get("range"))?;
+        let status = field_id(fields.get("status"))?;
+        if range.is_some_and(|value| !matches!(value, "15m" | "1h" | "24h" | "custom"))
+            || status.is_some_and(|value| value != "denied")
+        {
+            return Err(Error::Invalid);
+        }
+        let custom = range == Some("custom")
+            || (range.is_none()
+                && page == Page::Diagnostics
+                && (audit_from.is_some() || audit_to.is_some()));
+        if (custom && (audit_from.is_none() || audit_to.is_none()))
+            || ((page == Page::Audit || custom)
+                && matches!((&audit_from, &audit_to), (Some(from), Some(to)) if from.unix_seconds > to.unix_seconds))
         {
             return Err(Error::AuditTime);
         }
+        let event = fields
+            .get("event")
+            .map(|value| {
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or(Error::Invalid)
+            })
+            .transpose()?;
         Ok(Self {
             device: field_id(fields.get("device"))?.map(str::to_owned),
             session,
-            nas: field_id(fields.get("nas"))?.map(str::to_owned),
+            nas: field_id(if page == Page::Diagnostics {
+                fields.get("nas").map(str::trim)
+            } else {
+                fields.get("nas")
+            })?
+            .map(str::to_owned),
             q: field_id(fields.get("q"))?.map(str::to_owned),
             open: open.map(str::to_owned),
             transport: transport.map(str::to_owned),
             action: field_id(fields.get("action"))?.map(str::to_owned),
+            range: range.map(str::to_owned),
+            status: status.map(str::to_owned),
+            event,
             audit_from,
             audit_to,
             limit: fields
@@ -1416,6 +1555,9 @@ impl Query {
             open: self.open.as_deref(),
             transport: self.transport.as_deref(),
             action: self.action.as_deref(),
+            range: self.range.as_deref(),
+            status: self.status.as_deref(),
+            event: self.event,
             from: self.audit_from.as_ref().map(|minute| minute.input.as_str()),
             to: self.audit_to.as_ref().map(|minute| minute.input.as_str()),
             limit: self.limit,
@@ -1432,6 +1574,33 @@ impl Query {
                 .audit_to
                 .as_ref()
                 .map(|minute| minute.unix_seconds + 60),
+        }
+    }
+
+    fn access_filter(&self) -> ConsoleAccessFilter<'_> {
+        let (from, before) = match (
+            self.range.as_deref(),
+            self.audit_from.as_ref(),
+            self.audit_to.as_ref(),
+        ) {
+            (Some("custom") | None, Some(from), Some(to)) => {
+                (from.unix_seconds, to.unix_seconds + 60)
+            }
+            (range, _, _) => {
+                let now = i64::try_from(UnixTime::now().as_secs()).unwrap_or(i64::MAX - 1);
+                let seconds = match range {
+                    Some("15m") => 900,
+                    Some("24h") => 86_400,
+                    _ => 3_600,
+                };
+                (now.saturating_sub(seconds).max(0), now + 1)
+            }
+        };
+        ConsoleAccessFilter {
+            from,
+            before,
+            nas: self.nas.as_deref(),
+            denied: self.status.as_deref() == Some("denied"),
         }
     }
 

@@ -8,11 +8,11 @@ pub(super) fn chinese(message: &str) -> &str {
         "Overview" => "概览",
         "Devices" => "设备",
         "Sessions" => "会话",
-        "Network" => "网络",
-        "Credentials" => "凭据",
+        "Network" => "交换机与接入点",
+        "Credentials" => "证书与登记",
         "Policies" => "策略",
-        "Enforcement" => "执行",
-        "Diagnostics" => "诊断",
+        "Enforcement" => "撤销与断网",
+        "Diagnostics" => "接入诊断",
         "Audit" => "审计",
         "System" => "系统",
         "Operators" => "操作员",
@@ -47,11 +47,11 @@ pub(super) fn chinese(message: &str) -> &str {
         "Return to overview" => "回到概览",
         "That operator token could not sign in." => "无法使用该操作员令牌登录。",
         "Access overview" => "接入概览",
-        "Admission decisions, session accounting, and local enforcement evidence." => {
-            "查看准入结果、会话计费和本地撤销的验证证据。"
+        "See recent access activity and investigate connection problems." => {
+            "查看近期接入情况，排查设备连不上网的问题。"
         }
-        "Find provisioned devices and inspect credentials and assigned access." => {
-            "查找已登记的设备，查看其凭据和接入权限。"
+        "Find devices and check their last sign-in, certificates and assigned network." => {
+            "查找设备，核对最近认证、设备证书和分配的网络。"
         }
         "Inspect accounting bindings and observations for individual grants." => {
             "按准入记录查看计费绑定和网络观测。"
@@ -65,12 +65,16 @@ pub(super) fn chinese(message: &str) -> &str {
         "Inspect VLAN policy and revision history for an exact device." => {
             "按精确设备标识查看 VLAN 策略和修订历史。"
         }
-        "Review local revocations and the evidence still needed to confirm live enforcement." => {
-            "查看本地撤销及确认实时执行仍需的证据。"
+        "Review revocations and check whether the affected sessions were disconnected." => {
+            "查看撤销记录，核对受影响的会话是否已经断开。"
         }
         "Access diagnostics" => "接入诊断",
-        "Search redacted historical grants by observed IPv4, IPv6 or CIDR." => {
-            "通过已观测的 IPv4、IPv6 或 CIDR 查询脱敏后的历史准入记录。"
+        "Find network access attempts by time and switch, even when the device has no IP address." => {
+            "知道出问题的时间和交换机就能查，设备没有 IP 也可以。"
+        }
+        "Address history" => "IP 地址历史",
+        "Find historical access records associated with an observed IP address or network." => {
+            "按已记录的 IP 地址或网段查找历史接入记录。"
         }
         "Recorded operator actions and their outcomes." => "查看已记录的操作员行为及结果。",
         "Loaded listeners, TLS policy and host recovery." => {
@@ -86,18 +90,18 @@ pub(super) fn chinese(message: &str) -> &str {
         "Device" => "设备",
         "Status" => "状态",
         "Configured VLAN" => "配置的 VLAN",
-        "Open bindings" => "开放绑定",
+        "Open bindings" => "未结束的会话记录",
         "No devices match this filter." => "没有匹配此筛选条件的设备。",
         "Device inventory" => "设备清单",
         "Owner disabled" => "所有者已停用",
-        "Awaiting credentials" => "等待凭据",
+        "Awaiting credentials" => "等待签发证书",
         "Active" => "有效",
         "Disabled" => "已停用",
         "Unavailable" => "不可用",
         "Configured policy record" => "当前策略记录",
         "Certificate records" => "证书记录",
         "Revoked certificates" => "已撤销证书",
-        "Open accounting bindings" => "开放计费绑定",
+        "Open accounting bindings" => "未结束的会话记录",
         "View sessions" => "查看会话",
         "View policy" => "查看策略",
         "View credentials" => "查看凭据",
@@ -135,7 +139,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Expiry (UTC)" => "到期时间（UTC）",
         "This binding has no recorded address observations." => "此绑定没有地址观测记录。",
         "Additional address observations exist for this binding." => "此绑定还有更多地址观测记录。",
-        "View enforcement evidence" => "查看执行证据",
+        "View enforcement evidence" => "查看撤销与断网记录",
         "Session details" => "会话详情",
         "An accounting binding records the grant and observations reported by the NAS." => {
             "计费绑定记录准入授权以及 NAS 上报的观测信息。"
@@ -172,13 +176,30 @@ pub(super) fn chinese(message: &str) -> &str {
         "Denied" => "已拒绝",
         "No admission decisions have been recorded." => "没有准入决策记录。",
         "Search access traces" => "查询接入追踪记录",
-        "Admission decisions" => "准入决策",
+        "Admission decisions" | "Recent access records" => "近期接入记录",
+        "Access records" => "接入记录",
+        "Find a request" => "查找接入请求",
+        "Time range" => "时间范围",
+        "Last 15 minutes" => "最近 15 分钟",
+        "Last hour" => "最近 1 小时",
+        "Last 24 hours" => "最近 24 小时",
+        "Custom time range" => "自定义时间",
+        "Access result" => "接入结果",
+        "All results" => "全部结果",
+        "Only denied" => "仅看拒绝",
+        "Time" => "时间",
+        "Switch or access point" => "交换机或接入点",
+        "Session record" => "会话记录",
+        "Record number" => "记录编号",
+        "Decision code" => "结果代码",
+        "Device profile updated" => "已更新设备资料",
+        "Device name and type saved." => "已保存设备名称和类型。",
         "Queued certificate revocations" => "待执行证书撤销",
         "NAS session removal" => "NAS 会话清除",
         "IPv4 endpoint traffic" => "IPv4 端点流量",
         "IPv6 endpoint traffic" => "IPv6 端点流量",
-        "Review enforcement evidence" => "核对执行证据",
-        "Enforcement evidence" => "执行证据",
+        "Review enforcement evidence" => "核对断网状态",
+        "Enforcement evidence" => "撤销与断网记录",
         "Recorded revocation and live enforcement are checked separately." => {
             "分别核对已记录的撤销和实时执行结果。"
         }
@@ -317,7 +338,7 @@ pub(super) fn chinese(message: &str) -> &str {
             "回滚会将恢复的 VLAN 记录为新的修订。"
         }
         "Local device status" => "本地设备状态",
-        "Show evidence" => "显示证据",
+        "Show evidence" => "查看记录",
         "Reason" => "原因",
         "Lost" => "遗失",
         "Compromised" => "已泄露",
@@ -328,13 +349,13 @@ pub(super) fn chinese(message: &str) -> &str {
         "Revocation durably denies new authentication for the exact device." => {
             "撤销会持续拒绝该设备的新认证。"
         }
-        "Evidence" => "证据",
+        "Evidence" => "检查项",
         "Disconnect reply" => "断连响应",
         "No verified reply in this console" => "管理台中没有已验证的响应",
         "Requires independent NAS observation" => "需要独立观测 NAS",
         "Requires independent IPv4 probes" => "需要独立的 IPv4 探测",
         "Requires independent IPv6 probes" => "需要独立的 IPv6 探测",
-        "Live enforcement evidence" => "实时执行证据",
+        "Live enforcement evidence" => "断网核对记录",
         "Use the trusted NAS management path and endpoint probes to verify the outcome." => {
             "通过可信 NAS 管理路径和端点探测验证结果。"
         }
@@ -545,7 +566,7 @@ pub(super) fn chinese(message: &str) -> &str {
             "原 VLAN 已恢复并记录为新的修订。现有会话可能保留原设置。"
         }
         "Revocation committed. Check independent NAS and endpoint evidence below." => {
-            "撤销已提交。请在下方核对独立的 NAS 和端点证据。"
+            "已提交撤销。请在下方核对交换机上的会话和设备流量。"
         }
         "This device was already revoked." => "此设备已被撤销。",
         "Password requirements" => "密码要求",
@@ -560,6 +581,31 @@ pub(super) fn chinese(message: &str) -> &str {
         }
         "Browser console HTTPS" => "浏览器管理台 HTTPS",
         "Managed operator accounts" => "受管理的操作员账户",
+        "Device name" => "设备名称",
+        "Device type" => "设备类型",
+        "Device name, type or ID" => "按名称、类型或设备编号查找",
+        "Unnamed device" => "未命名设备",
+        "Type not set" => "未填写类型",
+        "Registered" => "已登记",
+        "Certificates" => "证书数量",
+        "View certificates" => "查看证书",
+        "Revocation and access status" => "查看撤销记录和断网状态",
+        "Technical details and related pages" => "技术信息与关联页面",
+        "Access history" => "接入记录",
+        "Last confirmed admission" => "最近一次允许接入",
+        "Last granted VLAN" => "最近一次获授 VLAN",
+        "Latest recorded session" => "最近一次会话记录",
+        "No confirmed admission has been recorded." => "暂无已确认的接入记录。",
+        "No session start has been recorded." => "暂无会话开始记录。",
+        "Open access record" => "查看接入记录",
+        "Open session record" => "查看会话记录",
+        "Session end recorded" => "已收到会话结束记录",
+        "Session start recorded; end not recorded" => "已收到会话开始记录，暂无结束记录",
+        "Admitted" => "允许接入",
+        "Edit device name and type" => "编辑设备名称和类型",
+        "Save device details" => "保存设备资料",
+        "e.g. Reception laptop" => "例如前台笔记本",
+        "e.g. Laptop, printer, desk phone" => "例如笔记本、打印机、座机",
         other => other,
     }
 }

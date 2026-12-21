@@ -40,11 +40,13 @@ pub(super) enum Asset {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Endpoint {
     Page(Page),
+    Home,
     Login,
     Logout,
     Diagnostics,
     Review(Page),
     Apply(Page),
+    DeviceProfile,
     Asset(Asset),
     Preferences,
     Operator(OperatorRoute),
@@ -195,7 +197,8 @@ pub(crate) fn valid_origin(origin: &str) -> bool {
 
 pub(crate) fn is_console(raw: &[u8]) -> bool {
     raw.split(|byte| *byte == b' ').nth(1).is_some_and(|path| {
-        path == b"/console"
+        path == b"/"
+            || path == b"/console"
             || path.starts_with(b"/console/")
             || path == b"/favicon.ico"
             || path == b"/apple-touch-icon.png"
@@ -226,6 +229,7 @@ impl Request {
                 "/console/login" => Endpoint::Login,
                 "/console/logout" => Endpoint::Logout,
                 "/console/diagnostics" => Endpoint::Diagnostics,
+                "/console/devices/profile" => Endpoint::DeviceProfile,
                 "/console/policies/review" => Endpoint::Review(Page::Policies),
                 "/console/credentials/review" => Endpoint::Review(Page::Credentials),
                 "/console/enforcement/review" => Endpoint::Review(Page::Enforcement),
@@ -251,6 +255,7 @@ impl Request {
             }
         } else {
             match path {
+                "/" => Endpoint::Home,
                 "/console/login" => Endpoint::Login,
                 "/console/assets/console.css" => Endpoint::Asset(Asset::Styles),
                 "/console/assets/console.js" => Endpoint::Asset(Asset::Script),

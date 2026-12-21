@@ -1,54 +1,51 @@
 use super::*;
+use radix_store::{ConsoleDeviceAccess, OperatorLevel};
 
 pub(super) fn devices(
     rows: &[ConsoleDevice],
     selected: Option<&ConsoleDevice>,
+    access: Option<&ConsoleDeviceAccess>,
     context: &Context<'_>,
 ) -> String {
+    if let Some(device) = selected {
+        return device_details(device, access, context);
+    }
     let locale = context.preferences.locale;
     let filter = search_form(
         locale,
         Page::Devices,
-        "Device ID",
+        "Device name, type or ID",
         context.filters.q.unwrap_or(""),
         &context.limit_field(),
     );
-    let details = selected
-        .map(|device| device_details(device, context))
-        .unwrap_or_default();
     let records = table(
         locale,
-        &[
-            "Device",
-            "Status",
-            "Configured VLAN",
-            "Credentials",
-            "Open bindings",
-        ],
+        &["Device", "Device type", "Registration", "Configured VLAN"],
         rows.iter().map(|device| {
             let href = context.drill_to(Page::Devices, Page::Devices, ("device", &device.id));
+            let name = link(&href, device_name(device, locale), "");
             vec![
-                link(&href, &device.id, "rx-code"),
+                if device.display_name.is_some() {
+                    name
+                } else {
+                    format!(
+                        "{name}<br><span class=\"rx-muted\">{}</span>",
+                        escape(&device.id)
+                    )
+                },
+                escape(device_type(device, locale)),
                 device_status(device, locale),
-                device
-                    .vlan
-                    .map_or_else(|| "—".into(), |vlan| vlan.to_string()),
-                device.credential_count.to_string(),
-                device.open_bindings.to_string(),
+                vlan(device.vlan),
             ]
         }),
         "No devices match this filter.",
     );
-    let list = panel(
+    panel(
         locale,
         "Device inventory",
-        &match locale {
-            Locale::En => format!("Showing up to {} matching devices.", context.result_limit()),
-            Locale::Zh => format!("最多显示 {} 台匹配的设备。", context.result_limit()),
-        },
+        "",
         &format!("{filter}{records}{}", context.pager()),
-    );
-    format!("{details}{list}")
+    )
 }
 
 fn device_status(device: &ConsoleDevice, locale: Locale) -> String {
@@ -59,35 +56,58 @@ fn device_status(device: &ConsoleDevice, locale: Locale) -> String {
     } else if device.credential_count == 0 {
         locale.badge("Awaiting credentials", Tone::Neutral)
     } else {
-        locale.badge("Active", Tone::Good)
+        locale.badge("Registered", Tone::Good)
     }
 }
 
-fn device_details(device: &ConsoleDevice, context: &Context<'_>) -> String {
+pub(super) fn device_name(device: &ConsoleDevice, locale: Locale) -> &str {
+    device
+        .display_name
+        .as_deref()
+        .unwrap_or_else(|| locale.text("Unnamed device"))
+}
+
+pub(super) fn device_type(device: &ConsoleDevice, locale: Locale) -> &str {
+    device
+        .device_type
+        .as_deref()
+        .unwrap_or_else(|| locale.text("Type not set"))
+}
+
+fn vlan(value: Option<u16>) -> String {
+    value.map_or_else(|| "—".into(), |vlan| format!("VLAN {vlan}"))
+}
+
+fn device_details(
+    device: &ConsoleDevice,
+    access: Option<&ConsoleDeviceAccess>,
+    context: &Context<'_>,
+) -> String {
     let locale = context.preferences.locale;
-    let policy = device.vlan.zip(device.policy_version).map_or_else(
-        || locale.text("Unavailable").to_owned(),
-        |(vlan, revision)| format!("VLAN {vlan} · {} {revision}", locale.text("Revision")),
-    );
+    let detail = locale.text("Device details");
     let records = facts(
         locale,
         &[
-            ("Device ID", code(&device.id)),
-            ("Status", device_status(device, locale)),
-            ("Configured policy record", policy),
-            ("Certificate records", device.credential_count.to_string()),
+            ("Registration", device_status(device, locale)),
+            ("Configured VLAN", vlan(device.vlan)),
+            ("Certificates", device.credential_count.to_string()),
             (
                 "Revoked certificates",
                 device.revoked_credentials.to_string(),
             ),
-            ("Open accounting bindings", device.open_bindings.to_string()),
         ],
     );
-    let actions = [
+    let access_records = access.map_or_else(String::new, |access| device_access(access, context));
+    let profile = if context.actor.access.level() == OperatorLevel::Admin {
+        profile_form(device, context)
+    } else {
+        String::new()
+    };
+    let technical_actions = [
         (Page::Sessions, "View sessions"),
         (Page::Policies, "View policy"),
-        (Page::Credentials, "View credentials"),
-        (Page::Enforcement, "View enforcement"),
+        (Page::Credentials, "View certificates"),
+        (Page::Enforcement, "Revocation and access status"),
     ]
     .into_iter()
     .map(|(page, label)| {
@@ -98,13 +118,115 @@ fn device_details(device: &ConsoleDevice, context: &Context<'_>) -> String {
         )
     })
     .collect::<String>();
-    panel(
+    let technical_fields = facts(
         locale,
-        "Device details",
-        "Policy and certificate records describe this exact device.",
-        &format!(
-            "<div class=\"rx-stack\">{records}<div class=\"rx-actions\">{actions}</div></div>"
-        ),
+        &[
+            ("Device ID", code(&device.id)),
+            (
+                "Policy revision",
+                device
+                    .policy_version
+                    .map_or_else(|| "—".into(), |revision| revision.to_string()),
+            ),
+        ],
+    );
+    format!(
+        r#"<section class="rx-panel rx-stack" aria-label="{detail}">{records}</section>
+        {access_records}{profile}
+        <details class="rx-panel"><summary>{technical}</summary><div class="rx-stack">
+        {technical_fields}<div class="rx-actions">{technical_actions}</div></div></details>"#,
+        technical = locale.text("Technical details and related pages"),
+    )
+}
+
+fn device_access(access: &ConsoleDeviceAccess, context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
+    let latest = access.latest.as_ref().map_or_else(
+        || {
+            locale
+                .text("No confirmed admission has been recorded.")
+                .into()
+        },
+        |event| {
+            let href = context.drill_to(
+                Page::Devices,
+                Page::Diagnostics,
+                ("event", &event.trace_id.to_string()),
+            );
+            format!(
+                "{} · {}<br>{}",
+                record_time(event.created_at, locale),
+                escape(&event.nas_id),
+                link(&href, locale.text("Open access record"), ""),
+            )
+        },
+    );
+    let session = access.latest_session.as_ref().map_or_else(
+        || locale.text("No session start has been recorded.").into(),
+        |event| {
+            let state = match event.session.as_ref().and_then(|session| session.closed_at) {
+                Some(time) => format!(
+                    "{} · {}",
+                    locale.text("Session end recorded"),
+                    record_time(time, locale)
+                ),
+                None => locale
+                    .text("Session start recorded; end not recorded")
+                    .into(),
+            };
+            let href = context.drill_to(
+                Page::Devices,
+                Page::Sessions,
+                ("session", &event.trace_id.to_string()),
+            );
+            format!(
+                "{state}<br>{} · {} · {}<br>{}",
+                locale.text("Admitted"),
+                record_time(event.created_at, locale),
+                vlan(event.granted_vlan),
+                link(&href, locale.text("Open session record"), ""),
+            )
+        },
+    );
+    let records = facts(
+        locale,
+        &[
+            ("Last confirmed admission", latest),
+            (
+                "Last granted VLAN",
+                vlan(access.latest.as_ref().and_then(|event| event.granted_vlan)),
+            ),
+            ("Latest recorded session", session),
+        ],
+    );
+    panel(locale, "Access history", "", &records)
+}
+
+fn profile_form(device: &ConsoleDevice, context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
+    let csrf = context.csrf();
+    let identity = hidden("device", &device.id);
+    let version = hidden("version", &device.profile_version.to_string());
+    let back = hidden(
+        "back",
+        &context
+            .filters
+            .href(Page::Devices, &[("device", &device.id)]),
+    );
+    format!(
+        r#"<details class="rx-panel"><summary>{edit}</summary>
+        <form class="rx-stack" method="post" action="/console/devices/profile">{csrf}{identity}{version}{back}
+        <div class="rx-actions"><label class="rx-field"><span>{name}</span><input class="rx-input" name="name" value="{current_name}" maxlength="80" placeholder="{example_name}"></label>
+        <label class="rx-field"><span>{kind}</span><input class="rx-input" name="kind" value="{current_kind}" maxlength="40" placeholder="{example_kind}"></label>
+        <button class="rx-button rx-primary" type="submit">{save}</button></div></form></details>"#,
+        edit = locale.text("Edit device name and type"),
+        name = locale.text("Device name"),
+        current_name = escape(device.display_name.as_deref().unwrap_or("")),
+        example_name = locale.text("e.g. Reception laptop"),
+        kind = locale.text("Device type"),
+        current_kind = escape(device.device_type.as_deref().unwrap_or("")),
+        example_kind = locale.text("e.g. Laptop, printer, desk phone"),
+        save = locale.text("Save device details"),
     )
 }
 

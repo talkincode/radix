@@ -8,6 +8,11 @@ mod tls_approval;
 pub use tls_approval::{TlsApproval, TlsApprovalError};
 mod diagnostics;
 pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
+mod access;
+pub use access::{
+    ConsoleAccessEvent, ConsoleAccessFilter, ConsoleAccessSession, ConsoleAccessSummary,
+    ConsoleDeviceAccess,
+};
 mod console;
 pub use console::{
     ConsoleAddress, ConsoleAudit, ConsoleAuditTimeRange, ConsoleCertificate, ConsoleDecision,
@@ -44,7 +49,8 @@ const MIGRATION_007: &str = include_str!("../migrations/007_policy_history.sql")
 const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
 const MIGRATION_009: &str = include_str!("../migrations/009_browser_operators.sql");
 const MIGRATION_010: &str = include_str!("../migrations/010_operator_access.sql");
-const SCHEMA_VERSION: i64 = 10;
+const MIGRATION_011: &str = include_str!("../migrations/011_device_profiles.sql");
+const SCHEMA_VERSION: i64 = 11;
 
 pub struct Store(Connection);
 
@@ -194,6 +200,10 @@ fn migrate_v9(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_010)
 }
 
+fn migrate_v10(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_011)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -238,8 +248,8 @@ impl Store {
         )
     }
 
-    /// Start the TLS-managed service on an existing database. A v8 or v9 database
-    /// can receive the additive operator migrations only after validating the
+    /// Start the TLS-managed service on an existing database. A supported older
+    /// database can receive the additive migrations only after validating the
     /// approved digest under the same write lock as the schema change.
     /// The service must still recheck the current approval before publishing.
     pub fn open_for_tls_service(path: &Path, expected_digest: &[u8; 32]) -> Result<Self> {
@@ -249,7 +259,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA recursive_triggers=ON;",
         )?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if matches!(schema, 8 | 9) {
+        if (8..SCHEMA_VERSION).contains(&schema) {
             let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             if journal != "wal" {
                 return Err(rusqlite::Error::InvalidQuery);
@@ -261,14 +271,17 @@ impl Store {
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            match current_schema {
-                8 => {
-                    tx.execute_batch(MIGRATION_009)?;
-                    tx.execute_batch(MIGRATION_010)?;
-                }
-                9 => tx.execute_batch(MIGRATION_010)?,
-                SCHEMA_VERSION => {}
-                _ => return Err(rusqlite::Error::InvalidQuery),
+            if !(8..=SCHEMA_VERSION).contains(&current_schema) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if current_schema == 8 {
+                tx.execute_batch(MIGRATION_009)?;
+            }
+            if current_schema <= 9 {
+                tx.execute_batch(MIGRATION_010)?;
+            }
+            if current_schema <= 10 {
+                tx.execute_batch(MIGRATION_011)?;
             }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
@@ -328,6 +341,9 @@ impl Store {
         if version < 10 {
             migrate_v9(&mut db)?;
         }
+        if version < 11 {
+            migrate_v10(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -353,6 +369,7 @@ impl Store {
         db.prepare(
             "SELECT id,operator_id,label,material,created_at FROM operator_passkeys LIMIT 0",
         )?;
+        db.prepare("SELECT device_id,display_name,device_type,profile_version FROM device_profiles LIMIT 0")?;
         Ok(Self(db))
     }
 

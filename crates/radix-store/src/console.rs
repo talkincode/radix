@@ -3,7 +3,7 @@ use crate::{
     OperatorAccess, OperatorAuth, OperatorCapability, PolicyError, PolicySnapshot, Store,
     operators::resolve_operator, policy::checked_policy,
 };
-use rusqlite::{Params, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Params, Row, Transaction, TransactionBehavior, params};
 use std::net::IpAddr;
 
 const MAX_ROWS: u16 = 100;
@@ -112,11 +112,16 @@ pub struct ConsoleDecision {
     pub decision: String,
     /// Present only when an accepted trace resolves to its owning grant.
     pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub device_type: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct ConsoleDevice {
     pub id: String,
+    pub display_name: Option<String>,
+    pub device_type: Option<String>,
+    pub profile_version: i64,
     pub active: bool,
     pub owner_active: bool,
     /// Configured value, including on disabled devices.
@@ -266,7 +271,7 @@ pub struct ConsoleAuditTimeRange {
     pub before: Option<i64>,
 }
 
-fn list<T>(
+pub(crate) fn list<T>(
     tx: &Transaction<'_>,
     sql: &str,
     params: impl Params,
@@ -284,7 +289,7 @@ fn check_limit(limit: u16) -> Result<(), ConsoleError> {
     }
 }
 
-fn check_text(value: Option<&str>) -> Result<(), ConsoleError> {
+pub(crate) fn check_text(value: Option<&str>) -> Result<(), ConsoleError> {
     if value.is_some_and(|text| text.is_empty() || text.chars().any(char::is_control)) {
         Err(ConsoleError::Invalid)
     } else {
@@ -298,6 +303,14 @@ fn ip(row: &Row<'_>, family: usize, address: usize) -> rusqlite::Result<IpAddr> 
         6 => Ok(IpAddr::from(row.get::<_, [u8; 16]>(address)?)),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
+}
+
+fn profile_field(value: &str, limit: usize) -> Result<Option<&str>, ConsoleError> {
+    let trimmed = value.trim();
+    if value.chars().any(char::is_control) || trimmed.chars().count() > limit {
+        return Err(ConsoleError::Invalid);
+    }
+    Ok((!trimmed.is_empty()).then_some(trimmed))
 }
 
 fn audit(
@@ -329,7 +342,7 @@ fn audit(
                     'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved',
                     'operator_bootstrapped','operator_recovered','operator_created','operator_access_changed',
                     'operator_password_reset','operator_password_changed','operator_passkey_added',
-                    'operator_passkey_removed','operator_signed_in')
+                    'operator_passkey_removed','operator_signed_in','device_profile_updated')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -359,7 +372,7 @@ fn audit(
 }
 
 impl Store {
-    fn console_read<'a, T>(
+    pub(crate) fn console_read<'a, T>(
         &self,
         auth: impl Into<OperatorAuth<'a>>,
         query: impl FnOnce(&Transaction<'_>, OperatorAccess) -> Result<T, ConsoleError>,
@@ -413,11 +426,13 @@ impl Store {
             )?;
             let decisions = list(
                 tx,
-                "SELECT t.id,t.created_at,t.nas_id,t.family,t.transport,t.decision,c.device_id
+                "SELECT t.id,t.created_at,t.nas_id,t.family,t.transport,t.decision,c.device_id,
+                        dp.display_name,dp.device_type
                  FROM auth_traces t
                  LEFT JOIN grants g ON g.trace_id=CAST(t.id AS TEXT) AND g.nas_id=t.nas_id
                      AND t.decision='accept'
                  LEFT JOIN certificates c ON c.id=g.cert_id
+                 LEFT JOIN device_profiles dp ON dp.device_id=c.device_id
                  WHERE t.decision='accept' OR t.decision GLOB 'reject_*'
                  ORDER BY t.id DESC LIMIT ?1",
                 [limit],
@@ -430,6 +445,8 @@ impl Store {
                         transport: row.get(4)?,
                         decision: row.get(5)?,
                         device_id: row.get(6)?,
+                        device_name: row.get(7)?,
+                        device_type: row.get(8)?,
                     })
                 },
             )?;
@@ -458,7 +475,7 @@ impl Store {
         })
     }
 
-    /// Search identifiers or fetch one case-sensitive device ID.
+    /// Search display names, device types or identifiers, or fetch one exact ID.
     pub fn console_devices<'a>(
         &self,
         auth: impl Into<OperatorAuth<'a>>,
@@ -490,11 +507,16 @@ impl Store {
                          ON r.cert_id=c.id WHERE c.device_id=d.id),
                       (SELECT count(*) FROM certificates c JOIN grants g ON g.cert_id=c.id
                          JOIN accounting_bindings b ON b.grant_id=g.id
-                         WHERE c.device_id=d.id AND b.closed_at IS NULL)
+                         WHERE c.device_id=d.id AND b.closed_at IS NULL),
+                      profile.display_name, profile.device_type, coalesce(profile.profile_version,0)
                  FROM devices d JOIN users u ON u.id=d.user_id
                  LEFT JOIN device_policies p ON p.device_id=d.id
-                 WHERE (?1 IS NULL OR instr(lower(d.id),lower(?1))>0) AND (?2 IS NULL OR d.id=?2)
-                 ORDER BY d.id LIMIT ?3 OFFSET ?4",
+                 LEFT JOIN device_profiles profile ON profile.device_id=d.id
+                 WHERE (?1 IS NULL OR instr(lower(d.id),lower(?1))>0
+                        OR instr(lower(profile.display_name),lower(?1))>0
+                        OR instr(lower(profile.device_type),lower(?1))>0)
+                   AND (?2 IS NULL OR d.id=?2)
+                 ORDER BY coalesce(profile.display_name,d.id) COLLATE NOCASE,d.id LIMIT ?3 OFFSET ?4",
                 params![query, exact, limit, offset],
                 |row| {
                     Ok(ConsoleDevice {
@@ -506,11 +528,68 @@ impl Store {
                         credential_count: row.get(5)?,
                         revoked_credentials: row.get(6)?,
                         open_bindings: row.get(7)?,
+                        display_name: row.get(8)?,
+                        device_type: row.get(9)?,
+                        profile_version: row.get(10)?,
                     })
                 },
             )?;
             Ok(window.finish(rows))
         })
+    }
+
+    /// Change presentation fields without changing device identity or access.
+    pub fn update_device_profile_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device: &str,
+        expected_version: i64,
+        name: &str,
+        kind: &str,
+    ) -> Result<(), ConsoleError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = crate::administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
+        check_text(Some(device))?;
+        if expected_version < 0 {
+            return Err(ConsoleError::Invalid);
+        }
+        let name = profile_field(name, 80)?;
+        let kind = profile_field(kind, 40)?;
+        let (current_name, current_kind, version): (Option<String>, Option<String>, i64) = tx
+            .query_row(
+                "SELECT p.display_name,p.device_type,coalesce(p.profile_version,0)
+                 FROM devices d LEFT JOIN device_profiles p ON p.device_id=d.id WHERE d.id=?1",
+                [device],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(ConsoleError::Conflict)?;
+        if version != expected_version {
+            return Err(ConsoleError::Conflict);
+        }
+        if current_name.as_deref() == name && current_kind.as_deref() == kind {
+            return Ok(());
+        }
+        let version = version.checked_add(1).ok_or(ConsoleError::Conflict)?;
+        let changed = tx.execute(
+            "INSERT INTO device_profiles(device_id,display_name,device_type,profile_version)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(device_id) DO UPDATE SET display_name=excluded.display_name,
+               device_type=excluded.device_type,profile_version=excluded.profile_version",
+            params![device, name, kind, version],
+        )?;
+        let audited = tx.execute(
+            "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+             VALUES (?1,'device_profile_updated',?2,?3,unixepoch())",
+            params![actor, device, format!("version={version}")],
+        )?;
+        if changed != 1 || audited != 1 {
+            return Err(ConsoleError::Storage);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// List verified accounting bindings with their grant-owned address observations.
@@ -982,6 +1061,9 @@ mod tests {
         )?;
         crate::migrate_v6(&mut db)?;
         crate::migrate_v7(&mut db)?;
+        crate::migrate_v8(&mut db)?;
+        crate::migrate_v9(&mut db)?;
+        crate::migrate_v10(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",
@@ -1007,6 +1089,221 @@ mod tests {
                  (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
         )?;
         Ok(Store(db))
+    }
+
+    #[test]
+    fn device_profile_changes_are_versioned_authorized_and_audited() {
+        let mut store = fixture().unwrap();
+        let admin = OperatorAuth::Token(&ADMIN);
+        let viewer = OperatorAuth::Token(&VIEWER);
+        let device = "lab-a";
+        let read = |store: &Store| {
+            store
+                .console_devices(viewer, None, Some(device), 1)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        assert_eq!(read(&store).profile_version, 0);
+        assert_eq!(read(&store).display_name, None);
+        assert_eq!(
+            store.update_device_profile_as(viewer, device, 0, "办公室电脑", "Laptop"),
+            Err(ConsoleError::Forbidden)
+        );
+        assert_eq!(
+            store.update_device_profile_as(admin, device, 0, "name\n", "Laptop"),
+            Err(ConsoleError::Invalid)
+        );
+        store
+            .0
+            .execute_batch(
+                "CREATE TRIGGER test_profile_audit_failure BEFORE INSERT ON audit_logs
+                 WHEN NEW.action='device_profile_updated'
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            store.update_device_profile_as(admin, device, 0, "办公室电脑", "Laptop"),
+            Err(ConsoleError::Storage)
+        );
+        assert_eq!(read(&store).profile_version, 0);
+        store
+            .0
+            .execute_batch("DROP TRIGGER test_profile_audit_failure")
+            .unwrap();
+        store
+            .update_device_profile_as(admin, device, 0, " 办公室电脑 ", "Laptop")
+            .unwrap();
+        let updated = read(&store);
+        assert_eq!(updated.profile_version, 1);
+        assert_eq!(updated.display_name.as_deref(), Some("办公室电脑"));
+        assert_eq!(updated.device_type.as_deref(), Some("Laptop"));
+        assert_eq!(updated.id, device);
+        assert_eq!(updated.vlan, Some(10));
+        assert_eq!(updated.open_bindings, 1);
+        for query in ["办公室", "lapTOP", "LAB-A"] {
+            let matches = store
+                .console_devices(viewer, Some(query), None, 10)
+                .unwrap();
+            assert_eq!(matches.len(), 1, "{query}");
+            assert_eq!(matches[0].id, device);
+        }
+        assert_eq!(
+            store.update_device_profile_as(admin, device, 0, "Stale changes", ""),
+            Err(ConsoleError::Conflict)
+        );
+        store
+            .update_device_profile_as(admin, device, 1, "办公室电脑", "Laptop")
+            .unwrap();
+        assert_eq!(read(&store).profile_version, 1);
+        store
+            .update_device_profile_as(admin, device, 1, "", "")
+            .unwrap();
+        assert_eq!(read(&store).profile_version, 2);
+        assert_eq!(read(&store).display_name, None);
+        assert_eq!(read(&store).device_type, None);
+        let audits = store
+            .console_audit(viewer, Some("device_profile_updated"), None, 10)
+            .unwrap();
+        assert_eq!(audits.len(), 2);
+        assert!(audits.iter().all(|record| record.target_id == device));
+    }
+
+    #[test]
+    fn access_review_uses_time_and_switch_without_requiring_an_address() {
+        let store = fixture().unwrap();
+        store
+            .0
+            .execute_batch(
+                "INSERT INTO auth_traces
+                     (id,created_at,nas_id,family,identifier,decision,eap,framed_count,mode)
+                 VALUES (13,51,'edge',6,1,'reject_revoked',1,0,'preferred'),
+                        (14,51,'other',4,1,'reject_revoked',1,0,'preferred'),
+                        (15,51,'edge',6,1,'challenge',1,0,'preferred'),
+                        (16,52,'edge',6,1,'reject_expired',1,0,'preferred');
+                 INSERT INTO device_profiles VALUES ('lab-a','Lab laptop','Laptop',1);
+                 DELETE FROM session_addresses WHERE grant_id='private-grant-a';",
+            )
+            .unwrap();
+        let filter = crate::ConsoleAccessFilter {
+            from: 50,
+            before: 52,
+            nas: Some("edge"),
+            denied: false,
+        };
+        assert_eq!(
+            store.console_access_switches(&VIEWER).unwrap(),
+            ["edge", "other"]
+        );
+        let (first, _) = store
+            .console_access_records(&VIEWER, filter, ConsolePage::first(1))
+            .unwrap();
+        assert!(first.has_next);
+        let denied = &first.data[0];
+        assert_eq!((denied.trace_id, denied.family), (13, 6));
+        assert_eq!(denied.decision, "reject_revoked");
+        assert_eq!(denied.device_id, None);
+        assert_eq!(denied.session, None);
+        assert_eq!(
+            store.console_access_event(&VIEWER, 13).unwrap().as_ref(),
+            Some(denied)
+        );
+        assert_eq!(store.console_access_event(&VIEWER, 15).unwrap(), None);
+
+        let (last, _) = store
+            .console_access_records(
+                &VIEWER,
+                filter,
+                ConsolePage {
+                    offset: 1,
+                    limit: 1,
+                },
+            )
+            .unwrap();
+        assert!(!last.has_next);
+        let accepted = &last.data[0];
+        assert_eq!(accepted.trace_id, 11);
+        assert_eq!(accepted.device_name.as_deref(), Some("Lab laptop"));
+        assert_eq!(accepted.device_type.as_deref(), Some("Laptop"));
+        assert_eq!(accepted.granted_vlan, Some(10));
+        assert_eq!(accepted.session.as_ref().unwrap().closed_at, None);
+
+        let denied_only = crate::ConsoleAccessFilter {
+            denied: true,
+            ..filter
+        };
+        let (filtered, summary) = store
+            .console_access_records(&VIEWER, denied_only, ConsolePage::first(10))
+            .unwrap();
+        assert_eq!(filtered.data.as_slice(), std::slice::from_ref(denied));
+        assert_eq!(
+            summary,
+            crate::ConsoleAccessSummary {
+                accepted: 1,
+                rejected: 1,
+                last_at: Some(51),
+            }
+        );
+        assert_eq!(
+            store
+                .console_access_summary(
+                    &VIEWER,
+                    crate::ConsoleAccessFilter {
+                        nas: None,
+                        ..filter
+                    }
+                )
+                .unwrap()
+                .rejected,
+            2
+        );
+        assert_eq!(
+            store
+                .console_access_summary(&VIEWER, crate::ConsoleAccessFilter { from: 52, ..filter }),
+            Err(ConsoleError::Invalid)
+        );
+        assert_eq!(
+            store.console_access_records(&[0; 32], filter, ConsolePage::first(1)),
+            Err(ConsoleError::Forbidden)
+        );
+        assert_eq!(
+            store.console_access_event(&[0; 32], 13),
+            Err(ConsoleError::Forbidden)
+        );
+        assert_eq!(
+            store.console_device_access(&[0; 32], "lab-a"),
+            Err(ConsoleError::Forbidden)
+        );
+
+        let device = store.console_device_access(&VIEWER, "lab-a").unwrap();
+        assert_eq!(device.latest.as_ref(), Some(accepted));
+        assert_eq!(device.latest_session.as_ref(), Some(accepted));
+        store
+            .0
+            .execute_batch(
+                "INSERT INTO auth_traces
+                     (id,created_at,nas_id,family,identifier,decision,eap,framed_count,
+                      tls_version,tls_group,mode)
+                 VALUES (17,53,'edge',4,3,'accept',1,0,'TLS1.3','X25519','preferred');
+                 INSERT INTO grants VALUES
+                     ('private-grant-new','edge','private-fingerprint-for-a','17',2,30,53);
+                 UPDATE accounting_bindings SET closed_at=54 WHERE accept_trace_id=11;",
+            )
+            .unwrap();
+        let device = store.console_device_access(&VIEWER, "lab-a").unwrap();
+        let latest = device.latest.unwrap();
+        assert_eq!((latest.trace_id, latest.granted_vlan), (17, Some(30)));
+        assert_eq!(latest.session, None);
+        let latest_session = device.latest_session.unwrap();
+        assert_eq!(
+            (latest_session.trace_id, latest_session.granted_vlan),
+            (11, Some(10))
+        );
+        assert_eq!(latest_session.session.unwrap().closed_at, Some(54));
+        assert_eq!(
+            store.console_device_access(&VIEWER, "lab-empty").unwrap(),
+            crate::ConsoleDeviceAccess::default()
+        );
     }
 
     #[test]
