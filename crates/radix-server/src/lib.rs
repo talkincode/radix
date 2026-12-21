@@ -60,6 +60,12 @@ pub trait CliExtension {
     fn handle(&self, _command: &str, _args: &[std::ffi::OsString]) -> Option<ExitCode> {
         None
     }
+
+    /// Optional fail-closed pre-flight check invoked once before `--config` binds
+    /// any listener. Never called on packet-handling hot paths.
+    fn before_start(&self, _config_path: &std::path::Path) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 struct NoExtension;
@@ -165,6 +171,10 @@ pub fn run_cli_with_extension(
             }
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
+            if let Err(reason) = extension.before_start(path.as_ref()) {
+                eprintln!("startup or service failure: {reason}");
+                return ExitCode::FAILURE;
+            }
             if let Err(reason) = service::run(path.as_ref()) {
                 eprintln!("startup or service failure: {reason}");
                 return ExitCode::FAILURE;
@@ -240,6 +250,7 @@ mod tests {
         let custom = Custom;
         assert_eq!(custom.handle("custom-cmd", &[]), Some(ExitCode::SUCCESS));
         assert_eq!(custom.handle("unknown-cmd", &[]), None);
+        assert_eq!(custom.before_start(std::path::Path::new("x.toml")), Ok(()));
         assert_eq!(
             run_cli_with_extension("test", "incompatible", &custom),
             ExitCode::FAILURE
