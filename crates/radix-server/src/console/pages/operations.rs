@@ -84,7 +84,7 @@ pub(super) fn diagnostics(
             let status = if event.closed {
                 locale.badge("Closed", Tone::Neutral)
             } else {
-                locale.badge("Open", Tone::Info)
+                locale.badge("No end recorded", Tone::Neutral)
             };
             let revoked = if event.revoked {
                 format!("<br>{}", locale.badge("Credential revoked", Tone::Bad))
@@ -147,6 +147,24 @@ fn handshake(version: Option<&str>, group: Option<&str>) -> String {
     }
 }
 
+fn time_zone(locale: Locale) -> String {
+    format!(
+        r#"<label class="rx-field" data-access-zone-field hidden>
+            <span>{}</span>
+            <select class="rx-select" data-access-zone autocomplete="off"
+                data-invalid-time="{}" data-ambiguous-time="{}" data-order="{}">
+                <option value="local">{}</option>
+                <option value="utc">UTC</option>
+            </select>
+        </label>"#,
+        locale.text("Time zone"),
+        escape(locale.text("This local time does not occur. Check the time or use UTC.")),
+        escape(locale.text("This local time occurs twice. Use UTC to select the exact time.")),
+        escape(locale.text("Choose an end time at or after the start.")),
+        locale.text("This device")
+    )
+}
+
 pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let page_size = context.result_limit();
@@ -164,8 +182,8 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
     {actions}<label class="rx-field"><span>{target}</span><input class="rx-input" name="q" type="search" value="{q}"></label>{limit}
   </div>
   <fieldset class="rx-audit-time" aria-describedby="rx-audit-time-hint">
-    <legend>{time_range}</legend>
-    <div class="rx-audit-dates">{from}{to}</div>
+    <legend>{time_range} <span data-access-utc>(UTC)</span></legend>
+    <div class="rx-audit-dates">{from}{to}{zone}</div>
     <p class="rx-muted" id="rx-audit-time-hint">{time_hint}</p>
   </fieldset>
   <div class="rx-actions rx-audit-filter-actions">
@@ -174,7 +192,8 @@ pub(super) fn audit(rows: &[ConsoleAudit], context: &Context<'_>) -> String {
 </form>"#,
         target = locale.text("Target"),
         limit = audit_page_size(locale, page_size),
-        time_range = locale.text("Time range (UTC)"),
+        time_range = locale.text("Time range"),
+        zone = time_zone(locale),
         from = audit_time(locale, "from", "From", context.filters.from),
         to = audit_time(locale, "to", "Through", context.filters.to),
         time_hint =
@@ -236,7 +255,7 @@ fn audit_table<'a>(
     let mut headers = vec![
         "Action",
         "Target",
-        if details { "Recorded (UTC)" } else { "Time" },
+        if details { "Recorded at" } else { "Time" },
     ];
     if details {
         headers.extend(["Actor", "Detail"]);
@@ -252,11 +271,7 @@ fn audit_table<'a>(
             let mut cells = vec![
                 escape(locale.text(&action)),
                 code(&entry.target_id),
-                if details {
-                    timestamp(locale, entry.created_at)
-                } else {
-                    record_time(entry.created_at, locale)
-                },
+                record_time(entry.created_at, locale),
             ];
             if details {
                 cells.extend([escape(&entry.actor), escape(&entry.reason)]);

@@ -396,6 +396,10 @@ def test_delegated_access(fixture, db, ip):
     assert "data-access-event" not in operator_home
     assert "data-access-toggle" not in operator_home and "data-access-filters" not in operator_home
     assert "VLAN 10" not in operator_home and "VLAN 20" not in operator_home
+    device_url = f"/console/devices?device={m3.DEVICE}"
+    _, restricted = operator.request(device_url)
+    assert 'data-device-state="expiring"' in restricted
+    assert "data-device-history" not in restricted and "2001:db8:" not in restricted
     assert 'href="/console/operators"' not in operator_home
     operator_header = operator_home.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
     assert 'href="/console/account"' in operator_header
@@ -475,6 +479,19 @@ def test_delegated_access(fixture, db, ip):
     assert dict(statuses) == {m3.DEVICE: "disabled", "b": "active"}
     assert db.execute("SELECT count(*) FROM revocation_outbox").fetchone() == (2,)
     operator.apply("enforcement", revoke_review, expect=409)
+    # Retirement removes work for this device, even though its previous
+    # successful authentication and unclosed session remain visible.
+    for reader in (admin, viewer):
+        _, current = reader.request(device_url)
+        assert 'data-device-state="disabled"' in current
+        assert "Last successful authentication" in current and "VLAN 10" in current
+        assert "data-device-history" in current and "data-valid-count" in current
+        assert ("This device was retired." in current) == (reader is admin)
+        _, retired_policy = reader.request(policy)
+        assert 'data-device-state="disabled"' in retired_policy
+        assert 'action="/console/policies/review"' not in retired_policy
+        _, attention = reader.request("/console/devices?status=attention")
+        assert "Lobby kiosk" not in attention and 'data-device-state="expiring"' in attention
 
     assign(OPERATOR, "operator", enabled="false", cap_revoke_device="on")
     reply, _ = operator.request(policy, expect=303)
@@ -567,6 +584,8 @@ def test_access_ticket(admin, viewer, db, trace_id):
     admin.post(route, expect=409, **dict(profile, name="Stale name"))
     _, search = admin.request("/console/devices?" + urlencode({"q": "Kiosk"}))
     assert "Lobby kiosk" in search and "Stale name" not in search
+    admin.request("/console/devices?status=denied", expect=400)
+    admin.request("/console/diagnostics?status=attention", expect=400)
 
     accepted_time, switch = db.execute(
         "SELECT created_at,nas_id FROM auth_traces WHERE id=?", (trace_id,),
@@ -597,7 +616,8 @@ def test_access_ticket(admin, viewer, db, trace_id):
     assert "Lobby kiosk" in named_device and "Kiosk" in named_device
     assert "VLAN 10" in named_device
     assert all(marker in named_device for marker in (
-        'rx-device-grid', 'list="device-kinds"', 'Last confirmed admission', 'Latest recorded session',
+        'rx-device-grid', 'list="device-kinds"', 'Last successful authentication', 'Latest recorded session',
+        'data-device-state="expiring"', 'data-current-device', 'data-device-history',
     ))
     _, sessions = admin.request("/console/sessions?q=Kiosk")
     assert "Lobby kiosk" in sessions and str(trace_id) in sessions
@@ -691,10 +711,11 @@ def test_record_pagination(fixture, db, ip, trace_ids):
     with db:
         db.executemany("INSERT INTO devices VALUES (?,'b','active')",
                        [(name,) for name in device_names])
-    _, first_list = admin.request("/console/devices?q=pagination-device&limit=1")
+    _, first_list = admin.request("/console/devices?q=pagination-device&status=attention&limit=1")
     devices_next = pagination_link(first_list, "next")
     assert devices_next and "pagination-device-a" in first_list and "pagination-device-b" not in first_list
     assert parse_qs(urlsplit(devices_next).query)["page"] == ["2"]
+    assert parse_qs(urlsplit(devices_next).query)["status"] == ["attention"]
     _, second_list = admin.request(devices_next)
     detail = next((unescape(href) for href in re.findall(r'\bhref="([^"]+)"', second_list)
                    if parse_qs(urlsplit(unescape(href)).query).get("device") == ["pagination-device-b"]), None)
@@ -902,10 +923,44 @@ def browser_fixture(fixture):
         sys.stdin.readline()
 
 
+def device_status_fixture(fixture, db):
+    # Both grants precede the current problem. Only the expired device has
+    # an accounting start. A third device has both current and old certificates.
+    with db:
+        db.executescript("""
+            INSERT INTO devices VALUES ('retired','b','active'), ('expired','b','active');
+            INSERT INTO device_policies VALUES ('retired',30,1), ('expired',40,1);
+            INSERT INTO device_profiles VALUES
+                ('retired','Retired workstation','Workstation',1),
+                ('expired','Reception PC','Desktop',1),
+                ('b','Shared desk','Desktop',1);
+            INSERT INTO certificates VALUES
+                ('old','fixture',x'01','b','retired',unixepoch()-7200,unixepoch()+3600),
+                ('first','fixture',x'02','b','expired',unixepoch()-7200,unixepoch()-60),
+                ('second','fixture',x'03','b','expired',unixepoch()-7200,unixepoch()-60),
+                ('previous','fixture',x'04','b','b',unixepoch()-7200,unixepoch()-60),
+                ('replacement','fixture',x'05','b','b',unixepoch()-60,unixepoch()+30*86400);
+            INSERT INTO certificate_fingerprints SELECT id, randomblob(32)
+                FROM certificates WHERE issuer_id='fixture';
+            INSERT INTO auth_traces
+                (id,created_at,nas_id,family,identifier,decision,eap,framed_count,mode,tls_version,tls_group)
+            VALUES (9,unixepoch()-3600,'lab',4,1,'accept',1,0,'preferred','TLS1.3','X25519'),
+                   (10,unixepoch()-3600,'lab',4,2,'accept',1,0,'preferred','TLS1.3','X25519');
+            INSERT INTO grants VALUES ('past','lab','old','9',1,30,unixepoch()-3600),
+                                      ('prior','lab','first','10',1,40,unixepoch()-3600);
+            INSERT INTO accounting_bindings VALUES ('prior','lab','historical',10,NULL);
+            INSERT INTO session_addresses VALUES
+                ('prior',4,x'c0000228',32,'accounting',unixepoch()-3599,unixepoch()-3599,NULL),
+                ('prior',6,x'20010db8004000000000000000000001',128,'accounting',unixepoch()-3599,unixepoch()-3599,NULL);
+        """)
+    m3.revoke(fixture.binary, fixture.path, device="retired", reason="retired", expected=1)
+
+
 def chromium_exercise(fixture, chromium, screenshots):
     fixture.initialize()
     with fixture.service() as db:
         m3.enroll(fixture.root, db)
+        device_status_fixture(fixture, db)
         with db:
             db.execute("INSERT INTO device_profiles VALUES (?, 'Lobby kiosk', 'Kiosk', 1)", (m3.DEVICE,))
             db.executescript("""
@@ -942,7 +997,7 @@ def chromium_exercise(fixture, chromium, screenshots):
         assert [action for action, _ in events] == [
             "operator_passkey_added", "operator_signed_in", "operator_passkey_removed",
         ]
-    print("Chromium Passkey enrollment, sign-in, removal and audit filtering passed")
+    print("Chromium Passkey, access diagnosis, device status and audit checks passed")
 
 
 if __name__ == "__main__":

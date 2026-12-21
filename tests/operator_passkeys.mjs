@@ -207,6 +207,80 @@ async function capture(name) {
   await writeFile(join(screenshots, `${name}.png`), Buffer.from(data, "base64"));
 }
 
+async function deviceStates(width) {
+  const devices = "/console/devices";
+  const states = () => inBrowser(() => [...document.querySelectorAll("main tr [data-device-state]")]
+    .map((state) => [
+      state.closest("tr").querySelector("a").textContent, state.dataset.deviceState,
+      [...state.querySelector(".rx-badge").classList].find((name) => name !== "rx-badge"),
+      state.closest("tr").querySelector("[data-valid-count]").textContent.trim(),
+    ])
+    .sort());
+  const attention = [["Lobby kiosk", "expiring", "rx-warn", "2 / 2"], ["Reception PC", "expired", "rx-bad", "0 / 2"]];
+  await navigate(`${devices}?status=attention`, "[data-device-state]");
+  assert.deepEqual(await states(), attention, "Retired and renewed devices do not require attention");
+  await layout(width, "Devices needing attention");
+  await navigate(devices, "[data-device-state]");
+  assert.deepEqual(await states(), [
+    ...attention, ["Retired workstation", "disabled", "rx-neutral", "0 / 1"], ["Shared desk", "ready", "rx-good", "2 / 3"],
+  ]);
+  await layout(width, "Device states");
+  await capture(`states-${width}`);
+
+  for (const [device, label, count, session, action] of [
+    ["expired", "证书全部过期", "0 / 2", "未收到结束记录", "重新签发"],
+    ["retired", "已停用", "0 / 1", "暂无会话开始记录", "保持停用"],
+  ]) {
+    const status = device === "retired" ? "disabled" : "expired";
+    await inBrowser((value) => {
+      const row = document.querySelector(`main tr [data-device-state="${value}"]`).closest("tr");
+      row.querySelector("a").click();
+    }, status);
+    await pageAt(devices, "[data-current-device]", device);
+    await layout(width, device);
+    const detail = await inBrowser(() => {
+      const current = document.querySelector("[data-current-device]");
+      const history = document.querySelector("[data-device-history]");
+      return {
+        device: new URLSearchParams(location.search).get("device"),
+        label: current.querySelector(".rx-state-head .rx-badge").innerText,
+        summary: current.innerText,
+        count: document.querySelector("[data-valid-count]").innerText.trim(),
+        history: history.innerText,
+        historicalGreen: Boolean(history.querySelector(".rx-good")),
+        currentFirst: current.getBoundingClientRect().bottom <= history.getBoundingClientRect().top,
+        tabs: [...document.querySelectorAll(".rx-device-tabs a")].map((tab) => tab.pathname + tab.search),
+      };
+    });
+    assert.equal(detail.device, device);
+    assert.equal(detail.label, label);
+    assert.ok(detail.summary.includes("未确认") && detail.summary.includes(action), detail.summary);
+    assert.equal(detail.count, count);
+    assert.ok(detail.currentFirst && !detail.historicalGreen, "History cannot imply current access");
+    assert.ok(["上次认证通过", "当时允许接入", session].every((text) => detail.history.includes(text)), detail.history);
+    if (device === "expired") {
+      for (const address of ["192.0.2.40", "2001:db8:40::1"]) {
+        assert.ok(detail.history.includes(address) && !detail.summary.includes(address), detail.history);
+      }
+    }
+    await capture(`${device}-${width}`);
+    assert.deepEqual(detail.tabs.map((href) => new URL(href, origin).pathname).sort(),
+      ["/console/credentials", "/console/enforcement", "/console/policies", "/console/sessions"]);
+    for (const href of detail.tabs) {
+      assert.equal(new URL(href, origin).searchParams.get("device"), device);
+      await navigate(href, `[data-device-state="${status}"]`);
+      await layout(width, `${device} ${new URL(href, origin).pathname}`);
+      if (href.startsWith("/console/credentials?")) {
+        const credentials = await inBrowser(() => [...document.querySelectorAll("main table tbody tr")]
+          .map((row) => row.textContent));
+        const rows = credentials.filter((text) => text.includes(device === "expired" ? "已过期" : "已撤销"));
+        assert.equal(rows.length, device === "expired" ? 2 : 1);
+      }
+    }
+    await navigate(devices, "main tr [data-device-state]");
+  }
+}
+
 async function accessTicket(width, mobile) {
   const ticketLayout = async (page) => {
     await layout(width, page);
@@ -219,6 +293,12 @@ async function accessTicket(width, mobile) {
   await viewport(width, mobile ? 844 : 940, mobile);
   await navigate("/console/", "[data-access-filters]");
   await ticketLayout("Access overview");
+  assert.ok(await inBrowser(() => {
+    const list = document.querySelector("[data-device-attention]").innerText;
+    return document.querySelector("[data-attention-count]").textContent.trim() === "2"
+      && list.includes("Reception PC") && list.includes("Lobby kiosk")
+      && !list.includes("Retired workstation") && !list.includes("Shared desk");
+  }), "Overview lists only actionable devices");
   await capture(`overview-${width}`);
   const toggle = '[data-access-toggle="12"]';
   const target = "#access-inline-12";
@@ -288,9 +368,9 @@ async function accessTicket(width, mobile) {
   await pageAt("/console/devices", ".rx-device-grid", "verified device in the same minute");
   await ticketLayout("Device overview");
   assert.ok(await inBrowser(() => {
-    const grid = document.querySelector(".rx-device-grid");
-    return grid.querySelectorAll(".rx-panel").length === 4
-      && ["VLAN 10", "Kiosk", "2001:db8::a1"].every((text) => grid.innerText.includes(text));
+    const main = document.querySelector("main");
+    return main.querySelector(".rx-state-head .rx-badge").innerText.includes("证书即将到期")
+      && ["VLAN 10", "Kiosk", "2001:db8::a1"].every((text) => main.innerText.includes(text));
   }), "Device, network and recorded session are visible together");
   await capture(`device-${width}`);
   await inBrowser(() => document.querySelector("main a.rx-back").click());
@@ -299,6 +379,7 @@ async function accessTicket(width, mobile) {
   for (const [key, value] of new URLSearchParams(search)) {
     if (value) assert.equal(restored[key], value);
   }
+  await deviceStates(width);
 }
 
 try {
@@ -445,6 +526,31 @@ try {
   const auditResults = "#audit-results";
   const previous = 'nav.rx-pagination a[rel="prev"]';
   const reset = `${auditForm} a[href="${audit}"]`;
+  await cdp("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+  await navigate(audit, auditForm);
+  assert.ok(await inBrowser((selector) => {
+    const form = document.querySelector(selector);
+    const { from } = form.elements;
+    return ["2024-03-10T02:30", "2024-11-03T01:30"].every((value) => {
+      from.value = value;
+      from.dispatchEvent(new Event("input"));
+      const event = new Event("submit", { cancelable: true });
+      return !form.dispatchEvent(event) && from.validity.customError;
+    });
+  }, auditForm), "Audit rejects missing and ambiguous local minutes");
+  await navigate(`${audit}?from=2024-11-03T06%3A30`, auditForm);
+  assert.ok(await inBrowser((selector) => {
+    const form = document.querySelector(selector);
+    const zone = form.querySelector("[data-access-zone]");
+    if (form.elements.from.value !== "2024-11-03T01:30") return false;
+    zone.value = "utc";
+    zone.dispatchEvent(new Event("change"));
+    const valid = form.elements.from.value === "2024-11-03T06:30" && !form.elements.to.value;
+    zone.value = "local";
+    zone.dispatchEvent(new Event("change"));
+    return valid;
+  }, auditForm), "UTC restores the precise second occurrence of a repeated minute");
+  await cdp("Emulation.setTimezoneOverride", { timezoneId: "Asia/Shanghai" });
   await navigate(`${audit}?limit=1`, next);
   const pageSize = await inBrowser((selector) => {
     const select = document.querySelector(selector).elements.namedItem("limit");
@@ -468,23 +574,27 @@ try {
       return { name: control.name || control.textContent.trim(), left, right, width, height };
     });
   }, auditForm);
-  assert.equal(auditControls.length, 7);
+  assert.equal(auditControls.length, 8);
   assert.ok(auditControls.every(({ left, right, width, height }) => left >= 0 && right <= 390
     && width >= 44 && height >= 44), `Audit filters fit touch controls: ${JSON.stringify(auditControls)}`);
 
   const criteria = { ...auditFilter, limit: "5" };
-  const checkAudit = (page, snapshot, rows) => inBrowser((path, fields, number, token, count, anchor) => {
+  const shanghaiMinute = (utc) => new Date(Date.parse(`${utc}Z`) + 8 * 3_600_000).toISOString().slice(0, 16);
+  const displayed = { ...criteria, from: shanghaiMinute(criteria.from), to: shanghaiMinute(criteria.to) };
+  const checkAudit = (page, snapshot, rows) => inBrowser((path, fields, local, number, token, count, anchor) => {
     const form = document.querySelector(`form[action="${path}"]`);
     if (location.pathname !== path || !form || document.readyState !== "complete") return false;
     const query = new URLSearchParams(location.search);
     return query.get("page") === number && query.get("snapshot") === token
       && location.hash === (number ? anchor : "")
       && Object.entries(fields).every(([name, value]) => (
-        query.get(name) === value && form.elements.namedItem(name).value === value
+        query.get(name) === value && form.elements.namedItem(name).value === local[name]
       ))
+      && document.querySelector("[data-access-time-zone]")?.textContent === "UTC+08:00"
+      && document.querySelector("main time")?.textContent.startsWith(local.from.replace("T", " "))
       && document.querySelectorAll("main nav.rx-pagination").length === 1
       && document.querySelectorAll("main tbody tr").length === count;
-  }, audit, criteria, page, snapshot, rows, auditResults);
+  }, audit, criteria, displayed, page, snapshot, rows, auditResults);
 
   const auditPagerTouch = async (selector) => {
     const target = await inBrowser((selector) => {
@@ -518,7 +628,7 @@ try {
       && (results.top <= header.bottom + 80 || remainingScroll <= 1);
   }, auditResults);
 
-  await submit(auditForm, criteria, 'button[type="submit"]');
+  await submit(auditForm, displayed, 'button[type="submit"]');
   await waitFor("audit filters applied from page two", () => checkAudit(null, null, 5));
   await layout(390, "Mobile audit filters");
   assert.ok(await inBrowser((filters, anchor) => {
@@ -556,6 +666,17 @@ try {
       && ["action", "q", "from", "to"].every((name) => form.elements.namedItem(name).value === "")
       && form.elements.namedItem("limit").value === "25";
   }, audit, auditForm));
+
+  await inBrowser(() => {
+    const zone = document.querySelector("[data-access-zone]");
+    zone.value = "utc";
+    zone.dispatchEvent(new Event("change"));
+  });
+  await navigate("/console/credentials", "main time");
+  assert.ok(await inBrowser(() => [...document.querySelectorAll("main time")].every((time) =>
+    time.closest("[data-access-time]").querySelector("[data-access-time-zone]").textContent === "UTC"
+    && time.textContent === time.dateTime.slice(0, 19).replace("T", " "))),
+    "An explicit UTC selection carries across to certificate records");
 
   await navigate("/console/operators", createOperator);
   assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "账户管理");

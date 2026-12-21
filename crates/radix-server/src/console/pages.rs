@@ -10,6 +10,7 @@ use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
 
 mod changes;
+mod current;
 mod inventory;
 mod operations;
 mod operators;
@@ -273,6 +274,7 @@ pub(super) enum PageData {
     Sessions {
         rows: Vec<ConsoleSession>,
         selected: Option<ConsoleSession>,
+        current: Option<Box<ConsoleDevice>>,
     },
     Network {
         rows: Vec<ConsoleNas>,
@@ -393,7 +395,6 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         } => Some((
             inventory::device_name(device, locale).to_owned(),
             inventory::device_type(device, locale).to_owned(),
-            inventory::device_status(device, locale),
         )),
         _ => None,
     };
@@ -439,9 +440,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             latest_session.as_deref(),
             context,
         ),
-        PageData::Sessions { rows, selected } => {
-            inventory::sessions(&rows, selected.as_ref(), context)
-        }
+        PageData::Sessions {
+            rows,
+            selected,
+            current,
+        } => inventory::sessions(&rows, selected.as_ref(), current.as_deref(), context),
         PageData::Network { rows, switches } => inventory::network(&rows, &switches, context),
         PageData::Credentials {
             enrollment,
@@ -482,11 +485,7 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     });
     body.push_str("</div>");
     let (title, description, badges) = match &device_heading {
-        Some((name, kind, status)) => (
-            name.as_str(),
-            "",
-            format!("{}{}", super::ui::badge(kind, Tone::Neutral), status),
-        ),
+        Some((name, kind)) => (name.as_str(), "", super::ui::badge(kind, Tone::Neutral)),
         None => (locale.text(title), locale.text(description), String::new()),
     };
     layout(
@@ -794,6 +793,17 @@ mod tests {
                     credential_count: 0,
                     revoked_credentials: 0,
                     open_bindings: 0,
+                    readiness: radix_store::ConsoleReadiness::NoPolicy,
+                    checked_at: 0,
+                    disabled_reason: None,
+                    disabled_at: None,
+                    expired_credentials: 0,
+                    pending_credentials: 0,
+                    unpinned_credentials: 0,
+                    usable_credentials: 0,
+                    last_expired_at: None,
+                    usable_until: None,
+                    next_valid_at: None,
                 }],
                 selected: None,
                 access: None,

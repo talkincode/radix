@@ -70,14 +70,13 @@ pub(in crate::console::pages) fn overview(
         (Page::Devices, "Registered devices", "已登记设备", overview.device_count),
         (Page::Sessions, "Sessions without an end record", "未结束会话", overview.open_bindings),
         (Page::Network, "Switches and APs", "交换机与 AP", overview.nas_count),
-        (Page::Enforcement, "Queued revocations", "待处理撤销", overview.queued_revocations),
+        (Page::Enforcement, "Revocation queue", "撤销队列记录", overview.queued_revocations),
     ]
     .into_iter()
     .map(|(page, en, zh, number)| {
-        let pending = if page == Page::Enforcement && number > 0 { " rx-pending" } else { "" };
         format!(
-            r#"<a class="rx-panel rx-metric{pending}" href="{}"><span>{}</span><strong>{number}</strong></a>"#,
-            page.path(),
+            r#"<a class="rx-panel rx-metric" href="{}"><span>{}</span><strong>{number}</strong></a>"#,
+            if page == Page::Sessions { "/console/sessions?open=open" } else { page.path() },
             words(locale, en, zh),
         )
     })
@@ -98,7 +97,8 @@ pub(in crate::console::pages) fn overview(
     } else {
         String::new()
     };
-    format!(r#"<div class="rx-metrics">{metrics}</div>{search}{recent}{activity}"#)
+    let attention = current::attention(&overview, locale);
+    format!(r#"<div class="rx-metrics">{metrics}</div>{search}{attention}{recent}{activity}"#)
 }
 
 fn section(title: &str, tools: &str, content: &str) -> String {
@@ -254,8 +254,7 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
     let to = escape(context.filters.to.unwrap_or_default());
     let save_limit = context.limit_field();
     format!(
-        r#"<form id="access-filters" class="rx-access-filters" action="/console/diagnostics#access-results" method="get" data-access-filters
-            data-access-invalid-time="{invalid}" data-access-ambiguous-time="{ambiguous}" data-access-order="{order}">
+        r#"<form id="access-filters" class="rx-access-filters" action="/console/diagnostics#access-results" method="get" data-access-filters>
             {save_limit}
             {range}
             {switch}
@@ -269,13 +268,7 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
                     <span>{to_label} <span data-access-utc>(UTC)</span> <small hidden data-access-minute>{minute}</small></span>
                     <input class="rx-input" name="to" type="datetime-local" value="{to}">
                 </label>
-                <label class="rx-field" data-access-zone-field hidden>
-                    <span>{zone_label}</span>
-                    <select class="rx-select" data-access-zone>
-                        <option value="local">{local}</option>
-                        <option value="utc">UTC</option>
-                    </select>
-                </label>
+                {zone}
                 <noscript><p class="rx-muted">{no_script}</p></noscript>
             </div>
             <button class="rx-button rx-primary" type="submit">{search}</button>
@@ -283,28 +276,12 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
         from_label = words(locale, "From", "开始时间"),
         to_label = words(locale, "Through", "结束时间"),
         minute = words(locale, "Blank for one minute", "留空只查这一分钟"),
-        order = words(
-            locale,
-            "Choose an end time at or after the start.",
-            "结束时间不能早于开始时间。"
-        ),
-        zone_label = words(locale, "Time zone", "时区"),
-        local = words(locale, "This device", "本机时间"),
+        zone = time_zone(locale),
         no_script = words(
             locale,
             "Enter both UTC times for a custom range.",
             "自定义时间请填写起止时间，使用 UTC。"
         ),
-        invalid = escape(words(
-            locale,
-            "This local time does not occur. Check the time or use UTC.",
-            "这个本机时间不存在。请核对时间或改用 UTC。"
-        )),
-        ambiguous = escape(words(
-            locale,
-            "This local time occurs twice. Use UTC to select the exact time.",
-            "这个本机时间对应两个时刻。请改用 UTC 指定确切时间。"
-        )),
         search = words(locale, "Search", "查询"),
     )
 }
@@ -318,11 +295,7 @@ fn summary_strip(summary: &ConsoleAccessSummary, locale: Locale) -> String {
         Locale::En => format!("{} denied", summary.rejected),
         Locale::Zh => format!("拒绝 {}", summary.rejected),
     };
-    let accepted_tone = if summary.accepted > 0 {
-        Tone::Good
-    } else {
-        Tone::Neutral
-    };
+    let accepted_tone = Tone::Neutral;
     let denied_tone = if summary.rejected > 0 {
         Tone::Bad
     } else {
@@ -366,7 +339,7 @@ fn record_list<'a>(
         words(locale, "No.", "编号"),
         locale.text("Time"),
         words(locale, "Switch / AP", "交换机 / AP"),
-        words(locale, "Result", "结果"),
+        words(locale, "Result then", "当时结果"),
         words(locale, "Reason / VLAN", "接入说明"),
     );
     for row in rows {
@@ -524,9 +497,9 @@ fn device_link(row: &ConsoleAccessEvent, back: &str, locale: Locale) -> String {
 
 fn result_badge(decision: &str, locale: Locale) -> String {
     if decision == "accept" {
-        badge(words(locale, "Allowed", "允许"), Tone::Good)
+        badge(words(locale, "Allowed", "当时允许"), Tone::Neutral)
     } else {
-        badge(words(locale, "Denied", "拒绝"), Tone::Bad)
+        badge(words(locale, "Denied", "当时拒绝"), Tone::Bad)
     }
 }
 
@@ -546,7 +519,7 @@ fn session_status(event: &ConsoleAccessEvent, locale: Locale) -> &'static str {
 
 fn reason_text(decision: &str, locale: Locale) -> &'static str {
     let (en, zh) = match decision {
-        "accept" => ("Access allowed", "已允许接入"),
+        "accept" => ("Access was allowed", "当时允许接入"),
         "reject_revoked" => ("Device certificate was revoked", "设备证书已撤销"),
         "reject_expired" => ("Device certificate has expired", "设备证书已过期"),
         "reject_not_yet_valid" => ("Device certificate is not valid yet", "设备证书尚未生效"),
@@ -590,9 +563,13 @@ fn next_step(decision: &str, locale: Locale) -> &'static str {
             "Check why this certificate was revoked and confirm which device the employee is using. For an approved device, use the enrollment process to renew access.",
             "核对员工使用的设备和证书撤销原因。确认允许接入后，重新登记并签发证书。",
         ),
-        "reject_expired" | "reject_not_yet_valid" => (
-            "Check the device clock and the certificate validity dates. Request a renewal if the certificate has expired.",
-            "检查终端时间和证书有效期。证书过期时，请办理续期。",
+        "reject_expired" => (
+            "Check which certificate the device used. If none remain valid, ask an administrator to verify the device and reissue a certificate.",
+            "核对终端当时使用的证书。如果证书全部过期，请联系管理员核验设备身份后重新签发。",
+        ),
+        "reject_not_yet_valid" => (
+            "Check the device clock and retry after the certificate becomes valid.",
+            "检查终端时间，等证书生效后重试。",
         ),
         "reject_missing_certificate" | "reject_unregistered" => (
             "Check which certificate the device has installed and whether it completed enrollment.",

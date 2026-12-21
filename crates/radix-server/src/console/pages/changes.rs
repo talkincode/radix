@@ -17,22 +17,12 @@ pub(super) fn credentials(
             "Device",
             "Certificate",
             "Issuer",
-            "Valid from (UTC)",
-            "Expires (UTC)",
-            "Recorded status",
+            "Valid from",
+            "Expires",
+            "Certificate status",
         ],
         data.certificates.iter().map(|certificate| {
-            let state = if certificate.revoked_at.is_some() {
-                locale.badge("Revoked", Tone::Bad)
-            } else if now.is_some_and(|now| certificate.not_after <= now) {
-                locale.badge("Expired", Tone::Bad)
-            } else if now.is_some_and(|now| certificate.not_before > now) {
-                locale.badge("Not yet valid", Tone::Warn)
-            } else if now.is_some_and(|now| certificate.not_after - now <= 7 * 86_400) {
-                locale.badge("Expiring soon", Tone::Warn)
-            } else {
-                locale.badge("Stored", Tone::Neutral)
-            };
+            let state = current::certificate_badge(certificate.state, locale);
             vec![
                 device_link(
                     choices,
@@ -45,8 +35,8 @@ pub(super) fn credentials(
                 ),
                 code(&certificate.id),
                 code(&certificate.issuer_id),
-                timestamp(locale, certificate.not_before),
-                timestamp(locale, certificate.not_after),
+                record_time(certificate.not_before, locale),
+                record_time(certificate.not_after, locale),
                 state,
             ]
         }),
@@ -54,16 +44,10 @@ pub(super) fn credentials(
     );
     let invitations = table(
         locale,
-        &[
-            "Device",
-            "Purpose",
-            "Created (UTC)",
-            "Expires (UTC)",
-            "Status",
-        ],
+        &["Device", "Purpose", "Created", "Expires", "Status"],
         data.invitations.iter().map(|invitation| {
             let state = if invitation.issued_at.is_some() {
-                locale.badge("Redeemed", Tone::Good)
+                locale.badge("Redeemed", Tone::Neutral)
             } else if now.is_some_and(|now| invitation.expires_at <= now) {
                 locale.badge("Expired", Tone::Neutral)
             } else {
@@ -86,8 +70,8 @@ pub(super) fn credentials(
                         "First enrollment"
                     })
                     .to_owned(),
-                timestamp(locale, invitation.created_at),
-                timestamp(locale, invitation.expires_at),
+                record_time(invitation.created_at, locale),
+                record_time(invitation.expires_at, locale),
                 state,
             ]
         }),
@@ -136,11 +120,11 @@ pub(super) fn credentials(
         "Device certificates",
         &match locale {
             Locale::En => format!(
-                "Showing up to {} records. Current issuer trust and endpoint admission are evaluated independently.",
+                "Up to {} per page. Renewal requires a valid certificate. If none remain, ask an administrator to verify the device and reissue a certificate.",
                 context.result_limit()
             ),
             Locale::Zh => format!(
-                "最多显示 {} 条记录。证书已登记也可能无法接入，请核对签发机构和认证结果。",
+                "每页最多 {} 条。续期需要有效的旧证书。证书全部失效时，请联系管理员核验身份后重新签发。",
                 context.result_limit()
             ),
         },
@@ -169,7 +153,8 @@ pub(super) fn credentials(
         },
         &format!("{invitations}{}", context.pager()),
     );
-    format!("{cert_panel}{invite_panel}{rotation}")
+    let status = scoped_status(choices, Page::Credentials, context);
+    format!("{status}{cert_panel}{invite_panel}{rotation}")
 }
 
 pub(super) fn policies(
@@ -180,13 +165,14 @@ pub(super) fn policies(
     let locale = context.preferences.locale;
     let device = context.filters.device.unwrap_or("");
     let read = device_lookup(context, Page::Policies, choices, "Read policy");
+    let status = scoped_status(choices, Page::Policies, context);
     let Some(policy) = policy else {
-        return panel(
-            locale,
-            "Current policy",
-            "Choose a device to view its VLAN and revision history.",
-            &read,
-        );
+        let note = if context.filters.device.is_some() {
+            "No editable policy is available for this device."
+        } else {
+            "Choose a device to view its VLAN and revision history."
+        };
+        return status + &panel(locale, "Current policy", note, &read);
     };
 
     let current = policy.current;
@@ -255,7 +241,7 @@ pub(super) fn policies(
         "A rollback records the restored VLAN under a new revision.",
         &format!("{history}{}", context.pager()),
     );
-    format!(r#"<div class="rx-device-grid">{current_panel}{history}</div>"#)
+    format!(r#"{status}<div class="rx-device-grid">{current_panel}{history}</div>"#)
 }
 
 pub(super) fn enforcement(
@@ -274,11 +260,7 @@ pub(super) fn enforcement(
             &[
                 (
                     "Local device status",
-                    if device.active {
-                        locale.badge("Active", Tone::Good)
-                    } else {
-                        locale.badge("Disabled", Tone::Bad)
-                    },
+                    current::enabled(device.active, locale),
                 ),
                 (
                     "Revoked certificates",
@@ -336,7 +318,7 @@ pub(super) fn enforcement(
         .map(|(label, detail)| {
             vec![
                 locale.text(label).to_owned(),
-                locale.badge("Unknown", Tone::Warn),
+                locale.badge("Unknown", Tone::Neutral),
                 locale.text(detail).to_owned(),
             ]
         }),
@@ -350,9 +332,9 @@ pub(super) fn enforcement(
     );
     let can_audit = context.allows(OperatorCapability::Audit);
     let commit_fields: &[&str] = if can_audit {
-        &["Device", "Status", "Reason", "Operator", "Committed (UTC)"]
+        &["Device", "Status", "Reason", "Operator", "Committed at"]
     } else {
-        &["Device", "Status", "Committed (UTC)"]
+        &["Device", "Status", "Committed at"]
     };
     let devices = table(
         locale,
@@ -368,7 +350,7 @@ pub(super) fn enforcement(
                     ),
                     &entry.target_id,
                 ),
-                locale.badge("Committed", Tone::Good),
+                locale.badge("Committed", Tone::Neutral),
             ];
             if can_audit {
                 row.extend([
@@ -376,7 +358,7 @@ pub(super) fn enforcement(
                     escape(&entry.actor),
                 ]);
             }
-            row.push(timestamp(locale, entry.created_at));
+            row.push(record_time(entry.created_at, locale));
             row
         }),
         "No device disable transactions are recorded in this view.",
@@ -386,16 +368,16 @@ pub(super) fn enforcement(
             "Device",
             "Certificate",
             "Reason",
-            "Revoked (UTC)",
-            "Queued (UTC)",
+            "Revoked at",
+            "Queued at",
             "Open bindings",
         ]
     } else {
         &[
             "Device",
             "Certificate",
-            "Revoked (UTC)",
-            "Queued (UTC)",
+            "Revoked at",
+            "Queued at",
             "Open bindings",
         ]
     };
@@ -419,10 +401,10 @@ pub(super) fn enforcement(
                 row.push(revocation_reason(locale, &entry.reason));
             }
             row.extend([
-                timestamp(locale, entry.revoked_at),
+                record_time(entry.revoked_at, locale),
                 entry.queued_at.map_or_else(
                     || locale.text("No retained record").to_owned(),
-                    |seconds| timestamp(locale, seconds),
+                    |seconds| record_time(seconds, locale),
                 ),
                 entry.open_bindings.to_string(),
             ]);
@@ -437,7 +419,16 @@ pub(super) fn enforcement(
         "",
         &format!("{revocations}{}", context.pager()),
     );
-    format!(r#"<div class="rx-device-grid">{case}{live}</div>{devices}{revocations}"#)
+    let status = scoped_status(choices, Page::Enforcement, context);
+    format!(r#"{status}<div class="rx-device-grid">{case}{live}</div>{devices}{revocations}"#)
+}
+
+fn scoped_status(choices: &DeviceChoices, page: Page, context: &Context<'_>) -> String {
+    choices
+        .data
+        .iter()
+        .find(|device| Some(device.id.as_str()) == context.filters.device)
+        .map_or_else(String::new, |device| current::scoped(device, page, context))
 }
 
 fn device_link(choices: &DeviceChoices, href: &str, id: &str) -> String {
@@ -730,7 +721,7 @@ pub(super) fn invitation(
     )
 }
 
-fn revocation_reason(locale: Locale, value: &str) -> String {
+pub(super) fn revocation_reason(locale: Locale, value: &str) -> String {
     if locale == Locale::En {
         return escape(value);
     }

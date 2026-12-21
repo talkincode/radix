@@ -93,7 +93,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Open bindings" => "未结束会话",
         "No devices match this filter." => "没有匹配此筛选条件的设备。",
         "Device inventory" => "设备清单",
-        "Owner disabled" => "所有者已停用",
+        "Owner disabled" => "所属账号已停用",
         "Awaiting credentials" => "等待签发证书",
         "Active" => "有效",
         "Disabled" => "已停用",
@@ -113,8 +113,8 @@ pub(super) fn chinese(message: &str) -> &str {
         "Device or NAS" => "设备名称、类型、编号或接入点",
         "Binding state" => "会话状态",
         "All bindings" => "全部状态",
-        "Open" => "未结束",
-        "Closed" => "已结束",
+        "Open" => "未收到结束记录",
+        "Closed" => "已记录结束",
         "Admission transport" => "认证协议",
         "All transports" => "全部传输方式",
         "Viewing a selected trace" => "正在查看所选追踪记录",
@@ -232,18 +232,26 @@ pub(super) fn chinese(message: &str) -> &str {
         "Action" => "操作",
         "Target" => "目标",
         "Records per page" => "每页条数",
-        "Time range (UTC)" => "时间范围（UTC）",
+        "Time zone" => "时区",
+        "This device" => "本机时间",
+        "Choose an end time at or after the start." => "结束时间不能早于开始时间。",
+        "This local time does not occur. Check the time or use UTC." => {
+            "这个本机时间不存在。请核对时间或改用 UTC。"
+        }
+        "This local time occurs twice. Use UTC to select the exact time." => {
+            "这个本机时间对应两个时刻。请改用 UTC 指定确切时间。"
+        }
         "From" => "开始时间",
         "Through" => "结束时间（含）",
         "Either bound is optional. The end includes the full selected minute." => {
-            "开始和结束时间均可留空。结束时间包含所选分钟的全部记录。"
+            "起止时间可留空，结束时间包含所选整分钟。"
         }
         "Apply filters" => "应用筛选",
         "Reset filters" => "重置筛选",
-        "Enter a valid UTC range. The start must be at or before the end." => {
-            "请输入有效的 UTC 时间范围。开始时间不能晚于结束时间。"
+        "Enter a valid time range. The start must be at or before the end." => {
+            "请输入有效的时间范围。开始时间不能晚于结束时间。"
         }
-        "Recorded (UTC)" => "记录时间（UTC）",
+        "Recorded at" => "记录时间",
         "Actor" => "执行者",
         "Detail" => "详情",
         "Operator events" => "操作记录",
@@ -276,8 +284,8 @@ pub(super) fn chinese(message: &str) -> &str {
         }
         "Certificate" => "证书",
         "Issuer" => "签发者",
-        "Valid from (UTC)" => "生效时间（UTC）",
-        "Expires (UTC)" => "到期时间（UTC）",
+        "Valid from" => "生效时间",
+        "Expires" => "到期时间",
         "Recorded status" => "记录状态",
         "Revoked" => "已撤销",
         "Expired" => "已过期",
@@ -285,7 +293,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Expiring soon" => "即将过期",
         "Stored" => "已保存",
         "No certificates match this view." => "没有匹配的证书。",
-        "Created (UTC)" => "创建时间（UTC）",
+        "Created" => "创建时间",
         "Redeemed" => "已使用",
         "Pending" => "待使用",
         "Renewal" => "续期",
@@ -360,11 +368,11 @@ pub(super) fn chinese(message: &str) -> &str {
             "请在交换机或接入点上核对会话，并在终端实测网络连通性。"
         }
         "Operator" => "操作员",
-        "Committed (UTC)" => "提交时间（UTC）",
+        "Committed at" => "提交时间",
         "Committed" => "已提交",
         "No device disable transactions are recorded in this view." => "暂无设备停用记录。",
-        "Revoked (UTC)" => "撤销时间（UTC）",
-        "Queued (UTC)" => "入队时间（UTC）",
+        "Revoked at" => "撤销时间",
+        "Queued at" => "入队时间",
         "No retained record" => "没有保留记录",
         "No certificate revocations are recorded in this view." => "没有匹配的证书撤销记录。",
         "Local revocation commits" => "本地撤销记录",
@@ -591,7 +599,88 @@ pub(super) fn chinese(message: &str) -> &str {
         "View certificates" => "查看证书",
         "Revocation and access status" => "撤销与断网",
         "Technical details and related pages" => "技术信息与关联页面",
-        "Access history" => "接入记录",
+        "Access history" => "历史接入记录",
+        "Current status" => "当前状态",
+        "Disable reason" => "停用原因",
+        "Disabled on" => "停用时间",
+        "Device setting" => "设备管理状态",
+        "New authentication" => "再次认证",
+        "Online now" => "当前在线状态",
+        "Unconfirmed" => "未确认",
+        "Checked" => "检查时间",
+        "View all" => "查看全部",
+        "Last expiry" => "最后一张证书到期于",
+        "Last valid certificate expires" => "有效证书最晚到期于",
+        "Valid / total certificates" => "有效证书 / 总数",
+        "Expired certificates" => "已过期证书",
+        "Needs attention" => "仅看待处理",
+        "Device attention" => "处理范围",
+        "Devices needing attention" => "待处理设备",
+        "No enabled devices need attention." => "已启用设备暂无待处理项。",
+        "Blocked by configuration" => "已禁止",
+        "Requirements not met" => "条件不满足",
+        "Cannot authenticate" => "无法通过",
+        "Renew soon" => "可用，需续期",
+        "Requirements met" => "本地条件满足",
+        "Local checks passed" => "本地检查通过",
+        "No certificate" => "尚无证书",
+        "Missing access policy" => "未配置接入策略",
+        "All certificates expired" => "证书全部过期",
+        "All certificates revoked" => "证书全部撤销",
+        "No valid certificate" => "没有有效证书",
+        "Certificate not yet valid" => "证书尚未生效",
+        "Missing certificate fingerprint" => "缺少证书指纹",
+        "Certificates expiring" => "证书即将到期",
+        "Valid" => "有效",
+        "Certificate status" => "证书当前状态",
+        "New access is disabled" => "已禁止新的接入",
+        "Local policy and credentials are in order" => "策略和证书满足本地认证条件",
+        "A certificate is due for renewal" => "请在到期前完成续期",
+        "New authentication is blocked" => "当前无法通过认证",
+        "Next step" => "处理建议",
+        "This device was retired. Leave access disabled." => "设备已退役，保持停用即可。",
+        "This device was retired. Check the switch for any remaining sessions." => {
+            "设备已退役。仍有会话未收到结束记录，请在交换机上核实是否已断开。"
+        }
+        "Keep access disabled. Check for remaining sessions on the switch and confirm that traffic stopped." => {
+            "保持停用，检查交换机上是否还有会话，并核实终端是否已断网。"
+        }
+        "Check the reason for disabling this device before considering any change." => {
+            "请先核对停用原因。若为计划内停用，无需恢复接入。"
+        }
+        "Check the owner's account with the administrator before restoring access." => {
+            "如需恢复接入，请先联系管理员核对所属账号。"
+        }
+        "Ask an administrator to assign a VLAN policy, then check the device certificates." => {
+            "请管理员分配 VLAN 策略，再检查设备证书。"
+        }
+        "Verify the device and complete initial enrollment before connecting." => {
+            "核对设备身份，完成首次登记并安装证书。"
+        }
+        "Check the revocation reason. Have an administrator verify the device before reissuing a certificate." => {
+            "核查撤销原因。如需恢复，请管理员核验设备身份后重新签发证书。"
+        }
+        "Expired certificates cannot be renewed. Ask an administrator to verify the device and reissue a certificate." => {
+            "过期证书不能直接续期。请管理员核验设备身份，重新签发并安装证书。"
+        }
+        "Check the device clock and retry after the certificate becomes valid." => {
+            "检查终端时间，等证书生效后重试。"
+        }
+        "Have an administrator verify the certificate and complete its registration." => {
+            "请管理员核验证书并补全登记信息。"
+        }
+        "Renew within seven days, before the last valid certificate expires." => {
+            "有效证书将在 7 天内全部到期，请在到期前续期并安装新证书。"
+        }
+        "If access fails, check the certificate installed on the device and the latest switch records." => {
+            "若仍无法接入，请核对终端使用的证书和交换机最近的认证记录。"
+        }
+        "No editable policy is available for this device." => "这台设备当前没有可编辑的策略。",
+        "Past results do not confirm current access or connectivity." => {
+            "历史记录仅反映当时的情况，无法确认设备现在是否在线。"
+        }
+        "Last successful authentication" => "上次认证通过",
+        "Allowed at that time" => "当时允许接入",
         "Last confirmed admission" => "最近认证成功",
         "Last granted VLAN" => "下发 VLAN",
         "Latest recorded session" => "最近会话记录",

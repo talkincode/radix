@@ -6,6 +6,9 @@ use crate::{
 use rusqlite::{OptionalExtension, Params, Row, Transaction, TransactionBehavior, params};
 use std::net::IpAddr;
 
+mod readiness;
+pub use readiness::{ConsoleCertificateState, ConsoleReadiness};
+
 const MAX_ROWS: u16 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +97,10 @@ pub struct ConsoleOperator {
 pub struct ConsoleOverview {
     pub device_count: i64,
     pub active_devices: i64,
+    /// Enabled devices and owners with missing or expiring local prerequisites.
+    pub attention_count: i64,
+    /// At most five devices, prioritizing blockers over renewal warnings.
+    pub attention_devices: Vec<ConsoleDevice>,
     pub open_bindings: i64,
     pub nas_count: i64,
     pub queued_revocations: i64,
@@ -116,7 +123,23 @@ pub struct ConsoleDevice {
     pub vlan: Option<u16>,
     pub policy_version: Option<i64>,
     pub credential_count: i64,
+    /// Counts are disjoint. Revocation takes precedence over dates and pins.
     pub revoked_credentials: i64,
+    pub expired_credentials: i64,
+    pub pending_credentials: i64,
+    pub unpinned_credentials: i64,
+    /// Unrevoked, in-date and fingerprinted. This includes expiring certificates.
+    pub usable_credentials: i64,
+    pub last_expired_at: Option<i64>,
+    pub next_valid_at: Option<i64>,
+    /// Latest expiry among currently usable certificates.
+    pub usable_until: Option<i64>,
+    pub readiness: ConsoleReadiness,
+    /// Unix time of the read, independent of historical authentication timestamps.
+    pub checked_at: i64,
+    /// Most recent disable audit metadata, only for callers with audit access.
+    pub disabled_reason: Option<String>,
+    pub disabled_at: Option<i64>,
     pub open_bindings: i64,
 }
 
@@ -204,6 +227,7 @@ pub struct ConsoleCertificate {
     pub not_before: i64,
     pub not_after: i64,
     pub revoked_at: Option<i64>,
+    pub state: ConsoleCertificateState,
 }
 
 #[derive(Debug)]
@@ -416,7 +440,17 @@ impl Store {
                 },
             )?;
             let decisions = crate::access::recent_decisions(tx, access, limit)?;
+            let (attention, attention_count) = readiness::devices(
+                tx,
+                access,
+                None,
+                None,
+                ConsolePage::first(limit.min(5)),
+                true,
+            )?;
             Ok(ConsoleOverview {
+                attention_count,
+                attention_devices: attention.data,
                 device_count,
                 active_devices,
                 open_bindings,
@@ -461,46 +495,20 @@ impl Store {
         exact: Option<&str>,
         window: ConsolePage,
     ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
-        self.console_read(auth, |tx, _| {
-            let (limit, offset) = window.sql()?;
-            check_text(query)?;
-            check_text(exact)?;
-            let rows = list(
-                tx,
-                "SELECT d.id,d.status='active',u.status='active',p.vlan_id,p.policy_version,
-                      (SELECT count(*) FROM certificates c WHERE c.device_id=d.id),
-                      (SELECT count(*) FROM certificates c JOIN certificate_revocations r
-                         ON r.cert_id=c.id WHERE c.device_id=d.id),
-                      (SELECT count(*) FROM certificates c JOIN grants g ON g.cert_id=c.id
-                         JOIN accounting_bindings b ON b.grant_id=g.id
-                         WHERE c.device_id=d.id AND b.closed_at IS NULL),
-                      profile.display_name, profile.device_type, coalesce(profile.profile_version,0)
-                 FROM devices d JOIN users u ON u.id=d.user_id
-                 LEFT JOIN device_policies p ON p.device_id=d.id
-                 LEFT JOIN device_profiles profile ON profile.device_id=d.id
-                 WHERE (?1 IS NULL OR instr(lower(d.id),lower(?1))>0
-                        OR instr(lower(profile.display_name),lower(?1))>0
-                        OR instr(lower(profile.device_type),lower(?1))>0)
-                   AND (?2 IS NULL OR d.id=?2)
-                 ORDER BY coalesce(profile.display_name,d.id) COLLATE NOCASE,d.id LIMIT ?3 OFFSET ?4",
-                params![query, exact, limit, offset],
-                |row| {
-                    Ok(ConsoleDevice {
-                        id: row.get(0)?,
-                        active: row.get(1)?,
-                        owner_active: row.get(2)?,
-                        vlan: row.get(3)?,
-                        policy_version: row.get(4)?,
-                        credential_count: row.get(5)?,
-                        revoked_credentials: row.get(6)?,
-                        open_bindings: row.get(7)?,
-                        display_name: row.get(8)?,
-                        device_type: row.get(9)?,
-                        profile_version: row.get(10)?,
-                    })
-                },
-            )?;
-            Ok(window.finish(rows))
+        self.console_read(auth, |tx, access| {
+            Ok(readiness::devices(tx, access, query, exact, window, false)?.0)
+        })
+    }
+
+    /// The same set as the dashboard attention count, sorted with blockers first.
+    pub fn console_devices_attention_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        query: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
+        self.console_read(auth, |tx, access| {
+            Ok(readiness::devices(tx, access, query, None, window, true)?.0)
         })
     }
 
@@ -760,27 +768,7 @@ impl Store {
         self.console_read(auth, |tx, _| {
             let (limit, offset) = window.sql()?;
             check_text(device)?;
-            let certificates = list(
-                tx,
-                "SELECT CAST(c.rowid AS TEXT),c.device_id,
-                        CASE WHEN length(c.issuer_id)>16 THEN substr(c.issuer_id,1,16)||'…'
-                             ELSE c.issuer_id END,
-                        c.not_before,c.not_after,r.revoked_at
-                 FROM certificates c LEFT JOIN certificate_revocations r ON r.cert_id=c.id
-                 WHERE ?1 IS NULL OR c.device_id=?1
-                 ORDER BY c.not_before DESC,c.rowid DESC LIMIT ?2 OFFSET ?3",
-                params![device, limit, offset],
-                |row| {
-                    Ok(ConsoleCertificate {
-                        id: row.get(0)?,
-                        device_id: row.get(1)?,
-                        issuer_id: row.get(2)?,
-                        not_before: row.get(3)?,
-                        not_after: row.get(4)?,
-                        revoked_at: row.get(5)?,
-                    })
-                },
-            )?;
+            let certificates = readiness::certificates(tx, device, limit, offset)?;
             let invitations = list(
                 tx,
                 "SELECT i.device_id,i.renewal,i.created_at,i.expires_at,s.issued_at
@@ -1061,6 +1049,243 @@ mod tests {
                  (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
         )?;
         Ok(Store(db))
+    }
+
+    fn inspect_device(store: &Store, id: &str) -> ConsoleDevice {
+        store
+            .console_devices(&VIEWER, None, Some(id), 1)
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn readiness_uses_inclusive_eap_dates_and_a_seven_day_warning() {
+        let store = fixture().unwrap();
+        store.0.execute_batch(
+            "INSERT INTO certificate_fingerprints VALUES ('private-fingerprint-for-a',zeroblob(32));
+             INSERT INTO certificates VALUES ('week','ca',x'03','user','lab-empty',1,604900);
+             INSERT INTO certificate_fingerprints VALUES ('week',randomblob(32));",
+        ).unwrap();
+        let status = |device: &str, now: i64| -> String {
+            store
+                .0
+                .query_row(
+                    &format!(
+                        "WITH clock(checked_at) AS (VALUES (?2)), {}
+                          SELECT state FROM records",
+                        readiness::CERTIFICATES
+                    ),
+                    params![device, now],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(status("lab-a", 0), "pending");
+        assert_eq!(status("lab-a", 1), "expiring");
+        assert_eq!(status("lab-a", 100), "expiring");
+        assert_eq!(status("lab-a", 101), "expired");
+        assert_eq!(status("lab-empty", 99), "valid");
+        assert_eq!(status("lab-empty", 100), "expiring");
+    }
+
+    #[test]
+    fn readiness_distinguishes_expired_credentials_from_disabled_devices_and_history() {
+        let mut store = fixture().unwrap();
+        let old = inspect_device(&store, "lab-a");
+        assert_eq!(old.readiness, ConsoleReadiness::Expired);
+        assert_eq!(old.last_expired_at, Some(100));
+        assert_eq!(
+            (
+                old.expired_credentials,
+                old.usable_credentials,
+                old.open_bindings
+            ),
+            (1, 0, 1)
+        );
+        assert!(old.checked_at > 100);
+        assert_eq!(
+            inspect_device(&store, "lab-empty").readiness,
+            ConsoleReadiness::NoPolicy
+        );
+        store
+            .revoke_device(&ADMIN, "lab-b", RevocationReason::Retired)
+            .unwrap();
+        let retired = inspect_device(&store, "lab-b");
+        assert_eq!(retired.readiness, ConsoleReadiness::Disabled);
+        assert_eq!(retired.disabled_reason.as_deref(), Some("retired"));
+        assert!(retired.disabled_at.is_some());
+        assert!(retired.owner_active);
+        assert_eq!(
+            (retired.revoked_credentials, retired.expired_credentials),
+            (1, 0)
+        );
+        assert_eq!(
+            store
+                .console_enrollment(&VIEWER, Some("lab-b"), 1)
+                .unwrap()
+                .certificates[0]
+                .state,
+            ConsoleCertificateState::Revoked
+        );
+        store.0.execute_batch(
+            "INSERT INTO browser_operators VALUES
+                ('observer','observer','$argon2id$synthetic-test-record',zeroblob(16),1,0,'viewer',1);
+             INSERT INTO users VALUES ('former','former','disabled');
+             INSERT INTO devices VALUES ('old','former','active');",
+        ).unwrap();
+        let restricted = OperatorAuth::Browser {
+            id: "observer",
+            revision: 1,
+        };
+        let redacted = store
+            .console_devices(restricted, None, Some("lab-b"), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(redacted.readiness, ConsoleReadiness::Disabled);
+        assert_eq!(
+            (redacted.disabled_reason, redacted.disabled_at),
+            (None, None)
+        );
+        assert_eq!(
+            inspect_device(&store, "old").readiness,
+            ConsoleReadiness::OwnerDisabled
+        );
+        let overview = store.console_overview(restricted, 10).unwrap();
+        assert_eq!(overview.attention_count, 2);
+        assert_eq!(overview.attention_devices.len(), 2);
+        assert!(
+            overview
+                .attention_devices
+                .iter()
+                .all(|device| device.active && device.owner_active)
+        );
+        assert!(matches!(
+            store.console_devices_attention_page(&[0; 32], None, ConsolePage::first(10)),
+            Err(ConsoleError::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn revoked_credentials_do_not_mask_expired_ones_on_an_enabled_device() {
+        let store = fixture().unwrap();
+        store
+            .0
+            .execute_batch(
+                "INSERT INTO certificates VALUES ('extra','ca',x'22','user','lab-a',1,200);
+             INSERT INTO certificate_revocations VALUES ('extra','operator','lost',150);",
+            )
+            .unwrap();
+        let device = inspect_device(&store, "lab-a");
+        assert_eq!(device.readiness, ConsoleReadiness::Expired);
+        assert_eq!(device.last_expired_at, Some(100));
+        assert_eq!(
+            (device.revoked_credentials, device.expired_credentials),
+            (1, 1)
+        );
+        store
+            .0
+            .execute_batch(
+                "INSERT INTO certificate_revocations VALUES
+                ('private-fingerprint-for-a','operator','lost',150);",
+            )
+            .unwrap();
+        let blocked = inspect_device(&store, "lab-a");
+        assert_eq!(blocked.readiness, ConsoleReadiness::Revoked);
+        assert_eq!(blocked.revoked_credentials, blocked.credential_count);
+        assert_eq!(blocked.last_expired_at, None);
+    }
+
+    #[test]
+    fn attention_includes_blockers_before_expiry_and_counts_beyond_the_first_page() {
+        let store = fixture().unwrap();
+        store.0.execute_batch(
+            "INSERT INTO device_policies VALUES ('lab-empty',30,1);
+             INSERT INTO certificates VALUES
+                ('soon','ca',x'11','user','lab-a',1,unixepoch()+86400),
+                ('future','ca',x'12','user','lab-b',unixepoch()+86400,unixepoch()+864000),
+                ('missing-pin','ca',x'13','user','lab-b',1,unixepoch()+864000),
+                ('retired','ca',x'14','user','lab-b',1,unixepoch()+864000);
+             INSERT INTO certificate_revocations VALUES ('retired','operator','retired',unixepoch());
+             INSERT INTO certificate_fingerprints VALUES ('soon',zeroblob(32)),('future',randomblob(32));
+             WITH RECURSIVE ids(idx) AS (VALUES (1) UNION ALL SELECT idx+1 FROM ids WHERE idx<102)
+             INSERT INTO devices SELECT 'new-'||idx,'user','active' FROM ids;",
+        ).unwrap();
+        let soon = inspect_device(&store, "lab-a");
+        assert_eq!(soon.readiness, ConsoleReadiness::Expiring);
+        assert_eq!((soon.usable_credentials, soon.expired_credentials), (1, 1));
+        assert_eq!(
+            inspect_device(&store, "lab-empty").readiness,
+            ConsoleReadiness::NoCertificate
+        );
+        let mixed = inspect_device(&store, "lab-b");
+        assert_eq!(mixed.readiness, ConsoleReadiness::Unpinned);
+        assert_eq!(
+            (
+                mixed.pending_credentials,
+                mixed.unpinned_credentials,
+                mixed.revoked_credentials,
+                mixed.expired_credentials
+            ),
+            (1, 1, 1, 1)
+        );
+        let states: Vec<_> = store
+            .console_enrollment(&VIEWER, Some("lab-b"), 10)
+            .unwrap()
+            .certificates
+            .iter()
+            .map(|c| c.state)
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ConsoleCertificateState::NotYetValid,
+                ConsoleCertificateState::Revoked,
+                ConsoleCertificateState::Unpinned,
+                ConsoleCertificateState::Expired
+            ]
+        );
+        let overview = store.console_overview(&ADMIN, 10).unwrap();
+        assert_eq!(overview.attention_count, 105);
+        assert_eq!(overview.attention_devices.len(), 5);
+        assert_eq!(overview.attention_devices[0].id, "lab-b");
+        let last = store
+            .console_devices_attention_page(
+                &VIEWER,
+                None,
+                ConsolePage {
+                    limit: 1,
+                    offset: 104,
+                },
+            )
+            .unwrap();
+        assert_eq!(last.data[0].id, "lab-a");
+        assert!(!last.has_next);
+        store.0.execute_batch(
+            "INSERT INTO certificates VALUES ('new','ca',x'15','user','lab-a',1,unixepoch()+864000);
+             INSERT INTO certificate_fingerprints VALUES ('new',randomblob(32));
+             INSERT INTO certificate_revocations VALUES ('missing-pin','operator','retired',unixepoch());",
+        ).unwrap();
+        let renewed = inspect_device(&store, "lab-a");
+        assert_eq!(renewed.readiness, ConsoleReadiness::Ready);
+        assert_eq!(renewed.usable_credentials, 2);
+        assert!(renewed.usable_until > soon.usable_until);
+        assert_eq!(
+            inspect_device(&store, "lab-b").readiness,
+            ConsoleReadiness::NotYetValid
+        );
+        assert_eq!(
+            store.console_overview(&ADMIN, 1).unwrap().attention_count,
+            104
+        );
+        assert!(
+            store
+                .console_devices_attention_page(&VIEWER, Some("LAB-A"), ConsolePage::first(10))
+                .unwrap()
+                .data
+                .is_empty()
+        );
     }
 
     #[test]

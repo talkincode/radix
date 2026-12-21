@@ -56,15 +56,15 @@ for (const form of document.querySelectorAll("form[data-operator-access]")) {
   syncAccess();
 }
 
-function accessWallTime(date, local) {
+function wallMinute(date, local) {
   const time = local ? date.getTime() - date.getTimezoneOffset() * 60_000 : date.getTime();
-  return new Date(time).toISOString().slice(0, 16);
+  return new Date(time).toISOString().slice(0, -8);
 }
 
-function accessLocalTime(input, form) {
+function localInstant(input, zone) {
   const date = new Date(input.value);
-  if (!Number.isFinite(date.getTime()) || accessWallTime(date, true) !== input.value) {
-    input.setCustomValidity(form.dataset.accessInvalidTime);
+  if (!Number.isFinite(date.getTime()) || wallMinute(date, true) !== input.value) {
+    input.setCustomValidity(zone.dataset.invalidTime);
     return null;
   }
   const offset = date.getTimezoneOffset();
@@ -74,8 +74,8 @@ function accessLocalTime(input, form) {
     const adjacentOffset = new Date(date.getTime() + days * 86_400_000).getTimezoneOffset();
     if (adjacentOffset === offset) continue;
     const other = new Date(date.getTime() + (adjacentOffset - offset) * 60_000);
-    if (accessWallTime(other, true) === input.value) {
-      input.setCustomValidity(form.dataset.accessAmbiguousTime);
+    if (wallMinute(other, true) === input.value) {
+      input.setCustomValidity(zone.dataset.ambiguousTime);
       return null;
     }
   }
@@ -127,43 +127,85 @@ for (const toggle of document.querySelectorAll("[data-access-toggle]")) {
 }
 
 const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-for (const clock of document.querySelectorAll("[data-access-clock]")) {
-  if (localZone) clock.textContent = localZone;
+const clockKey = "radix.console.timezone";
+
+function preferredClock() {
+  if (!localZone) return "utc";
+  try {
+    return sessionStorage.getItem(clockKey) === "utc" ? "utc" : "local";
+  } catch {
+    return "local";
+  }
 }
 
-for (const form of document.querySelectorAll("form[data-access-filters]")) {
+function displayTimes(mode) {
+  const local = mode === "local";
+  for (const clock of document.querySelectorAll("[data-access-clock]")) {
+    clock.textContent = local && localZone ? localZone : "UTC";
+  }
+  for (const slot of document.querySelectorAll("[data-access-time]")) {
+    const time = slot.querySelector("time[datetime]");
+    if (!time) continue;
+    const date = new Date(time.dateTime);
+    if (!Number.isFinite(date.getTime())) continue;
+    const offset = local ? -date.getTimezoneOffset() : 0;
+    const hours = String(Math.trunc(Math.abs(offset) / 60)).padStart(2, "0");
+    const minutes = String(Math.abs(offset) % 60).padStart(2, "0");
+    time.title = time.dateTime;
+    time.textContent = `${wallMinute(date, local).replace("T", " ")}:${time.dateTime.slice(17, 19)}`;
+    slot.querySelector("[data-access-time-zone]").textContent =
+      offset === 0 ? "UTC" : `UTC${offset > 0 ? "+" : "-"}${hours}:${minutes}`;
+  }
+}
+
+const initialClock = preferredClock();
+displayTimes(initialClock);
+
+for (const zone of document.querySelectorAll("[data-access-zone]")) {
+  const form = zone.form;
   const range = form.elements.namedItem("range");
-  const zone = form.querySelector("[data-access-zone]");
   const fields = form.querySelector("[data-access-custom]");
   const inputs = ["from", "to"].map((name) => form.elements.namedItem(name));
-  const utcLabels = form.querySelectorAll("[data-access-utc]");
+  const [from, to] = inputs;
   const local = zone.querySelector('[value="local"]');
   if (localZone) local.textContent += ` (${localZone})`;
+  zone.value = initialClock;
   form.querySelector("[data-access-zone-field]").hidden = false;
-  form.querySelector("[data-access-minute]").hidden = false;
-  const [from, to] = inputs;
+  const minute = form.querySelector("[data-access-minute]");
+  if (minute) minute.hidden = false;
+
+  // The server always sends and receives UTC, including when scripts are disabled.
+  const displayMinute = (utc) => utc && zone.value === "local"
+    ? wallMinute(new Date(`${utc}Z`), true) : utc;
 
   for (const input of inputs) {
-    if (input.value) input.value = accessWallTime(new Date(`${input.value}Z`), true);
+    input.value = displayMinute(input.defaultValue);
     input.addEventListener("input", () => {
       input.setCustomValidity("");
       to.setCustomValidity("");
     });
   }
 
-  // Keep the submitted search visible on small screens, even as the
-  // operator edits the next search. Use only the applied filter values.
+  // Keep the applied search visible while editing the next one.
   const summary = form.previousElementSibling;
+  const syncLabels = () => {
+    for (const label of form.querySelectorAll("[data-access-utc]")) label.hidden = zone.value === "local";
+  };
+  syncLabels();
+  let showSummary = () => {};
   if (summary?.matches(".rx-filter-summary")) {
     const nas = form.elements.namedItem("nas");
     const status = form.elements.namedItem("status");
-    const time = range.value === "custom"
-      ? [from.value, to.value !== from.value && to.value].filter(Boolean).join(" – ").replaceAll("T", " ")
-      : range.selectedOptions[0].textContent;
-    summary.querySelector("span").textContent = [
-      time, nas.value || nas.selectedOptions?.[0]?.textContent || nas.placeholder,
-      status.value && status.selectedOptions[0].textContent,
-    ].filter(Boolean).join(" · ");
+    const applied = [nas.value || nas.selectedOptions?.[0]?.textContent || nas.placeholder,
+      status.value && status.selectedOptions[0].textContent];
+    const relative = range.value === "custom" ? null : range.selectedOptions[0].textContent;
+    showSummary = () => {
+      const times = [...new Set(inputs.map((input) => input.defaultValue).filter(Boolean))];
+      const suffix = zone.value === "utc" ? " UTC" : "";
+      const time = relative || times.map(displayMinute).join(" – ").replaceAll("T", " ") + suffix;
+      summary.querySelector("span").textContent = [time, ...applied].filter(Boolean).join(" · ");
+    };
+    showSummary();
     const update = (expanded) => {
       summary.setAttribute("aria-expanded", String(expanded));
       summary.querySelector("strong").textContent = expanded ? summary.dataset.collapse : summary.dataset.edit;
@@ -173,73 +215,69 @@ for (const form of document.querySelectorAll("form[data-access-filters]")) {
     summary.addEventListener("click", () => update(summary.getAttribute("aria-expanded") === "false"));
   }
 
-  const syncRange = () => {
-    const custom = range.value === "custom";
-    fields.hidden = !custom;
-    for (const input of inputs) {
-      input.disabled = !custom;
-      input.required = custom && input === from;
-      input.setCustomValidity("");
-    }
-  };
-  const syncLabels = () => {
-    for (const label of utcLabels) label.hidden = zone.value === "local";
-  };
-  range.addEventListener("change", syncRange);
-  syncRange();
-  syncLabels();
+  if (range) {
+    const syncRange = () => {
+      const custom = range.value === "custom";
+      fields.hidden = !custom;
+      for (const input of inputs) {
+        input.disabled = !custom;
+        input.required = custom && input === from;
+        input.setCustomValidity("");
+      }
+    };
+    range.addEventListener("change", syncRange);
+    syncRange();
+  }
 
   zone.addEventListener("change", () => {
     const showLocal = zone.value === "local";
     for (const input of inputs) {
       if (!input.value) continue;
-      const date = showLocal ? new Date(`${input.value}Z`) : accessLocalTime(input, form);
-      input.value = date && Number.isFinite(date.getTime()) ? accessWallTime(date, showLocal) : "";
+      // A UTC link may land in a repeated minute. Switching back to UTC
+      // must restore the original instant, even if the clock was set back.
+      const original = new Date(`${input.defaultValue}Z`);
+      const unchanged = input.defaultValue && wallMinute(original, true) === input.value;
+      const date = showLocal ? new Date(`${input.value}Z`) : unchanged ? original : localInstant(input, zone);
+      input.value = date && Number.isFinite(date.getTime()) ? wallMinute(date, showLocal) : "";
       input.setCustomValidity("");
     }
+    try {
+      sessionStorage.setItem(clockKey, zone.value);
+    } catch {
+      // The selector still works on this page with browser storage blocked.
+    }
     syncLabels();
+    showSummary();
+    displayTimes(zone.value);
   });
 
   form.addEventListener("submit", (event) => {
-    if (range.value !== "custom") return;
+    if (range && range.value !== "custom") return;
     if (zone.value === "local") {
       for (const input of inputs) {
-        if (!input.value || accessLocalTime(input, form)) continue;
+        if (!input.value || localInstant(input, zone)) continue;
         event.preventDefault();
         input.reportValidity();
         return;
       }
     }
-    if (to.value && to.valueAsNumber < from.valueAsNumber) {
+    if (from.value && to.value && to.valueAsNumber < from.valueAsNumber) {
       event.preventDefault();
-      to.setCustomValidity(form.dataset.accessOrder);
+      to.setCustomValidity(zone.dataset.order);
       to.reportValidity();
     }
   });
 
   form.addEventListener("formdata", ({ formData }) => {
-    if (range.value !== "custom") return;
+    if (range && range.value !== "custom") return;
     if (zone.value === "local") {
       for (const input of inputs) {
         if (!input.value) continue;
-        const date = accessLocalTime(input, form);
-        if (date) formData.set(input.name, accessWallTime(date, false));
+        const date = localInstant(input, zone);
+        if (date) formData.set(input.name, wallMinute(date, false));
       }
     }
-    if (!to.value) formData.set("to", formData.get("from"));
+    // Audit accepts open-ended searches. A single access time means one minute.
+    if (range && !to.value) formData.set("to", formData.get("from"));
   });
-}
-
-for (const slot of document.querySelectorAll("[data-access-time]")) {
-  const time = slot.querySelector("time[datetime]");
-  if (!time) continue;
-  const date = new Date(time.dateTime);
-  if (!Number.isFinite(date.getTime())) continue;
-  const offset = -date.getTimezoneOffset();
-  const hours = String(Math.trunc(Math.abs(offset) / 60)).padStart(2, "0");
-  const minutes = String(Math.abs(offset) % 60).padStart(2, "0");
-  time.title = `${time.textContent} UTC`;
-  time.textContent = `${accessWallTime(date, true).replace("T", " ")}:${time.dateTime.slice(17, 19)}`;
-  slot.querySelector("[data-access-time-zone]").textContent =
-    offset === 0 ? "UTC" : `UTC${offset > 0 ? "+" : "-"}${hours}:${minutes}`;
 }

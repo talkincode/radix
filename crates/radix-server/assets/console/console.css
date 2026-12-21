@@ -12,6 +12,7 @@
   --rx-muted: light-dark(#615f74, #afaabe);
   --rx-accent: light-dark(#6938ba, #c09aff);
   --rx-link: light-dark(#265ea8, #82c2ff);
+  --rx-info-fill: light-dark(#e7f1ff, #1e3249);
   --rx-accent-fill: light-dark(#f0eafa, #302440);
   --rx-accent-ring: light-dark(#cfb9fe, #594075);
   --rx-good: light-dark(#076a44, #6fe3aa);
@@ -309,7 +310,7 @@ form[aria-busy="true"] .rx-button { opacity: .62; cursor: wait; }
 .rx-audit-criteria { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(8rem, .5fr); gap: 10px; }
 .rx-audit-time { min-inline-size: 0; margin: 0; padding: 8px 10px 10px; border: 1px solid var(--rx-line); border-radius: 8px; }
 .rx-audit-time legend { padding-inline: 4px; font-size: 13px; font-weight: 650; }
-.rx-audit-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+.rx-audit-dates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr)); gap: 8px 10px; }
 .rx-audit-time p { margin-block-start: 7px; font-size: 12px; }
 .rx-audit-filters :is(.rx-input, .rx-select) { inline-size: 100%; }
 .rx-audit-filter-actions { justify-content: flex-end; }
@@ -324,7 +325,7 @@ pre { margin: 0; white-space: pre-wrap; }
 .rx-badge.rx-good, .rx-notice.rx-good { color: var(--rx-good); background: var(--rx-good-fill); }
 .rx-badge.rx-warn, .rx-notice.rx-warn { color: var(--rx-warn); background: var(--rx-warn-fill); }
 .rx-badge.rx-bad, .rx-notice.rx-bad { color: var(--rx-bad); background: var(--rx-bad-fill); }
-.rx-badge.rx-info, .rx-notice.rx-info { color: var(--rx-accent); background: var(--rx-accent-fill); }
+.rx-badge.rx-info, .rx-notice.rx-info { color: var(--rx-link); background: var(--rx-info-fill); }
 .rx-table-wrap { max-width: 100%; overflow-x: auto; }
 .rx-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .rx-table :is(th, td) { padding: 8px 10px; border-bottom: 1px solid var(--rx-line); text-align: start; vertical-align: middle; overflow-wrap: anywhere; }
@@ -351,8 +352,6 @@ pre { margin: 0; white-space: pre-wrap; }
 .rx-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; }
 .rx-metric { padding: 11px 13px; color: var(--rx-text); text-align: start; text-decoration: none; }
 a.rx-metric:hover { border-color: var(--rx-accent); }
-.rx-metric.rx-pending strong { color: var(--rx-warn); }
-.rx-metric.rx-pending > span::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--rx-warn); margin: 0 6px 2px 0; }
 .rx-shell :is(.rx-metric, .rx-nav a, .rx-brand, .rx-account-trigger):hover { text-decoration: none; }
 .rx-metric > span { display: block; color: var(--rx-muted); font-size: 12px; line-height: 1.3; }
 .rx-metric strong { display: block; margin-top: 3px; font-size: 22px; font-weight: 620; line-height: 1.2; font-variant-numeric: tabular-nums; letter-spacing: -.035em; }

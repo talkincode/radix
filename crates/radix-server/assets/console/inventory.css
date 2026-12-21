@@ -64,8 +64,8 @@
 
 @media (max-width: 755px) {
   /* Keep the ticket and its address records together above the editable profile. */
-  .rx-device-grid { reading-flow: grid-rows; }
-  .rx-device-grid > section:nth-child(n + 3):has(.rx-facts) { order: -1; }
+  .rx-device-sections { reading-flow: grid-rows; }
+  .rx-device-sections .rx-history { order: -1; }
 }
 
 @media (max-width: 570px) {
@@ -84,4 +84,72 @@
   .rx-device-tabs .rx-button { font-size: 12px; }
   .rx-device-grid:lang(zh) .rx-facts dt { padding-inline-end: 4px; }
   .rx-session-filter .rx-button { width: 100%; }
+}
+
+/* Status is a snapshot of local checks. Keep history visually separate. */
+.rx-current {
+  --state: var(--rx-muted);
+  border-inline-start: 3px solid var(--state);
+  background: linear-gradient(100deg, color-mix(in srgb, var(--state) 6%, transparent), transparent 68%), var(--rx-panel);
+}
+.rx-current:is([data-device-state="expired"], [data-device-state="revoked"], [data-device-state="unverified"]) { --state: var(--rx-bad); }
+.rx-current:is([data-device-state="missing"], [data-device-state="expiring"], [data-device-state="pending"], [data-device-state="policy"]) { --state: var(--rx-warn); }
+.rx-current[data-device-state="ready"] { --state: var(--rx-good); }
+.rx-state-head, .rx-state-head h2, .rx-state-strip > div, .rx-history-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+}
+.rx-state-head { justify-content: space-between; }
+.rx-state-head h2 { font-size: 16px; }
+.rx-state-head .rx-muted, .rx-state-date, .rx-history-heading .rx-muted { font-size: 12px; }
+.rx-state-head .rx-badge { font-size: 13px; font-weight: 600; }
+.rx-current p, .rx-state-strip p { margin-block-start: 5px; }
+.rx-state-strip { overflow-wrap: anywhere; }
+.rx-state-strip .rx-muted { font-size: 12px; }
+.rx-state-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 10px 0 0;
+  padding-block-start: 9px;
+  gap: 9px 14px;
+  border-block-start: 1px solid var(--rx-line);
+}
+.rx-state-grid dt, .rx-state-date { color: var(--rx-muted); }
+.rx-state-grid dt { font-size: 12px; }
+.rx-state-grid dd { margin: 3px 0 0; }
+[data-valid-count], [data-attention-count] { font-variant-numeric: tabular-nums; font-weight: 600; }
+.rx-state-grid [data-valid-count] { font-size: 15px; }
+.rx-state-date { display: block; margin-block-start: 8px; }
+.rx-history-heading { margin-block: 1px 8px; }
+.rx-history-heading h2 { flex-shrink: 0; }
+.rx-history .rx-panel-head h2::before { background: var(--rx-muted); }
+.rx-worklist { margin: 0; padding: 0; list-style: none; }
+.rx-worklist li {
+  display: grid;
+  grid-template-columns: minmax(0, 26%) minmax(0, 17%) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  padding: 6px 0;
+  border-block-start: 1px solid var(--rx-line);
+  overflow-wrap: anywhere;
+}
+.rx-worklist li:last-child { padding-block-end: 0; }
+.rx-worklist li > div a { font-weight: 600; }
+[data-attention-count] { margin-inline-start: 4px; color: var(--rx-muted); }
+.rx-inventory-filter:has([name="status"]) .rx-field:last-of-type { flex: 0 1 12rem; }
+@media (min-width: 756px) {
+  .rx-table:has([data-device-state]) tr > :last-child { width: 35%; }
+}
+@media (max-width: 900px) {
+  .rx-state-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .rx-worklist li { grid-template-columns: minmax(0,1fr) minmax(0,37%); }
+  .rx-worklist li > [data-device-state] { justify-self: end; }
+  .rx-worklist li > .rx-muted { grid-column: 1 / -1; font-size: 12px; }
+}
+@media (max-width: 570px) {
+  .rx-state-head h2 { font-size: 15px; }
+  .rx-state-head { gap: 4px; }
+  .rx-inventory-filter:has([name="status"]) .rx-field:first-child { flex-basis: 100%; }
 }
