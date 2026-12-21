@@ -284,6 +284,10 @@ enum Action {
         renewal: bool,
         recovery: bool,
     },
+    ReplaceCredential {
+        device: String,
+        ttl_secs: u32,
+    },
     CreateUser {
         user_id: String,
         username: String,
@@ -317,7 +321,7 @@ impl Action {
             | Self::CreateDevice { .. }
             | Self::ReassignDevice { .. } => Page::Devices,
             Self::Policy { .. } => Page::Policies,
-            Self::Invite { .. } => Page::Credentials,
+            Self::Invite { .. } | Self::ReplaceCredential { .. } => Page::Credentials,
             Self::Revoke { .. } => Page::Enforcement,
         }
     }
@@ -335,6 +339,7 @@ enum Applied {
         token: Zeroizing<[u8; 32]>,
         ttl_secs: u32,
         self_service: bool,
+        replaced_revoked: Option<u64>,
     },
     Revoke(String, Revocation),
 }
@@ -497,6 +502,33 @@ impl Job {
                     token: invitation,
                     ttl_secs: *ttl_secs,
                     self_service: digest.is_none(),
+                    replaced_revoked: None,
+                })
+            }
+            Action::ReplaceCredential { device, ttl_secs } => {
+                if !identity.access.allows(OperatorCapability::IssueInvitation)
+                    || !identity.access.allows(OperatorCapability::RevokeDevice)
+                {
+                    return Err(Error::Forbidden);
+                }
+                let records = db.console_devices(identity.auth(), None, Some(device), 1)?;
+                let record = records.first().ok_or(Error::Conflict)?;
+                if !can_replace_credentials(record) {
+                    return Err(Error::RenewalUnavailable);
+                }
+                let invitation = secret().ok_or(Error::Storage)?;
+                let revoked = db
+                    .replace_credentials_as(identity.auth(), device, &invitation, *ttl_secs)
+                    .map_err(|error| match error {
+                        EnrollmentError::Forbidden => Error::Conflict,
+                        EnrollmentError::Storage => Error::Storage,
+                    })?;
+                Ok(Applied::Invite {
+                    device: device.clone(),
+                    token: invitation,
+                    ttl_secs: *ttl_secs,
+                    self_service: true,
+                    replaced_revoked: Some(revoked),
                 })
             }
             Action::CreateUser { user_id, username } => {
@@ -1172,12 +1204,14 @@ impl Console {
                         token,
                         ttl_secs,
                         self_service,
+                        replaced_revoked,
                     }) => {
                         let data = PageData::InvitationIssued {
                             device,
                             token: hex(&token),
                             ttl_secs: ttl_secs.into(),
                             self_service,
+                            replaced_revoked,
                             console_origin: origin.clone(),
                         };
                         Ok(Response::html(
@@ -1818,11 +1852,41 @@ impl Console {
                         Some("on") => true,
                         Some(_) => return Err(Error::Invalid),
                     };
-                    let ticket_mode = match form.get("mode") {
-                        Some("ticket") => true,
-                        Some("csr") | None => false,
+                    let mode = match form.get("mode") {
+                        Some("ticket") => "ticket",
+                        Some("replace") => "replace",
+                        Some("csr") | None => "csr",
                         Some(_) => return Err(Error::Invalid),
                     };
+                    if mode == "replace" {
+                        if !identity.access.allows(OperatorCapability::RevokeDevice) {
+                            return Err(Error::Forbidden);
+                        }
+                        if allow_expired
+                            || form.get("csr_sha256").is_some_and(|v| !v.trim().is_empty())
+                        {
+                            return Err(Error::Invalid);
+                        }
+                        let ttl_secs: u32 = form
+                            .get("ttl_secs")
+                            .and_then(|value| value.parse().ok())
+                            .filter(|ttl| (1..=3600).contains(ttl))
+                            .ok_or(Error::Invalid)?;
+                        db.console_policy(identity.auth(), &device, 1)?;
+                        let record = db
+                            .console_devices(identity.auth(), None, Some(&device), 1)?
+                            .pop()
+                            .ok_or(Error::Missing)?;
+                        if !can_replace_credentials(&record) {
+                            return Err(Error::RenewalUnavailable);
+                        }
+                        let review = Review::ReplaceCredential {
+                            device: record,
+                            ttl_secs: ttl_secs.into(),
+                        };
+                        return Ok((Action::ReplaceCredential { device, ttl_secs }, review));
+                    }
+                    let ticket_mode = mode == "ticket";
                     let digest = if ticket_mode {
                         if form.get("csr_sha256").is_some_and(|v| !v.trim().is_empty()) {
                             return Err(Error::Invalid);
@@ -1930,6 +1994,10 @@ fn can_invite_recovery(device: &radix_store::ConsoleDevice) -> bool {
 
 pub(super) fn can_prepare_invitation(device: &radix_store::ConsoleDevice) -> bool {
     can_invite(device) || can_invite_recovery(device)
+}
+
+pub(super) fn can_replace_credentials(device: &radix_store::ConsoleDevice) -> bool {
+    device.active && device.owner_active && device.vlan.is_some() && device.credential_count > 0
 }
 
 fn review_policy(

@@ -1,4 +1,7 @@
-use super::{super::can_prepare_invitation, *};
+use super::{
+    super::{can_prepare_invitation, can_replace_credentials},
+    *,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn credentials(
@@ -194,6 +197,81 @@ pub(super) fn credentials(
     } else {
         format!(r#"<div class="rx-muted">{form}</div>"#)
     };
+    let can_replace = can_issue && context.allows(OperatorCapability::RevokeDevice);
+    let replaceable_devices: Vec<&ConsoleDevice> = choices
+        .data
+        .iter()
+        .filter(|d| can_replace_credentials(d))
+        .collect();
+    let selected_replaceable = context
+        .filters
+        .device
+        .is_some_and(|id| replaceable_devices.iter().any(|d| d.id == id));
+    let replace_available = match context.filters.device {
+        Some(_) => selected_replaceable,
+        None => !replaceable_devices.is_empty() || choices.has_next,
+    };
+    let replace_section = if can_replace && replace_available {
+        let open_attr = if selected_replaceable { " open" } else { "" };
+        let current = context.filters.device.unwrap_or("");
+        let mut options = String::new();
+        for d in &replaceable_devices {
+            let id = escape(&d.id);
+            let label = [
+                d.display_name.as_deref(),
+                d.device_type.as_deref(),
+                Some(d.id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(escape)
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let selected = if current == d.id { " selected" } else { "" };
+            let _ = write!(
+                options,
+                r#"<option value="{id}"{selected}>{label}</option>"#
+            );
+        }
+        let dev_input = if choices.has_next {
+            format!(
+                r#"<label class="rx-field"><span>{}</span><input class="rx-input rx-code" name="device" value="{}" maxlength="64" required></label>"#,
+                locale.text("Device ID"),
+                escape(current),
+            )
+        } else {
+            format!(
+                r#"<label class="rx-field"><span>{}</span><select class="rx-input" name="device" required><option value="">{}</option>{options}</select></label>"#,
+                locale.text("Device"),
+                locale.text("Select a device"),
+            )
+        };
+        format!(
+            r#"<details id="replace"{open_attr}><summary>{title}</summary><div class="rx-stack">
+            <p class="rx-muted">{note}</p>
+            <form class="rx-stack" method="post" action="/console/credentials/review">{}
+            <input type="hidden" name="mode" value="replace">
+            {dev_input}
+            <label class="rx-field"><span>{lifetime}</span>
+              <select class="rx-input" name="ttl_secs">
+                <option value="900" selected>{ttl15}</option>
+                <option value="1800">{ttl30}</option>
+                <option value="3600">{ttl60}</option>
+              </select>
+            </label>
+            <div class="rx-actions"><button class="rx-button rx-danger" type="submit">{submit}</button></div></form></div></details>"#,
+            context.review_fields(Page::Credentials),
+            title = locale.text("Lost certificate or wiped device? Revoke old certificate & reissue"),
+            note = locale.text("Use this when the physical device is still with its owner, but the certificate file was lost or the OS was reinstalled. Old certificates are revoked immediately while keeping the device active, and a fresh one-time enrollment link is generated. If the physical device itself was stolen or lost, use Enforcement to disable it permanently."),
+            lifetime = locale.text("Link validity"),
+            ttl15 = locale.text("15 minutes (recommended)"),
+            ttl30 = locale.text("30 minutes"),
+            ttl60 = locale.text("1 hour"),
+            submit = locale.text("Review revocation & replacement link"),
+        )
+    } else {
+        String::new()
+    };
     let cert_panel = panel(
         locale,
         "Device certificates",
@@ -207,7 +285,7 @@ pub(super) fn credentials(
                 context.result_limit()
             ),
         },
-        &format!("<div class=\"rx-stack\">{filter}{prepare}{certificates}</div>"),
+        &format!("<div class=\"rx-stack\">{filter}{prepare}{replace_section}{certificates}</div>"),
     );
 
     let rotation = panel(
@@ -798,6 +876,34 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                 device,
             )
         }
+        Review::ReplaceCredential { device, ttl_secs } => (
+            Page::Credentials,
+            "Review certificate replacement",
+            device_facts(
+                locale,
+                &device.id,
+                Some(&device),
+                &[
+                    (
+                        "Owner",
+                        format!(
+                            "{} ({})",
+                            escape(&device.owner_username),
+                            code(&device.owner_id)
+                        ),
+                    ),
+                    (
+                        "Current usable certificates to revoke",
+                        device.usable_credentials.to_string(),
+                    ),
+                    ("Lifetime (seconds)", ttl_secs.to_string()),
+                ],
+            ),
+            "All active certificates for this owner on this device will be revoked immediately (reason: lost) and queued for disconnect, while keeping the device active so the owner can enroll a new certificate using the one-time link. If the physical device was stolen or lost, cancel and revoke the device permanently under Enforcement instead.",
+            "Revoke old certificates & issue new link",
+            true,
+            device,
+        ),
         Review::Revocation { device, reason } => (
             Page::Enforcement,
             "Review local revocation",
@@ -850,17 +956,19 @@ pub(super) fn invitation(
     token: &str,
     ttl_secs: u64,
     self_service: bool,
+    replaced_revoked: Option<u64>,
     console_origin: &str,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
-    let status = facts(
-        locale,
-        &[
-            ("Device ID", code(device)),
-            ("Lifetime (seconds)", ttl_secs.to_string()),
-        ],
-    );
+    let mut fact_rows = vec![
+        ("Device ID", code(device)),
+        ("Lifetime (seconds)", ttl_secs.to_string()),
+    ];
+    if let Some(count) = replaced_revoked {
+        fact_rows.push(("Previous certificates revoked", count.to_string()));
+    }
+    let status = facts(locale, &fact_rows);
     let close = context.back_to(
         Page::Credentials,
         &url(Page::Credentials, &[("device", device)]),

@@ -1165,9 +1165,44 @@ def test_console_provisioning_and_recovery(fixture, ip):
         )
         m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert, expected_vlan=15)
 
+        # Frank loses his certificate file (device still with Frank):
+        # viewer denied; admin atomically revokes old cert, keeps device active, and issues replacement link.
+        viewer.post("/console/credentials/review", device="eve-phone", mode="replace", ttl_secs=900, expect=403)
+        _, replace_review = admin.post(
+            "/console/credentials/review",
+            device="eve-phone",
+            mode="replace",
+            ttl_secs=900,
+            expect=200,
+        )
+        assert "Review certificate replacement" in replace_review
+        _, replace_issued = admin.post(
+            "/console/credentials/apply",
+            confirmation=console.field(replace_review, "confirmation"),
+            expect=200,
+        )
+        assert "Enrollment link ready" in replace_issued and "Previous certificates revoked" in replace_issued
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert, expected="reject_revoked")
+        replace_token = re.search(r"/enroll#([a-f0-9]{64})", replace_issued)[1]
+        frank_csr_2 = enrollment.csr(fixture.root, "self-frank-phone-reissued")
+        _, frank_redeem_2 = anon.request(
+            "/enroll/redeem",
+            json_body={"token": replace_token, "csr_der_b64": base64.b64encode(frank_csr_2).decode()},
+        )
+        frank_cert_2 = enrollment.install(
+            fixture.root,
+            "self-frank-phone-reissued",
+            base64.b64decode(json.loads(frank_redeem_2)["cert_der_b64"]),
+            "ca",
+        )
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert_2, expected_vlan=15)
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert, expected="reject_revoked")
+
         # Revoke eve-laptop and verify independent enforcement observations render in Console.
         revoke_review = admin.review("enforcement", device="eve-laptop", reason="lost")
         admin.apply("enforcement", revoke_review, expect=303)
+        # Permanently revoked (disabled) device cannot use credential replacement.
+        admin.post("/console/credentials/review", device="eve-laptop", mode="replace", ttl_secs=900, expect=409)
         obs_base = [
             fixture.binary, "record-observation",
             "--database", str(fixture.path),

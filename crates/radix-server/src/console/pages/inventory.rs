@@ -473,16 +473,31 @@ fn device_details(
         && context.configured_enrollment
     {
         use radix_store::ConsoleReadiness;
+        let can_replace = context.allows(OperatorCapability::RevokeDevice)
+            && device.active
+            && device.owner_active
+            && device.vlan.is_some();
+        let cred_href = context.drill_to(Page::Devices, Page::Credentials, ("device", &device.id));
         match device.readiness {
             ConsoleReadiness::NoCertificate => format!(
                 r#"<div class="rx-actions"><a class="rx-button rx-primary" href="{}">{}</a></div>"#,
-                escape(&context.drill_to(Page::Devices, Page::Credentials, ("device", &device.id))),
+                escape(&cred_href),
                 locale.text("Issue enrollment certificate"),
             ),
             ConsoleReadiness::Expired => format!(
                 r#"<div class="rx-actions"><a class="rx-button rx-primary" href="{}">{}</a></div>"#,
-                escape(&context.drill_to(Page::Devices, Page::Credentials, ("device", &device.id))),
+                escape(&cred_href),
                 locale.text("Start recovery re-enrollment"),
+            ),
+            ConsoleReadiness::Revoked if can_replace => format!(
+                r#"<div class="rx-actions"><a class="rx-button rx-primary" href="{}#replace">{}</a></div>"#,
+                escape(&cred_href),
+                locale.text("Reissue replacement enrollment link"),
+            ),
+            ConsoleReadiness::Ready | ConsoleReadiness::Expiring if can_replace => format!(
+                r#"<div class="rx-actions"><a class="rx-button rx-quiet" href="{}#replace">{}</a></div>"#,
+                escape(&cred_href),
+                locale.text("Lost certificate? Revoke & reissue"),
             ),
             _ => String::new(),
         }
