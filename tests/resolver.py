@@ -1,11 +1,13 @@
 """A03, A04, A06–A08, A10, A12–A13. Run via isolated-resolver.sh in disposable namespaces."""
 import argparse
 from contextlib import closing, contextmanager
+from copy import copy
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import socket
 import sqlite3
@@ -32,6 +34,7 @@ import management
 import operations
 import radsec
 import radsec_disconnect as control
+import recovery
 import udp_disconnect as udp_control
 
 
@@ -769,6 +772,57 @@ def udp_outage(admin, db, family, send, shared, a, b):
         assert m3.snapshot(db)[:4] == before[:4]
 
 
+def rotate_pending_reader(admin, db, shared, rotated, prefix, rows):
+    """Retire the original viewer between a request body and its newline."""
+    replacement = secrets.token_bytes(32)
+    admin.private.append(replacement.hex().encode())
+    digests = (hashlib.sha256(replacement).digest(), hashlib.sha256(m3.VIEWER).digest())
+
+    def update():
+        result = db.execute("""UPDATE local_operators SET token_hash=?
+                               WHERE id='reader' AND enabled=1 AND role='viewer' AND token_hash=?""",
+                            digests)
+        assert result.rowcount == 1
+
+    def rotate():
+        with db:
+            update()
+
+    before = recovery.checkpoint(db)
+    stale = admin.root / "previous-viewer.db"
+    recovery.backup(db, stale)
+    with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
+        error = denied.search(shared, denied=True)
+        with db:
+            update()
+            assert reader.search(prefix) == rows
+            db.rollback()
+        assert recovery.checkpoint(db) == before
+        with operations.session(admin, replacement) as early:
+            assert early.search(shared, denied=True) == error
+        assert reader.search(prefix, before_lf=rotate, denied=True) == error
+        assert reader.search(rotated, denied=True) == error
+
+    expected = recovery.checkpoint(db)
+    latest = admin.root / "current-viewer.db"
+    recovery.backup(db, latest)
+    restored = copy(admin)
+    restored.path = admin.root / "viewer-restore.db"
+    assert not recovery.restore(stale, restored.path, expected) and not restored.path.exists()
+    assert recovery.restore(latest, restored.path, expected)
+    version = db.execute("PRAGMA data_version").fetchone()
+    for service in (admin, restored):
+        with operations.session(service) as retired, operations.session(service, replacement) as current:
+            assert retired.search(shared, denied=True) == error
+            assert current.search(shared) == current.search(prefix) == rows
+            assert current.search(rotated) == rows[1:]
+    with closing(sqlite3.connect(restored.path.as_uri() + "?mode=ro", uri=True)) as check:
+        assert recovery.checkpoint(check) == expected
+    assert db.execute("PRAGMA data_version").fetchone() == version
+    assert recovery.checkpoint(db) == expected
+    return replacement
+
+
 def session_history(root, db, resolve, post, certs, admin):
     private = admin.private
     family = resolve.family
@@ -876,20 +930,24 @@ def session_history(root, db, resolve, post, certs, admin):
         with restart_offline(admin, db, resolve):
             late_reports()
             check_trust("reject_untrusted")
-            # Compare local diagnostics while HTTPS is unavailable. The MCP
-            # viewer receives the same history with the NAS identifier removed.
+            viewer = rotate_pending_reader(admin, db, shared, rotated, prefix, rows)
+
+        def check_reader():
             version = db.execute("PRAGMA data_version").fetchone()
-            with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
-                denied.search(shared, denied=True)
-                assert reader.search(shared) == reader.search(prefix) == rows
-                assert reader.search(rotated) == rows[1:]
+            resolve.truncated(lambda: search(prefix, m3.VIEWER, expected=403))
+            assert resolve.truncated(lambda: search(prefix, viewer)) == [current, old]
+            assert search(shared, viewer) == [current, old]
+            assert search(rotated, viewer) == search(rotated, m3.ADMIN) == [old]
             assert db.execute("PRAGMA data_version").fetchone() == version
-        assert search(shared) == [current, old]
-        assert search(rotated, m3.ADMIN) == [old]
+            assert m3.snapshot(db) == committed
+
+        check_reader()
         restart("restored")
         admin.log = root / "restored.log"
         check_trust("reject_revoked")
-        assert search(shared) == [current, old]
+        check_reader()
+        print(f"IPv{family} Pending MCP read denied after rotation. Retired viewer stayed blocked over HTTPS.")
+        return viewer
 
 
 def retry_issuance(db, resolve, request):
@@ -995,8 +1053,8 @@ def exercise(binary, root, family, resolve):
         print(f"IPv{family} VLAN change and rollback each committed once after DNS and audit recovery.")
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
-        session_history(root, db, resolve, post, certs, admin)
-        assert post(management.GET, dict(device="b"), token=m3.VIEWER) == dict(vlan=20, policy_version=1)
+        viewer = session_history(root, db, resolve, post, certs, admin)
+        assert post(management.GET, dict(device="b"), token=viewer) == dict(vlan=20, policy_version=1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
     (root / "expected").write_text(f"{resolve.queries} {resolve.tcp_queries}")
     (root / "done-restored").touch()

@@ -1,6 +1,7 @@
 """Exercise operator-approved UDP Disconnect on synthetic loopback peers."""
 import argparse
 from contextlib import closing, contextmanager
+from functools import partial
 import os
 from pathlib import Path
 import select
@@ -62,6 +63,13 @@ def attempt(binary, config, session, grant, *, token=m3.ADMIN, device=m3.DEVICE,
                 proc.wait()
 
 
+def selector_attributes(selectors):
+    return (attr(5, selectors["nas_port"].to_bytes(4, "big"))
+            + attr(87, PORT.encode())
+            + attr(31, selectors["calling_station_id"].encode())
+            + attr(1, selectors["user_name"].encode()))
+
+
 class Peer:
     """Provide an independent session inventory and answer only exact requests."""
 
@@ -87,10 +95,7 @@ class Peer:
         assert sender[0] == self.ip
         first = attr(32, NAS_IDENTIFIER.encode()) + attr(44, session)
         if selectors is not None:
-            first += (attr(5, selectors["nas_port"].to_bytes(4, "big"))
-                      + attr(87, PORT.encode())
-                      + attr(31, selectors["calling_station_id"].encode())
-                      + attr(1, selectors["user_name"].encode()))
+            first += selector_attributes(selectors)
         rest = wire[20:]
         assert rest.startswith(first)
         proxy = rest[len(first):]
@@ -102,6 +107,22 @@ class Peer:
         assert wire == lab_disconnect._frame(40, wire[1], attrs, ZERO, lab.KEY)
         assert session in self.slots
         return wire, sender, attr(33, nonce)
+
+    def process_selected(self, session, inventory, *, drop=False):
+        # Validate A's exact request, then compare the on-wire attributes
+        # with the current occupant. The CLI's local grant is absent on UDP.
+        wire, sender, proxy = self.request(session, SELECTORS)
+        current = inventory[self.slots[session]]
+        target = attr(32, NAS_IDENTIFIER.encode()) + attr(44, session) + selector_attributes(current)
+        if wire[20:].startswith(target + proxy):
+            del self.slots[session]
+            code = lab_disconnect.ACK
+        else:
+            code = lab_disconnect.NAK
+        response = lab_disconnect._frame(code, wire[1], proxy, wire[4:20], lab.KEY)
+        if not drop:
+            self.sock.sendto(response, sender)
+        return code
 
     def prepare_reply(self, session, code, *, selectors=None, remove=True):
         wire, sender, proxy = self.request(session, selectors)
@@ -149,7 +170,7 @@ def check_accounting_selectors(binary, config, peer, grant):
     with attempt(binary, config, BOUND_PORT, grant, selectors=SELECTORS) as proc:
         observation = peer.observe(proc, BOUND_PORT)
         enforcement.send(proc, {**observation, "selectors": SELECTORS})
-        peer.reply(BOUND_PORT, selectors=SELECTORS)
+        assert peer.process_selected(BOUND_PORT, {grant: SELECTORS}) == lab_disconnect.ACK
         enforcement.result(proc, "ack")
     peer.expect_no_datagram()
 
@@ -241,7 +262,7 @@ def check_restored_history(binary, restored, db, peer, slots, replacements):
     assert recovery.checkpoint(db) == before
 
 
-def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
+def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint, *, selectors=None):
     """Recover B's current bindings before enabling any operator action."""
     ip = peer.ip
     restored = root / "restored"
@@ -257,7 +278,8 @@ def restore_after_reuse(binary, root, peer, slots, replacements, checkpoint):
         enforcement.owners(db, expected)
         for session in replacements:
             for token, result in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
-                with attempt(binary, config, session, slots[session], token=token) as proc:
+                with attempt(binary, config, session, slots[session], token=token,
+                             selectors=selectors) as proc:
                     enforcement.result(proc, result)
                 peer.expect_no_datagram()
             for status in (m2.STOP, m2.START, m2.INTERIM):
@@ -485,8 +507,27 @@ def replace_before_reply(peer, proc, session, grant, db, *, deliver):
     peer.expect_no_datagram()
 
 
-def inflight_reuse(binary, root, ip, control):
-    """Change ownership after dispatch, with both a lost and a matching ACK."""
+def replace_before_processing(peer, proc, session, grant, db, *, deliver):
+    # Wait for the datagram to reach the receive queue. Do not consume it
+    # until the synthetic NAS has reassigned the same opaque session ID.
+    assert select.select([peer.sock], [], [], 4)[0]
+    previous = peer.slots[session]
+    enforcement.owners(db, {(NAS, key): value for key, value in peer.slots.items()})
+    changed = (dict(calling_station_id="02-00-00-00-00-04") if deliver
+               else dict(user_name="synthetic-client-b"))
+    inventory = {previous: SELECTORS, grant: {**SELECTORS, **changed}}
+    before = m3.snapshot(db)
+    peer.slots[session] = grant
+    assert proc.poll() is None
+    assert peer.process_selected(session, inventory, drop=not deliver) == lab_disconnect.NAK
+    enforcement.result(proc, "nak" if deliver else "unknown")
+    peer.expect_no_datagram()
+    assert peer.slots[session] == grant and m3.snapshot(db) == before
+    return inventory[grant]
+
+
+def inflight_reuse(binary, root, ip, control, *, queued=False):
+    """Exercise reuse on either side of the synthetic NAS decision."""
     root.mkdir(mode=0o700)
     m1.build_peer(root)
     lab.fixtures(root)
@@ -500,21 +541,39 @@ def inflight_reuse(binary, root, ip, control):
             replacements[session] = m1.authenticate(root, db, ip, "TLS1.2", cert="b", expected_vlan=20)
         peer = Peer(control, ip, slots)
         config = control_config(root, control)
+        selectors = SELECTORS if queued else None
+        if queued:
+            config.write_text(config.read_text() + "require_accounting_selectors = true\n")
         m3.revoke(binary, root / "test.db", expected=2)
         committed = m3.snapshot(db)[:4]
         check_history(binary, db, ip, slots)
 
         for session, name in ((LOST, "before-reuse.db"), (RACE, "after-reuse.db")):
-            with attempt(binary, config, session, slots[session], token=m3.VIEWER) as proc:
+            start = partial(attempt, binary, config, session, slots[session], selectors=selectors)
+            with start(token=m3.VIEWER) as proc:
                 enforcement.result(proc, "denied")
             peer.expect_no_datagram()
-            with attempt(binary, config, session, slots[session]) as proc:
+            with start() as proc:
                 observed = peer.observe(proc, session)
                 assert observed["grant"] == slots[session].decode()
-                enforcement.send(proc, observed)
-                replace_before_reply(peer, proc, session, replacements[session], db,
-                                     deliver=session == RACE)
-            with attempt(binary, config, session, slots[session]) as proc:
+                if queued:
+                    enforcement.send(proc, {**observed, "selectors": selectors})
+                    current = replace_before_processing(peer, proc, session, replacements[session],
+                                                        db, deliver=session == RACE)
+                else:
+                    enforcement.send(proc, observed)
+                    replace_before_reply(peer, proc, session, replacements[session], db,
+                                         deliver=session == RACE)
+            if queued:
+                # A is still in accounting. A new observation already shows B.
+                with start() as proc:
+                    observed = peer.observe(proc, session)
+                    assert observed["grant"] == replacements[session].decode()
+                    enforcement.send(proc, {**observed, "selectors": current})
+                    enforcement.result(proc, "ineligible")
+                peer.expect_no_datagram()
+                enforcement.record(ip, (NAS, session), m2.START, replacements[session])
+            with start() as proc:
                 enforcement.result(proc, "ineligible")
             peer.expect_no_datagram()
             assert m3.snapshot(db)[:4] == committed
@@ -523,9 +582,12 @@ def inflight_reuse(binary, root, ip, control):
         assert peer.slots == {SIBLING: slots[SIBLING], **replacements}
         check_history(binary, db, ip, slots, replacements)
         checkpoint = recovery.checkpoint(db)
-    restore_after_reuse(binary, root, peer, slots, replacements, checkpoint)
+    restore_after_reuse(binary, root, peer, slots, replacements, checkpoint, selectors=selectors)
     stack = "IPv6" if ip == lab.V6 else "IPv4"
-    print(f"{stack} B took both UDP slots before timeout and ACK. Restore preserved all three bindings.")
+    if queued:
+        print(f"{stack} Synthetic NAS rejected both queued UDP requests. One NAK lost, one verified.")
+    else:
+        print(f"{stack} B took both UDP slots before timeout and ACK. Restore preserved all three bindings.")
 
 
 def scenario(binary, root, ip):
@@ -703,6 +765,7 @@ def scenario(binary, root, ip):
             recovery.backup(db, root / "after-reuse.db")
         restore_after_reuse(binary, root, peer, slots, replacements, checkpoint)
         inflight_reuse(binary, root / "inflight", ip, control)
+        inflight_reuse(binary, root / "queued", ip, control, queued=True)
     stack = "IPv6" if ip == lab.V6 else "IPv4"
     print(f"UDP Disconnect over {stack}: exact ACK, NAK, lost reply and accounting selectors passed")
     print(f"{stack} restart and reassignment preserved B without a second Disconnect")

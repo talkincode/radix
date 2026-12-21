@@ -96,6 +96,8 @@ python3 tests/radsec_disconnect.py target/debug/radix-server
 
 同一次运行还应输出 `IPv4 B took both UDP slots before timeout and ACK. Restore preserved all three bindings.` 和对应的 IPv6 记录。在[等待应答时复用会话号的测试](../m3.md#udp-session-reuse-before-the-reply)中，B 保留原会话并接管另外两个会话号。恢复后，CLI 和 MCP 只读用户按每个共享地址查询时应各看到五条授权，其中 A 的两条已关闭。
 
+预期输出 `IPv4 Synthetic NAS rejected both queued UDP requests. One NAK lost, one verified.` 及对应的 IPv6 记录。在[请求排队测试](../m3.md#udp-session-reuse-before-nas-processing)中，B 在合成对端读取请求前接管相应的会话号。核实两次重试均未再次发包，备份恢复后 B 的三条绑定都保留。
+
 第四项测试在 IPv4 和 IPv6 回环上运行[操作员 RadSec 命令](../m3.md#send-one-radsec-disconnect)。请留出 TCP 18644 端口。测试覆盖反向 Disconnect 的 ACK、NAK、应答丢失、角色授权和计费。每个回环地址后都应显示 `RadSec restart refused stream inheritance and preserved both B bindings`。隔离测试会在另一地址族不可达时重复检查。
 
 第四项测试还需留出 UDP 18120–18121 端口。[NAS 计费启停测试](../m3.md#nas-accounting-changes-before-dispatch)在每个地址族分别输出 `Accounting-On over udp blocked both pending Disconnects. B retained both grants.` 和 `Accounting-Off over radsec blocked both pending Disconnects. B retained both grants.`，行首为 `IPv4` 或 `IPv6`。核对两条控制路径均未发出新的断开请求，并在重启后核对 B 的两条会话绑定。
@@ -249,6 +251,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 第二个脚本还验证[跨虚拟链路的 UDP 控制](../m3.md#udp-disconnect-across-a-single-stack-link)。合成 NAS 在客户端网络命名空间内绑定 UDP 3799，无需开放宿主机端口。预期输出 `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.`，以及以 `IPv4` 开头的相同内容。确认恢复后第一次 HTTPS 查询中，B 的开放授权排在 A 已关闭的授权之前。
 
 每条链路还应输出 `IPv6 pending MCP search matched HTTPS after UDP session reuse and fresh EAP.` 或对应的 `IPv4` 记录。读取端在服务重启前发起前缀查询，等迟到的计费事件和重新认证都处理完才发送结束符。确认 B 尚未上报 Start 的新授权未替换现有会话。
+
+检查 `IPv6 Pending MCP read denied after rotation. Retired viewer stayed blocked over HTTPS.` 及对应的 IPv4 记录。[轮换测试](../m6.md#viewer-rotation-during-dns-loss)应拒绝尚未发完的查询和旧备份，并比对新只读凭据在运行库和恢复副本上查到的结果。
 
 第三个脚本断开登记链路并重启 Radix。操作员通过[独立管理链路](../m5.md#separate-management-link)恢复 B 的 VLAN。IPv4 和 IPv6 两轮均应输出 `Restart preserved revocation. Invitation replay denied after link recovery.`。
 

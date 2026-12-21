@@ -96,6 +96,8 @@ Check for `IPv4 late UDP ACK and NAK left fresh attempts unknown and B's history
 
 In the same run, look for `IPv4 B took both UDP slots before timeout and ACK. Restore preserved all three bindings.` and its IPv6 counterpart. In the [pending reply test](m3.md#udp-session-reuse-before-the-reply), B keeps its original session and gains two more. Check that the recovered CLI and MCP viewer each list five grants per shared address, including the two closed grants for A.
 
+Expect `IPv4 Synthetic NAS rejected both queued UDP requests. One NAK lost, one verified.` and the IPv6 counterpart. In the [queued request test](m3.md#udp-session-reuse-before-nas-processing), B takes each session ID before the synthetic peer reads the request. Check that neither retry sends another packet and all three B bindings survive restore.
+
 The fourth test runs the [operator RadSec command](m3.md#send-one-radsec-disconnect) on IPv4 and IPv6 loopback. Leave TCP port 18644 free. It checks reverse Disconnect ACK, NAK, loss, roles and accounting. Expect `RadSec restart refused stream inheritance and preserved both B bindings` after each loopback address. The isolated runner repeats the check with the other address family unreachable.
 
 Also leave UDP ports 18120–18121 available for the [NAS accounting test](m3.md#nas-accounting-changes-before-dispatch). In the fourth test, look for `Accounting-On over udp blocked both pending Disconnects. B retained both grants.` and `Accounting-Off over radsec blocked both pending Disconnects. B retained both grants.` with both `IPv4` and `IPv6` prefixes. Check that neither path sends a new Disconnect and that both B bindings survive the late reports after restart.
@@ -249,6 +251,8 @@ For [offline history after session reuse](m3.md#offline-history-after-session-re
 The second script also tests [UDP control across the virtual link](m3.md#udp-disconnect-across-a-single-stack-link). The synthetic NAS binds UDP 3799 inside the client namespace. No host port is needed. Expect `IPv6 UDP Disconnect crossed the veth during DNS loss. Late NAK ignored. B retained the reused session.` and the same line beginning with `IPv4`. Verify that the first recovered HTTPS search lists B’s open grant before A’s closed grant.
 
 On each link, also expect `IPv6 pending MCP search matched HTTPS after UDP session reuse and fresh EAP.` or the corresponding `IPv4` line. The reader starts a prefix query before restart and finishes sending it after the late accounting reports and fresh authentication. Verify that the unstarted grant for B never replaces its active session.
+
+Look for `IPv6 Pending MCP read denied after rotation. Retired viewer stayed blocked over HTTPS.` and the IPv4 counterpart. The [rotation check](m6.md#viewer-rotation-during-dns-loss) denies the unfinished query, rejects the stale backup and compares the replacement viewer’s results on the live and restored databases.
 
 The third script drops the enrollment link and restarts Radix. An operator on a [separate management link](m5.md#separate-management-link) restores B’s VLAN. Expect `Restart preserved revocation. Invitation replay denied after link recovery.` for IPv4 and IPv6.
 

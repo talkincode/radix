@@ -197,6 +197,8 @@ DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称�
 
 若 B 在[等待 UDP 应答期间](../m3.md#udp-session-reuse-before-the-reply)接管了会话号，匹配的 ACK 只对应先前针对 A 的请求。后续操作前重新核实当前归属。恢复备份前，逐条核对 NAS、会话令牌和授权的对应关系。两个会话令牌互换后，SQLite 完整性检查仍可能通过，授权总数也不会变化。
 
+[报文排队期间](../m3.md#udp-session-reuse-before-nas-processing)，会话可能已经换了设备。合成 NAS 会逐项检查匹配字段。UDP 请求中没有 Radix 授权标识。如果 NAS 可能复用报文中的全部标识，或匹配规则不明确，应停止操作并独立核实归属。
+
 遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。丢弃迟到的 ACK 和 NAK。重启后仅靠新的 Interim 无法恢复控制连接。分别记录 `unavailable` 和 NAS 明确拒绝。分别核实计费状态与终端流量。
 
 NAS 将会话转给 B 后，[已核验的备份](../m3.md#radsec-restore-before-the-next-start)仍可能显示 A。重试前，重新读取 NAS 清单，逐一比对授权和会话标识。若不一致就停止。用两个地址的历史记录核对迟到的 Start，并单独检查 B 的其他绑定。
@@ -376,3 +378,5 @@ target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer
 仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。若原令牌摘要仍有效，仅替换令牌文件不会撤销现有进程的权限。恢复数据库后，先核对只读账号的当前授权，再接入客户端。提交新摘要后，确认旧进程已失去访问权限，再用匹配的文件重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。
 
 在实验环境停用只读账号时，同时检查原有 MCP 子进程中尚未发送完毕的 `audit_search` 和新发起的 HTTPS 查询。预期 MCP 返回通用拒绝，HTTPS 返回 HTTP 403。重新启用账号后，对照两个接口的跟踪 ID、`closed` 和 `revoked` 字段。共享地址可能查到多条授权记录，须根据会话绑定核对归属。查询结果不能证明终端已断网。
+
+[DNS 中断期间轮换凭据](../m6.md#viewer-rotation-during-dns-loss)时，在运行中的读取进程和恢复副本上检查旧令牌。DNS 恢复后，确认旧令牌收到 HTTP 403，并核对新只读凭据查到的前缀历史。服务重启后再次核验。
