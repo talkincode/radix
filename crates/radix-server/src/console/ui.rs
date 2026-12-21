@@ -573,6 +573,16 @@ fn login_feedback(locale: Locale, error: Option<&str>) -> String {
     })
 }
 
+fn login_status(locale: Locale) -> String {
+    format!(
+        r#"<p class="rx-muted" role="status" data-login-status data-unavailable="{}" data-retry="{}" hidden></p>"#,
+        escape(
+            locale.text("Could not refresh the sign-in page. Check your connection and try again.")
+        ),
+        escape(locale.text("Sign-in page refreshed. Use your passkey again.")),
+    )
+}
+
 pub(super) fn login(csrf: &str, error: Option<&str>, preferences: Preferences) -> String {
     let locale = preferences.locale;
     let feedback = login_feedback(locale, error);
@@ -588,7 +598,9 @@ pub(super) fn login(csrf: &str, error: Option<&str>, preferences: Preferences) -
     <input class="rx-input rx-code" name="token" type="password" minlength="64" maxlength="64" pattern="[0-9A-Fa-f]{{64}}" autocomplete="off" autocapitalize="none" spellcheck="false" required>
   </label>
   <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div>
+  {login_status}
 </form>"#,
+            login_status = login_status(locale),
             description =
                 locale.text("Enter the access token issued for your local operator account."),
             token_label = locale.text("Operator access token"),
@@ -647,8 +659,10 @@ pub(super) fn managed_login(
   <label class="rx-field"><span>{username}</span><input class="rx-input" name="username" autocomplete="username{webauthn}" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
   <label class="rx-field"><span>{password}</span><input class="rx-input" name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
   <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button>{passkey_button}</div>
+  {login_status}
   {status}
 </form>"#,
+            login_status = login_status(locale),
             description = locale.text("Sign in with your operator account."),
             username = locale.text("Username"),
             password = locale.text("Password"),

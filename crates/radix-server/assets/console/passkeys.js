@@ -69,6 +69,11 @@
       body: JSON.stringify(body),
       signal,
     });
+    if (response.status === 409 && path.startsWith("/console/passkeys/login/")) {
+      const error = new Error("Sign-in state changed");
+      error.login = (await response.json()).login;
+      throw error;
+    }
     if (!response.ok) {
       throw new Error("Passkey request failed");
     }
@@ -94,7 +99,7 @@
     let busy = false;
     async function submit(event) {
       event.preventDefault();
-      if (busy) {
+      if (busy || form.getAttribute("aria-busy") === "true") {
         return;
       }
 
@@ -103,7 +108,6 @@
       if (registering ? !form.reportValidity() : !username?.reportValidity()) {
         return;
       }
-      const csrf = form.elements.namedItem("csrf").value;
       const base = registering ? "/console/passkeys/register" : "/console/passkeys/login";
       const controller = new AbortController();
       const abort = () => controller.abort();
@@ -117,6 +121,11 @@
       setBusy(true);
       status.textContent = form.dataset.passkeyRunning;
       try {
+        if (!registering && !await loginSession.prepare()) {
+          status.textContent = "";
+          return;
+        }
+        const csrf = form.elements.namedItem("csrf").value;
         const input = registering
           ? { csrf, label: form.elements.namedItem("label").value, password: password.value }
           : { csrf, username: username.value };
@@ -140,9 +149,15 @@
         }, controller.signal);
         window.location.assign(registering ? "/console/login" : "/console/");
       } catch (error) {
+        if (!registering && (error.login === "expired" || error.login === "authenticated")) {
+          status.textContent = "";
+          await loginSession.prepare(true);
+          return;
+        }
         status.textContent = error.name === "NotAllowedError" || error.name === "AbortError"
           ? form.dataset.passkeyCanceled
           : form.dataset.passkeyFailed;
+        if (!registering && !controller.signal.aborted) setTimeout(loginSession.refresh, 0);
       } finally {
         window.removeEventListener("pagehide", abort);
         if (registering) {

@@ -49,7 +49,7 @@ const requests = new Map();
 const responses = new Map();
 let sequence = 0;
 
-function cdp(method, params = {}) {
+function cdp(method, params = {}, sessionId) {
   return new Promise((resolve, reject) => {
     const id = ++sequence;
     const timer = setTimeout(() => {
@@ -57,7 +57,7 @@ function cdp(method, params = {}) {
       reject(new Error(`DevTools request timed out: ${method}`));
     }, 6_000);
     requests.set(id, { resolve, reject, timer });
-    websocket.send(JSON.stringify({ id, method, params }));
+    websocket.send(JSON.stringify({ id, method, params, sessionId }));
   });
 }
 
@@ -96,7 +96,7 @@ async function attach() {
       if (message.error) request.reject(new Error(message.error.message));
       else request.resolve(message.result);
     }
-    if (message.method === "Network.responseReceived") {
+    if (!message.sessionId && message.method === "Network.responseReceived") {
       const { url, status } = message.params.response;
       if (url.startsWith(`${origin}/`)) responses.set(new URL(url).pathname, status);
     }
@@ -125,26 +125,28 @@ async function closeBrowser() {
   if (!await waitForExit()) throw new Error("Chromium did not exit after shutdown signals");
 }
 
-async function inBrowser(fn, ...args) {
+const inBrowser = (fn, ...args) => inTab(undefined, fn, ...args);
+
+async function inTab(sessionId, fn, ...args) {
   const value = await cdp("Runtime.evaluate", {
     expression: `(${fn})(${args.map((arg) => JSON.stringify(arg)).join(",")})`,
     returnByValue: true, awaitPromise: true, userGesture: true,
-  });
+  }, sessionId);
   if (value.exceptionDetails) {
     throw new Error(value.exceptionDetails.exception?.description || value.exceptionDetails.text);
   }
   return value.result.value;
 }
 
-async function pageAt(path, element, operation = path) {
+async function pageAt(path, element, operation = path, sessionId) {
   const expected = new URL(path, origin);
   try {
-    await waitFor(operation, () => inBrowser((pathname, search, selector) => (
+    await waitFor(operation, () => inTab(sessionId, (pathname, search, selector) => (
       location.pathname === pathname && (!search || location.search === search)
       && document.readyState === "complete" && Boolean(document.querySelector(selector))
     ), expected.pathname, expected.search, element));
   } catch (error) {
-    const status = await inBrowser(() => document.querySelector("[data-passkey-status]")?.textContent);
+    const status = await inTab(sessionId, () => document.querySelector("[data-passkey-status]")?.textContent);
     throw new Error(`${error.message}. Browser status: ${status || "none"}. HTTP status: ${JSON.stringify([...responses])}`);
   }
 }
@@ -162,6 +164,57 @@ async function submit(selector, fields = {}, button) {
     if (trigger) form.querySelector(trigger).click();
     else form.requestSubmit();
   }, selector, fields, button ?? null);
+}
+
+async function expireLogin() {
+  // Model the browser losing only this disposable fixture's anonymous session.
+  const url = new URL(origin);
+  assert.equal(url.hostname, "localhost");
+  responses.delete("/console/login/state");
+  await cdp("Network.deleteCookies", { name: `__Host-radix-console-${url.port || 443}`, url: url.href });
+}
+
+async function waitForLoginCheck(sessionId) {
+  await waitFor("initial login state check", () => inTab(sessionId, () =>
+    performance.getEntriesByName(location.origin + "/console/login/state").length > 0));
+}
+
+async function passwordWithTwoTabs(signIn, login, home) {
+  await waitForLoginCheck();
+  await inBrowser((selector, values) => {
+    const fields = document.querySelector(selector).elements;
+    fields.username.value = values.username;
+    fields.password.value = values.password;
+  }, login, credentials);
+  const { targetId } = await cdp("Target.createTarget", { url: origin + signIn });
+  try {
+    const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
+    await pageAt(signIn, login, "second tab login form", sessionId);
+    await waitForLoginCheck(sessionId);
+    await waitFor("first tab in the background", () => inBrowser(() => document.hidden));
+    await inBrowser(() => {
+      const field = document.querySelector('form[data-passkey-login] input[name="csrf"]');
+      const before = field.value;
+      window.loginRefreshed = () => field.value !== before;
+    });
+    await expireLogin();
+    await cdp("Page.bringToFront");
+    await waitFor("login refresh on return to the first tab", () => inBrowser(() => window.loginRefreshed()));
+    assert.ok(await inBrowser((selector, values) => {
+      const fields = document.querySelector(selector).elements;
+      return fields.username.value === values.username && fields.password.value === values.password;
+    }, login, credentials), "Refreshing the form preserves both entered fields");
+
+    // Lose the session again immediately before the click, without a focus event.
+    await expireLogin();
+    await submit(login, {}, "button[type=submit]");
+    await pageAt(home, "main h1", "first password click after session loss");
+    assert.equal(responses.get("/console/login/state"), 200);
+    await cdp("Page.bringToFront", {}, sessionId);
+    await pageAt(home, "main h1", "other tab recognizes the successful sign-in", sessionId);
+  } finally {
+    await cdp("Target.closeTarget", { targetId });
+  }
 }
 
 async function viewport(width, height, mobile) {
@@ -418,8 +471,8 @@ try {
   await preferencesLayout("English light desktop login");
   await capture("desktop-login");
 
-  await submit(login, credentials);
-  await pageAt(home, "main h1", "password sign-in");
+  await passwordWithTwoTabs(signIn, login, home);
+  await pageAt(home, 'html[lang="en"][data-theme="light"]', "desktop preferences after recovery");
   await layout(1440, "Desktop overview");
   const chromeCheck = await inBrowser(() => {
     const logo = document.querySelector(".rx-sidebar img.rx-mark");
@@ -495,8 +548,12 @@ try {
   assert.ok(await inBrowser(() => matchMedia("(pointer: coarse)").matches));
   assert.ok(await inBrowser(() => document.querySelector("[data-passkey-submit]").getBoundingClientRect().height >= 44));
   await capture("mobile-login");
+  await waitForLoginCheck();
+  await expireLogin();
   await submit(login, { username: credentials.username }, "[data-passkey-submit]");
-  await pageAt(home, "main h1", "Passkey sign-in");
+  await pageAt(home, "main h1", "first Passkey click after session loss");
+  assert.equal(responses.get("/console/login/state"), 200);
+  await pageAt(home, 'html[lang="en"][data-theme="light"]', "mobile preferences after recovery");
   await layout(390, "Mobile overview");
   assert.ok(await inBrowser(() => document.querySelector(".rx-mobile-nav summary").checkVisibility()));
   await inBrowser(() => document.querySelector(".rx-mobile-nav summary").click());

@@ -42,6 +42,7 @@ pub(super) enum Endpoint {
     Page(Page),
     Home,
     Login,
+    LoginState,
     Logout,
     Diagnostics,
     Review(Page),
@@ -257,6 +258,7 @@ impl Request {
             match path {
                 "/" => Endpoint::Home,
                 "/console/login" => Endpoint::Login,
+                "/console/login/state" => Endpoint::LoginState,
                 "/console/assets/console.css" => Endpoint::Asset(Asset::Styles),
                 "/console/assets/console.js" => Endpoint::Asset(Asset::Script),
                 "/console/assets/passkeys.js" => Endpoint::Asset(Asset::PasskeyScript),

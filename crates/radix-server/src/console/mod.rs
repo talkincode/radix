@@ -14,7 +14,7 @@ use crate::{
     config::{Config, hex32},
     https, tls,
 };
-use http::{Endpoint, Fields};
+use http::{Endpoint, Fields, PasskeyRoute};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
     AuditError, ConsoleAccessFilter, ConsoleAuditTimeRange, ConsoleError, ConsolePage,
@@ -23,7 +23,7 @@ use radix_store::{
     Store,
 };
 use rustls::pki_types::UnixTime;
-use sessions::{Identity, Peer, Proof, Sessions, hex, secret};
+use sessions::{Identity, LoginState, Peer, Proof, Sessions, hex, secret};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -152,6 +152,12 @@ pub(crate) struct Console {
     database: PathBuf,
     system: ConsoleData,
     managed: Option<managed::Managed>,
+}
+
+enum LoginView {
+    Form,
+    State,
+    StaleForm,
 }
 
 #[derive(Clone, Copy)]
@@ -588,40 +594,62 @@ impl Console {
             id,
             peer: peer.clone(),
         });
-        if let Endpoint::Passkey(route) = request.endpoint {
-            let proof = proof.as_ref().ok_or(Error::Forbidden)?;
-            return self
-                .passkey_action(route, proof, &request.body, &resources)
-                .await;
+        if !request.post && matches!(request.endpoint, Endpoint::Login | Endpoint::LoginState) {
+            let state_only = request.endpoint == Endpoint::LoginState;
+            if state_only
+                && (!request.query.empty()
+                    || request
+                        .origin
+                        .as_ref()
+                        .is_some_and(|value| value != &origin))
+            {
+                return Err(Error::Invalid);
+            }
+            let view = if state_only {
+                LoginView::State
+            } else {
+                LoginView::Form
+            };
+            return self.login_page(proof.as_ref(), &peer, preferences, view);
+        }
+
+        if matches!(request.endpoint, Endpoint::Login | Endpoint::Passkey(_)) {
+            // An old tab may now share a signed-in cookie. Check before reading
+            // credentials and again if the page expired during verification.
+            let recover = || self.login_recovery(request.endpoint, proof.as_ref());
+            if let Some(response) = recover() {
+                return Ok(response);
+            }
+            let current = proof.as_ref().ok_or(Error::Forbidden)?;
+            let result = if let Endpoint::Passkey(route) = request.endpoint {
+                self.passkey_action(route, current, &request.body, &resources)
+                    .await
+            } else {
+                self.login(current, &request.body, &resources, preferences)
+                    .await
+            };
+            if matches!(result, Err(Error::Forbidden)) {
+                if let Some(response) = recover() {
+                    return Ok(response);
+                }
+                if request.endpoint == Endpoint::Login {
+                    // The browser may now hold a different pending session.
+                    // Reject the old proof but offer the current form in place.
+                    return self.login_page(
+                        Some(current),
+                        &peer,
+                        preferences,
+                        LoginView::StaleForm,
+                    );
+                }
+            }
+            return result;
         }
         let form = if request.post {
-            let body = Fields::decode(&request.body).ok_or(Error::Invalid)?;
-            let csrf = body
-                .get("csrf")
-                .and_then(|value| hex32(value.as_bytes()))
-                .ok_or(Error::Forbidden)?;
-            if !proof
-                .as_ref()
-                .is_some_and(|proof| self.sessions().csrf(proof, &csrf))
-            {
-                return Err(Error::Forbidden);
-            }
-            body
+            self.checked_form(proof.as_ref().ok_or(Error::Forbidden)?, &request.body)?
         } else {
             Fields::default()
         };
-        if request.endpoint == Endpoint::Login {
-            return self
-                .login(
-                    request.post,
-                    proof.as_ref(),
-                    &peer,
-                    form,
-                    &resources,
-                    preferences,
-                )
-                .await;
-        }
         let Some(proof) = proof else {
             return Ok(Response::redirect(LOGIN));
         };
@@ -940,31 +968,91 @@ impl Console {
         Response::redirect(location)
     }
 
-    async fn login(
-        self: &Arc<Self>,
-        post: bool,
+    fn checked_form(&self, proof: &Proof, body: &[u8]) -> Result<Fields> {
+        let form = Fields::decode(body).ok_or(Error::Invalid)?;
+        let csrf = form
+            .get("csrf")
+            .and_then(|value| hex32(value.as_bytes()))
+            .ok_or(Error::Forbidden)?;
+        if !self.sessions().csrf(proof, &csrf) {
+            return Err(Error::Forbidden);
+        }
+        Ok(form)
+    }
+
+    fn login_recovery(&self, endpoint: Endpoint, proof: Option<&Proof>) -> Option<Response> {
+        if !matches!(
+            endpoint,
+            Endpoint::Login
+                | Endpoint::Passkey(PasskeyRoute::LoginBegin | PasskeyRoute::LoginFinish)
+        ) {
+            return None;
+        }
+        let (location, login) = match self.sessions().login_state(proof) {
+            LoginState::SignedIn => (HOME, "authenticated"),
+            LoginState::Expired => (LOGIN, "expired"),
+            LoginState::Pending => return None,
+        };
+        Some(if endpoint == Endpoint::Login {
+            Response::redirect(location)
+        } else {
+            Response::json(409, &serde_json::json!({ "login": login }))
+        })
+    }
+
+    fn login_page(
+        &self,
         proof: Option<&Proof>,
         peer: &Peer,
-        form: Fields,
+        preferences: Preferences,
+        view: LoginView,
+    ) -> Result<Response> {
+        let state_only = matches!(view, LoginView::State);
+        let page = {
+            let mut sessions = self.sessions();
+            if sessions.login_state(proof) == LoginState::SignedIn {
+                return Ok(if state_only {
+                    Response::json(200, &serde_json::json!({ "signed_in": true }))
+                } else {
+                    Response::redirect(HOME)
+                });
+            }
+            sessions.bootstrap(proof, peer).ok_or(Error::Storage)?
+        };
+        let csrf = hex(&page.csrf);
+        let response = if state_only {
+            Response::json(
+                200,
+                &serde_json::json!({
+                    "signed_in": false,
+                    "csrf": csrf.as_str(),
+                    "expires_in_ms": page.remaining.as_millis().max(1),
+                }),
+            )
+        } else {
+            let warning = matches!(view, LoginView::StaleForm)
+                .then_some("This sign-in form changed. Please sign in again.");
+            let html = if let Some(managed) = &self.managed {
+                ui::managed_login(&csrf, warning, preferences, managed.passkeys.is_some())
+            } else {
+                ui::login(&csrf, warning, preferences)
+            };
+            Response::html(if warning.is_some() { 403 } else { 200 }, html)
+        };
+        Ok(match page.new_id {
+            Some(id) => response.cookie(&peer.host, &hex(&id), None),
+            None => response,
+        })
+    }
+
+    async fn login(
+        self: &Arc<Self>,
+        proof: &Proof,
+        body: &[u8],
         resources: &Resources,
         preferences: Preferences,
     ) -> Result<Response> {
-        if !post {
-            if proof.is_some_and(|proof| self.identity(proof).is_ok()) {
-                return Ok(Response::redirect(HOME));
-            }
-            let (id, csrf) = self
-                .sessions()
-                .bootstrap(proof, peer)
-                .ok_or(Error::Storage)?;
-            let html = if let Some(managed) = &self.managed {
-                ui::managed_login(&hex(&csrf), None, preferences, managed.passkeys.is_some())
-            } else {
-                ui::login(&hex(&csrf), None, preferences)
-            };
-            return Ok(Response::html(200, html).cookie(&peer.host, &hex(&id), None));
-        }
-        let proof = proof.ok_or(Error::Forbidden)?;
+        let form = self.checked_form(proof, body)?;
         if self.managed.is_some() {
             return self
                 .login_managed(proof, form, resources, preferences)
@@ -1001,7 +1089,7 @@ impl Console {
                     .sessions()
                     .authenticate(proof, Identity::legacy(token, operator))
                     .ok_or(Error::Forbidden)?;
-                Ok(Response::redirect(HOME).cookie(&peer.host, &hex(&id), None))
+                Ok(Response::redirect(HOME).cookie(&proof.peer.host, &hex(&id), None))
             }
             Err(Error::Forbidden) => Ok(invalid()),
             Err(error) => Err(error),

@@ -17,6 +17,103 @@ window.addEventListener("pageshow", () => {
   }
 });
 
+// Refresh only the anonymous form. Never persist or replay credentials.
+const loginSession = (() => {
+  const form = document.querySelector('form[action="/console/login"]');
+  // Two windows can both be visible. The hint only triggers a server check.
+  if ("BroadcastChannel" in window) {
+    try {
+      if (form) {
+        const channel = new BroadcastChannel("radix-console-login");
+        channel.onmessage = refresh;
+      } else if (document.querySelector('form[action="/console/logout"]')) {
+        const channel = new BroadcastChannel("radix-console-login");
+        channel.postMessage("signed-in");
+        channel.close();
+      }
+    } catch {
+      // The focus and submission checks also work with storage disabled.
+    }
+  }
+  if (!form) return;
+  const status = form.querySelector("[data-login-status]");
+  let timer;
+  let inFlight;
+
+  async function readState() {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch("/console/login/state", {
+        credentials: "same-origin", cache: "no-store", redirect: "error",
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("Cannot check sign-in state");
+      const state = await response.json();
+      if (state.signed_in === true) {
+        window.location.replace("/console/");
+        return null;
+      }
+      if (state.signed_in !== false || !/^[a-f0-9]{64}$/.test(state.csrf)
+          || !Number.isSafeInteger(state.expires_in_ms) || state.expires_in_ms < 0) {
+        throw new Error("Invalid sign-in state");
+      }
+      form.elements.namedItem("csrf").value = state.csrf;
+      if (status.textContent === status.dataset.unavailable) status.hidden = true;
+      clearTimeout(timer);
+      timer = setTimeout(refresh, state.expires_in_ms + 50);
+      return state.expires_in_ms;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function sync() {
+    if (!inFlight) inFlight = readState().finally(() => { inFlight = null; });
+    return inFlight;
+  }
+
+  function refresh() {
+    if (document.hidden || form.getAttribute("aria-busy") === "true") return;
+    sync().catch(() => {
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 30000);
+    });
+  }
+
+  async function prepare(retryPasskey = false) {
+    status.hidden = true;
+    try {
+      let remaining = await sync();
+      // Avoid submitting just as the five-minute login window closes.
+      if (remaining !== null && remaining < 1500) {
+        await new Promise((resolve) => setTimeout(resolve, remaining + 50));
+        remaining = await sync();
+      }
+      if (remaining === null) return false;
+      if (!retryPasskey) return true;
+      status.textContent = status.dataset.retry;
+    } catch {
+      status.textContent = status.dataset.unavailable;
+    }
+    status.hidden = false;
+    return false;
+  }
+
+  window.addEventListener("pageshow", refresh);
+  window.addEventListener("focus", refresh);
+  window.addEventListener("online", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (form.getAttribute("aria-busy") === "true") return;
+    form.setAttribute("aria-busy", "true");
+    if (await prepare() && form.reportValidity()) form.submit();
+    else form.removeAttribute("aria-busy");
+  });
+  return { prepare, refresh };
+})();
+
 for (const disclosure of document.querySelectorAll(".rx-mobile-nav, .rx-preferences")) {
   disclosure.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && disclosure.open) {

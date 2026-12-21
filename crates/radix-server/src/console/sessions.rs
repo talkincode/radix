@@ -137,6 +137,19 @@ impl Session {
 #[derive(Default)]
 pub(super) struct Sessions(HashMap<[u8; 32], Session>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoginState {
+    SignedIn,
+    Pending,
+    Expired,
+}
+
+pub(super) struct LoginForm {
+    pub(super) new_id: Option<[u8; 32]>,
+    pub(super) csrf: Zeroizing<[u8; 32]>,
+    pub(super) remaining: Duration,
+}
+
 impl Sessions {
     fn get(&mut self, proof: &Proof) -> Option<&mut Session> {
         let now = Instant::now();
@@ -179,16 +192,25 @@ impl Sessions {
         Some((id, csrf))
     }
 
-    pub(super) fn bootstrap(
-        &mut self,
-        proof: Option<&Proof>,
-        peer: &Peer,
-    ) -> Option<([u8; 32], Zeroizing<[u8; 32]>)> {
+    // A page in another tab must not keep a signed-in operator active.
+    pub(super) fn login_state(&mut self, proof: Option<&Proof>) -> LoginState {
+        match proof.and_then(|proof| self.get(proof)) {
+            Some(session) if session.identity.is_some() => LoginState::SignedIn,
+            Some(_) => LoginState::Pending,
+            None => LoginState::Expired,
+        }
+    }
+
+    pub(super) fn bootstrap(&mut self, proof: Option<&Proof>, peer: &Peer) -> Option<LoginForm> {
         if let Some(proof) = proof
             && let Some(session) = self.get(proof)
-            && session.identity.is_none()
         {
-            return Some((proof.id, session.csrf.clone()));
+            // Never send a stale Set-Cookie from a concurrent background check.
+            return session.identity.is_none().then(|| LoginForm {
+                new_id: None,
+                csrf: session.csrf.clone(),
+                remaining: LOGIN_WINDOW.saturating_sub(session.created.elapsed()),
+            });
         }
         // Bound outstanding login pages for each authenticated client.
         if self
@@ -202,7 +224,12 @@ impl Sessions {
         {
             return None;
         }
-        self.insert(peer, None)
+        let (id, csrf) = self.insert(peer, None)?;
+        Some(LoginForm {
+            new_id: Some(id),
+            csrf,
+            remaining: LOGIN_WINDOW,
+        })
     }
 
     pub(super) fn csrf(&mut self, proof: &Proof, supplied: &[u8; 32]) -> bool {
@@ -318,7 +345,7 @@ mod tests {
     use radix_store::ConsoleRole;
 
     fn sign_in(sessions: &mut Sessions, peer: &Peer, operator: &str) -> Proof {
-        let (id, _) = sessions.bootstrap(None, peer).unwrap();
+        let id = sessions.bootstrap(None, peer).unwrap().new_id.unwrap();
         let start = Proof {
             id,
             peer: peer.clone(),
@@ -339,6 +366,40 @@ mod tests {
             id,
             peer: peer.clone(),
         }
+    }
+
+    #[test]
+    fn login_checks_do_not_extend_either_session_lifetime() {
+        let peer = Peer {
+            fingerprint: None,
+            host: "radix.test".to_owned(),
+            not_after: u64::MAX,
+            remote: "::1".parse().unwrap(),
+        };
+        let mut sessions = Sessions::default();
+        let first = sessions.bootstrap(None, &peer).unwrap();
+        let proof = Proof {
+            id: first.new_id.unwrap(),
+            peer: peer.clone(),
+        };
+        sessions.0.get_mut(&proof.id).unwrap().created -= Duration::from_secs(250);
+        let reused = sessions.bootstrap(Some(&proof), &peer).unwrap();
+        assert!(reused.new_id.is_none());
+        assert_eq!(reused.csrf, first.csrf);
+        assert!(reused.remaining <= Duration::from_secs(50));
+        sessions.0.get_mut(&proof.id).unwrap().created -= Duration::from_secs(50);
+        assert_eq!(sessions.login_state(Some(&proof)), LoginState::Expired);
+        let fresh = sessions.bootstrap(Some(&proof), &peer).unwrap();
+        assert_ne!(fresh.new_id, first.new_id);
+        assert_ne!(fresh.csrf, first.csrf);
+        assert!(!sessions.pending_login(&proof));
+
+        let signed = sign_in(&mut sessions, &peer, "viewer");
+        let used = sessions.0[&signed.id].used;
+        assert_eq!(sessions.login_state(Some(&signed)), LoginState::SignedIn);
+        assert_eq!(sessions.0[&signed.id].used, used);
+        sessions.0.get_mut(&signed.id).unwrap().used -= IDLE_WINDOW;
+        assert_eq!(sessions.login_state(Some(&signed)), LoginState::Expired);
     }
 
     #[test]
