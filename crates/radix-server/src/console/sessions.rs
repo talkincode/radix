@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const MAX_SESSIONS: usize = 256;
+const MAX_PENDING_PER_PEER: usize = 8;
 const MAX_OPERATOR_SESSIONS: usize = 8;
 const MAX_REVIEWS: usize = 8;
 const LOGIN_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -206,23 +207,26 @@ impl Sessions {
             && let Some(session) = self.get(proof)
         {
             // Never send a stale Set-Cookie from a concurrent background check.
-            return session.identity.is_none().then(|| LoginForm {
-                new_id: None,
-                csrf: session.csrf.clone(),
-                remaining: LOGIN_WINDOW.saturating_sub(session.created.elapsed()),
+            return session.identity.is_none().then(|| {
+                // Track recent form use without moving the expiry deadline.
+                session.used = Instant::now();
+                LoginForm {
+                    new_id: None,
+                    csrf: session.csrf.clone(),
+                    remaining: LOGIN_WINDOW.saturating_sub(session.created.elapsed()),
+                }
             });
         }
-        // Bound outstanding login pages for each authenticated client.
-        if self
-            .0
-            .values()
-            .filter(|entry| {
-                entry.identity.is_none() && entry.matches(peer) && entry.valid(Instant::now())
-            })
-            .count()
-            >= 8
+        // Browsers behind the same gateway can share the pending-form limit.
+        // Recycle only this peer's least recently used anonymous form.
+        let now = Instant::now();
+        let pending = self.0.iter().filter(|(_, entry)| {
+            entry.identity.is_none() && entry.matches(peer) && entry.valid(now)
+        });
+        if pending.clone().count() >= MAX_PENDING_PER_PEER
+            && let Some((&oldest, _)) = pending.min_by_key(|(_, entry)| entry.used)
         {
-            return None;
+            self.0.remove(&oldest);
         }
         let (id, csrf) = self.insert(peer, None)?;
         Some(LoginForm {
@@ -366,6 +370,41 @@ mod tests {
             id,
             peer: peer.clone(),
         }
+    }
+
+    #[test]
+    fn pending_forms_share_a_limit_without_displacing_other_peers_or_operators() {
+        let peer = Peer {
+            fingerprint: None,
+            host: "radix.test".to_owned(),
+            not_after: u64::MAX,
+            remote: "::1".parse().unwrap(),
+        };
+        let mut sessions = Sessions::default();
+        let signed = sign_in(&mut sessions, &peer, "viewer");
+        let other = Peer {
+            remote: "127.0.0.1".parse().unwrap(),
+            ..peer.clone()
+        };
+        let separate = Proof {
+            id: sessions.bootstrap(None, &other).unwrap().new_id.unwrap(),
+            peer: other,
+        };
+        let pages: Vec<_> = (0..MAX_PENDING_PER_PEER)
+            .map(|_| Proof {
+                id: sessions.bootstrap(None, &peer).unwrap().new_id.unwrap(),
+                peer: peer.clone(),
+            })
+            .collect();
+        sessions.0.get_mut(&pages[0].id).unwrap().used -= Duration::from_secs(20);
+        sessions.0.get_mut(&pages[1].id).unwrap().used -= Duration::from_secs(10);
+        sessions.bootstrap(Some(&pages[0]), &peer).unwrap();
+        sessions.bootstrap(None, &peer).unwrap();
+        assert_eq!(sessions.0.len(), MAX_PENDING_PER_PEER + 2);
+        assert!(sessions.pending_login(&separate));
+        assert!(sessions.pending_login(&pages[0]));
+        assert!(!sessions.pending_login(&pages[1]));
+        assert_eq!(sessions.login_state(Some(&signed)), LoginState::SignedIn);
     }
 
     #[test]
