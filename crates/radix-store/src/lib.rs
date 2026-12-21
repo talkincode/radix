@@ -40,6 +40,10 @@ mod enrollment;
 pub use enrollment::{EnrollmentError, IssuedCertificate};
 mod lifecycle;
 pub use lifecycle::ConsoleUser;
+mod maintenance;
+pub use maintenance::{
+    RecoveryCheckpoint, RecoveryError, RetentionPolicy, RetentionReport, TraceSequence,
+};
 
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");

@@ -393,3 +393,341 @@ fn native_provisioning_and_expired_recovery_cli_contract() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retention_backup_checkpoint_and_restore_check_cli_contract() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = std::env::temp_dir().join(format!("radix-cli-maint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+
+    let db_path = root.join("live.db");
+    drop(radix_store::Store::open(&db_path).unwrap());
+
+    let run = |args: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_radix-server"));
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(data) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    // Provision DB and verify --help lists new maintenance commands.
+    let help = run(&["--help"], None);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for cmd_name in ["prune-retention", "checkpoint", "backup", "restore-check"] {
+        assert!(help_text.contains(cmd_name), "missing {cmd_name} in --help");
+    }
+    assert!(db_path.exists());
+
+    let db = db_path.to_str().unwrap();
+    let admin_out = run(
+        &["local-operator-bootstrap", "--database", db, "--id", "adm"],
+        None,
+    );
+    assert!(admin_out.status.success());
+    let admin_token = String::from_utf8(admin_out.stdout).unwrap();
+
+    let viewer_out = run(
+        &[
+            "local-operator-create",
+            "--database",
+            db,
+            "--id",
+            "vw",
+            "--role",
+            "viewer",
+        ],
+        Some(&admin_token),
+    );
+    assert!(viewer_out.status.success());
+    let viewer_token = String::from_utf8(viewer_out.stdout).unwrap();
+
+    // Role checks + invalid parameter checks.
+    assert_eq!(
+        run(
+            &[
+                "prune-retention",
+                "--database",
+                db,
+                "--trace-max-age-secs",
+                "60"
+            ],
+            Some(&viewer_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run(
+            &[
+                "prune-retention",
+                "--database",
+                db,
+                "--trace-max-age-secs",
+                "0"
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    let dry = run(
+        &[
+            "prune-retention",
+            "--database",
+            db,
+            "--trace-max-age-secs",
+            "60",
+            "--address-max-age-secs",
+            "60",
+            "--invitation-max-age-secs",
+            "60",
+            "--dry-run",
+        ],
+        Some(&admin_token),
+    );
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(dry_json["audit_id"].is_null());
+
+    let pruned = run(
+        &[
+            "prune-retention",
+            "--database",
+            db,
+            "--trace-max-age-secs",
+            "60",
+        ],
+        Some(&admin_token),
+    );
+    assert!(pruned.status.success());
+    let pruned_json: serde_json::Value = serde_json::from_slice(&pruned.stdout).unwrap();
+    assert_eq!(pruned_json["dry_run"], false);
+    assert!(pruned_json["audit_id"].as_i64().unwrap() > 0);
+
+    // Backup + automatic checkpoint sidecar.
+    let backup_before = root.join("before.db");
+    let cp_before = root.join("before.db.checkpoint.json");
+    assert_eq!(
+        run(
+            &[
+                "backup",
+                "--database",
+                db,
+                "--output",
+                backup_before.to_str().unwrap(),
+            ],
+            Some(&viewer_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!backup_before.exists() && !cp_before.exists());
+
+    assert!(
+        run(
+            &[
+                "backup",
+                "--database",
+                db,
+                "--output",
+                backup_before.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+    assert!(backup_before.exists() && cp_before.exists());
+    let cp_text = std::fs::read_to_string(&cp_before).unwrap();
+    assert!(!cp_text.contains(admin_token.trim()));
+    assert!(!cp_text.contains(viewer_token.trim()));
+
+    // Refuses overwriting existing backup or checkpoint.
+    assert!(
+        !run(
+            &[
+                "backup",
+                "--database",
+                db,
+                "--output",
+                backup_before.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+
+    // Mutate DB state -> export post-mutation checkpoint -> stale backup rejected.
+    assert!(
+        run(
+            &[
+                "provision-user",
+                "--database",
+                db,
+                "--id",
+                "bob",
+                "--username",
+                "Bob",
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+
+    let latest_cp = root.join("latest.checkpoint.json");
+    assert!(
+        run(
+            &[
+                "checkpoint",
+                "--database",
+                db,
+                "--output",
+                latest_cp.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run(
+            &[
+                "restore-check",
+                "--backup",
+                backup_before.to_str().unwrap(),
+                "--checkpoint",
+                latest_cp.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // Fresh backup matches latest_cp and restores atomically once.
+    let backup_after = root.join("after.db");
+    let cp_after = root.join("after.cp.json");
+    assert!(
+        run(
+            &[
+                "backup",
+                "--database",
+                db,
+                "--output",
+                backup_after.to_str().unwrap(),
+                "--checkpoint",
+                cp_after.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+
+    let restored = root.join("restored.db");
+    // Viewer denied and destination not created.
+    assert_eq!(
+        run(
+            &[
+                "restore-check",
+                "--backup",
+                backup_after.to_str().unwrap(),
+                "--checkpoint",
+                cp_after.to_str().unwrap(),
+                "--restore-to",
+                restored.to_str().unwrap(),
+            ],
+            Some(&viewer_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!restored.exists());
+
+    // Admin restores against both backup's digest checkpoint and standalone checkpoint.
+    assert!(
+        run(
+            &[
+                "restore-check",
+                "--backup",
+                backup_after.to_str().unwrap(),
+                "--checkpoint",
+                cp_after.to_str().unwrap(),
+                "--restore-to",
+                restored.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+    assert!(restored.exists());
+    // Refuses overwriting existing restored target.
+    assert!(
+        !run(
+            &[
+                "restore-check",
+                "--backup",
+                backup_after.to_str().unwrap(),
+                "--checkpoint",
+                latest_cp.to_str().unwrap(),
+                "--restore-to",
+                restored.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+
+    // Tampering backup bytes fails digest verification.
+    let corrupted = root.join("corrupted.db");
+    std::fs::copy(&backup_after, &corrupted).unwrap();
+    let mut bytes = std::fs::read(&corrupted).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&corrupted, bytes).unwrap();
+    assert_eq!(
+        run(
+            &[
+                "restore-check",
+                "--backup",
+                corrupted.to_str().unwrap(),
+                "--checkpoint",
+                cp_after.to_str().unwrap(),
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

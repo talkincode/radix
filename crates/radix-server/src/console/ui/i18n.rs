@@ -772,6 +772,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Owner enabled" => "已启用所有者",
         "Owner deactivated" => "已停用所有者",
         "Device provisioned" => "已开通设备",
+        "Storage retention pruned" => "已执行存储留存清理",
         other => other,
     }
 }

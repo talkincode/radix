@@ -379,6 +379,27 @@ Check [Accounting-On and Accounting-Off history](m5.md#restore-after-nas-account
 
 A backup can contain every revocation and still accept a retired viewer token. Before starting MCP, verify the reader’s credential digest against a separately protected current record. The test harness rejects its stale copy before creating a destination database. The service cannot determine backup freshness. Keep admission disabled when freshness is uncertain. See [M5](m5.md).
 
+### Native retention and checkpoint backup
+
+Keep `backup`, `checkpoint` and `--restore-to` outputs in private directories (`umask 077`) with no pre-existing destination files or SQLite sidecars (`-wal`, `-shm`, `-journal`). Pass an enabled local administrator token on redirected standard input; viewer tokens are rejected without mutating state.
+
+```sh
+umask 077
+# Preview bounded retention cleanup, then prune old unreferenced history while keeping active bindings and revocations.
+target/debug/radix-server prune-retention --database data/radix.db \
+  --trace-max-age-secs 2592000 --address-max-age-secs 2592000 --invitation-max-age-secs 86400 --dry-run < data/admin.token
+target/debug/radix-server prune-retention --database data/radix.db \
+  --trace-max-age-secs 2592000 --address-max-age-secs 2592000 --invitation-max-age-secs 86400 < data/admin.token
+
+# Create an online WAL backup + checkpoint manifest, or refresh an external freshness checkpoint.
+target/debug/radix-server backup --database data/radix.db --output backup/radix-snapshot.db < data/admin.token
+target/debug/radix-server checkpoint --database data/radix.db --output backup/latest.checkpoint.json < data/admin.token
+
+# Verify against the externally retained freshness checkpoint before restoring to an empty path.
+target/debug/radix-server restore-check --backup backup/radix-snapshot.db \
+  --checkpoint backup/latest.checkpoint.json --restore-to recovered/radix.db < data/admin.token
+```
+
 ## Optional read-only MCP access
 
 This feature is off by default. On a trusted Unix host, [provision a dedicated viewer token](m6.md#provision-a-dedicated-viewer) in a regular file with mode `0400` or `0600`. Symbolic links are rejected. Have a trusted launcher run the following command from the lab working directory and expose only its standard streams to the client.
