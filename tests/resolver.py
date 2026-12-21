@@ -892,6 +892,18 @@ def session_history(root, db, resolve, post, certs, admin):
         assert search(shared) == [current, old]
 
 
+def retry_issuance(db, resolve, request):
+    # Abort the receipt insert before the transaction can commit.
+    before = enrollment.snapshot(db)
+    receipts = m1.count(db, "certificate_issuances")
+    with console.injected_failure(db, "INSERT ON certificate_issuances"):
+        resolve.truncated(lambda: request(expected=503))
+        assert enrollment.snapshot(db) == before
+    leaf = resolve.truncated(request)
+    assert m1.count(db, "certificate_issuances") == receipts + 1
+    return leaf
+
+
 def rotate_issuer(issuer, db, address, resolve):
     root = issuer.root
     issuer.log = root / "initial.log"
@@ -903,10 +915,10 @@ def rotate_issuer(issuer, db, address, resolve):
 
     resolve.interrupt(issue, lambda: enrollment.snapshot(db))
     issue(name="wrong.test", expected=None)
-    original = resolve.truncated(issue)
-    assert issue() == original
-    old = enrollment.install(root, "first", original, "prior")
+    original = retry_issuance(db, resolve, issue)
     issued = enrollment.snapshot(db)
+    assert issue() == original and enrollment.snapshot(db) == issued
+    old = enrollment.install(root, "first", original, "prior")
     restart("renewal")
     issuer.log = root / "renewal.log"
     issue(expected=403)
@@ -923,7 +935,7 @@ def rotate_issuer(issuer, db, address, resolve):
     renew(name="wrong.test", expected=None)
     resolve.interrupt(renew, lambda: enrollment.snapshot(db))
     assert enrollment.snapshot(db) == pending
-    replacement = resolve.truncated(renew)
+    replacement = retry_issuance(db, resolve, renew)
     committed = enrollment.snapshot(db)
 
     # Model a lost response. Reuse the original proof only after restarting
@@ -944,6 +956,7 @@ def rotate_issuer(issuer, db, address, resolve):
                          ORDER BY i.rowid""").fetchall() == [
         (old, issuer_id("prior"), "alice", m3.DEVICE, None),
         (new, issuer_id("ca"), "alice", m3.DEVICE, old)]
+    print(f"IPv{resolve.family} Enrollment and renewal each recovered one receipt after DNS failure.")
     return old, new
 
 

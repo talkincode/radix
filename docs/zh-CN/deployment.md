@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
 
+若 DNS 恢复后签发仍返回 HTTP 503，重试前核对邀请、签发机构与审计历史。隔离测试会中断回执写入并确认邀请仍可用。验证替换证书前保留当前凭据。
+
 [隔离轮换实验](../ipv6.md#isolated-system-resolver)只更换设备签发 CA 和 EAP 信任配置。保留原数据库、管理端和 RadSec 的信任配置。恢复旧 EAP 信任包后，用两张已撤销的证书分别执行完整认证，确认都被拒绝。另行核对 B 的 VLAN 和计费绑定，并独立观测终端连通性。
 
 ## 撤销单台设备的访问权限
@@ -204,6 +206,8 @@ NAS 将会话转给 B 后，[已核验的备份](../m3.md#radsec-restore-before-
 仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。若 NAS 返回的授权记录已变，即使本地计费仍指向 A，也要停止操作。不得用迟到的 ACK 确认新的操作。重启后丢弃旧观测结果。即使端口等条件仍匹配，新到达的计费 Start 也可能使观测结果失效。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
 
 在[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)中，重启后分别核对 NAS 会话表、计费和资源端回执。`ack_only` 阶段的会话仍归 A。在 `revoked` 阶段，合成会话表已移除 A，网桥端口仍转发流量。即使脚本移除端口，收到 Stop 前 CLI 与 MCP 历史仍应显示 A 已撤权、计费未关闭。全程核对 B 的双栈流量。实机 NAS 状态和终端流量需另行记录。
+
+验证[双向 UDP](../ipv6.md#bidirectional-udp)时，分别核对资源端和终端日志。移除网桥端口后，A 的两个 IPv6 地址和 IPv4 地址均应收不到报文，B 双向仍能正常收发。UDP 18081 仅用于一次性网络命名空间。
 
 若 [Stop 写入失败](../ipv6.md#traffic-after-a-failed-accounting-stop)，请分别记录尚未关闭的计费记录和实际转发结果。重试控制请求前，重新核对 NAS 会话清单和对应授权。若会话已不存在，应阻止再次发出 Disconnect。请在资源端分别核对原 IPv6 地址和轮换地址的连接，并确认 B 的 IPv4、IPv6 访问均正常。
 

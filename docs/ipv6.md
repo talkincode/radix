@@ -82,6 +82,8 @@ In [udp_outage](m3.md#udp-disconnect-across-a-single-stack-link), check one fail
 
 In `rotate_issuer`, keep the DNS peer and database across seven server starts. Enroll A under the first CA, switch signers while trusting both device CAs, then restart with the second signer to repeat the renewal. The retry must return identical DER with only two issuance receipts. Compare issuer fingerprints, owner and prior certificate reference. After console revocation and session reuse, restart with the first CA removed and once more with it restored. A’s first credential must change from `reject_untrusted` to `reject_revoked`. The replacement stays revoked. Verify B’s VLAN 20, UDP binding and address history after both restarts. This test uses a shared lab directory and does not exercise field trust distribution.
 
+In [retry_issuance](../tests/resolver.py), restore same-family DNS over TCP after the failed lookups. Abort the receipt insert during initial enrollment and again during renewal under the second signer. Each HTTP 503 must return no certificate. Verify unchanged invitations, receipts, certificates, fingerprints and audit rows. Retry with the original inputs and require one new receipt. Compare the exact DER and database snapshot on immediate enrollment replay and after restarting for renewal replay.
+
 The [two-link recovery test](m5.md#separate-management-link) also exercises enrollment and management without fallback. It uses explicit addresses to isolate link recovery from DNS.
 
 ## Restart during a DNS outage
@@ -115,13 +117,26 @@ Run the [bridge exercise](getting-started.md#test-virtual-vlans) on a disposable
 | Service offline after B’s second session ends (`restore_pending`) | All held flows blocked. No fresh IPv4 or rotated IPv6 access | Original and new TCP succeed, UDP arrives | Blocked |
 | Verified copy running after Stop retry (`restored`) | All held flows blocked. No fresh IPv4 or original IPv6 access | Original and new TCP succeed, UDP arrives | Blocked |
 
-The `offline` phase runs between killing the test server and launching its replacement. The [operator CLI](m3.md#virtual-traffic-after-a-udp-ack) rejects the old observation and cannot use the delayed NAK to settle a fresh request. The peer answers on IPv6 loopback. Each of `nak`, `ack_only` and `revoked` requires five TCP replies for A, four for B and two UDP deliveries per device across both families. After A leaves the inventory, a fresh observation must suppress dispatch even before accounting closes. The `removed` phase exercises A’s rotated IPv6 address for new connections and datagrams. After a separate Stop, the simulated NAS assigns B a second binding with A’s old session ID. B stays on virtual port `b0`. A late Start, Interim and Stop must leave both B grants open. The `late` phase repeats the checks with A’s original IPv6 address explicitly bound.
+The `offline` phase runs between killing the test server and launching its replacement. The [operator CLI](m3.md#virtual-traffic-after-a-udp-ack) rejects the old observation and cannot use the delayed NAK to settle a fresh request. The peer answers on IPv6 loopback. Each of `nak`, `ack_only` and `revoked` requires five TCP replies for A, four for B and two fresh UDP deliveries per device across both families. After A leaves the inventory, a fresh observation must suppress dispatch even before accounting closes. The `removed` phase exercises A’s rotated IPv6 address for new connections and datagrams. After a separate Stop, the simulated NAS assigns B a second binding with A’s old session ID. B stays on virtual port `b0`. A late Start, Interim and Stop must leave both B grants open. The `late` phase repeats the checks with A’s original IPv6 address explicitly bound.
 
-During [backup recovery](m5.md#restore-with-live-virtual-traffic), compare the held connections with the same admission and rotation receipts in both additional phases. Require zero TCP and UDP receipts from A and four TCP and two UDP receipts from B in each phase. These dual-stack probes supply no A08 single-stack evidence.
+During [backup recovery](m5.md#restore-with-live-virtual-traffic), compare the held connections with the same admission and rotation receipts in both additional phases. Require zero TCP and UDP receipts from A and four TCP and two fresh UDP receipts from B in each phase. These dual-stack probes supply no A08 single-stack evidence.
 
 The [probes](../tests/vlan_probes.py) compare random challenges with resource-side receipts and verify that both TCP listeners remain active. For each permitted TCP pair the held connection must retain its source address and port from admission, while the fresh connection must have a different source tuple. They try each prohibited new connection twice. Separate UDP datagrams check for one-way delivery even if replies cannot get through. Missing evidence from either family invalidates the run. Full reauthentication and a matching accounting Stop are checked independently. Only the harness changes bridge membership. Physical admission, NAS enforcement and hardware traffic remain unknown.
 
 For A10 the runner keeps the original IPv6 address assigned with zero preferred lifetime and adds a second IPv6 address. The NAS reports the second address in an Interim-Update. An injected storage failure must leave the session intact. Retrying and receiving a late report for the original address must yield one grant for both addresses. Both history searches must show the same revoked and closed grant after Stop. The target is selected by device and verified session ownership throughout.
+
+### Bidirectional UDP
+
+The [fixed-port probes](../tests/vlan_probes.py) run alongside the fresh UDP probes. Count their receipts separately. All four workers bind UDP 18081 in their own namespaces before the first send and keep the sockets open through restore. A adds another socket for the rotated IPv6 address. Each client sends to both resources. Both resources independently send to every client address, including the deprecated address. A blocked request must never prevent the reverse test from running.
+
+For each phase, compare source and destination addresses, ports and independent 16-byte challenges. Reject missing sends, repeated challenges, missing or extra receipts, cross-VLAN traffic and late delivery. Require both address families even if the totals match.
+
+| Phase | A receives | B receives | R10 receives | R20 receives |
+| --- | ---: | ---: | ---: | ---: |
+| `isolated` | 0 | 0 | 0 | 0 |
+| `admitted` | 2 | 2 | 2 | 2 |
+| `rotated` through `revoked` | 3 | 2 | 3 | 2 |
+| `removed` through `restored` | 0 | 2 | 0 | 2 |
 
 ### Traffic after a failed accounting Stop
 

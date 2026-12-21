@@ -12,6 +12,7 @@ import time
 
 ROOT = Path("/run/radix-lab")
 PORT = 18080
+FLOW_PORT = 18081
 SUFFIX = {"A": 11, "B": 12, "R10": 110, "R20": 120}
 TARGET = {"A": "R10", "B": "R20"}
 FAMILIES = {4: socket.AF_INET, 6: socket.AF_INET6}
@@ -56,6 +57,83 @@ def bound_socket(role, version, kind=socket.SOCK_STREAM, *, phase=None):
     return sock
 
 
+def flow_addresses(role, phase):
+    hosts = [(af, address(role, v)) for v, af in FAMILIES.items()]
+    if role == "A" and PHASES.index(phase) >= PHASES.index("rotated"):
+        hosts.append((socket.AF_INET6, ROTATED))
+    return hosts
+
+
+def flow_paths(role, phase):
+    peers = TARGET.values() if role in TARGET else TARGET
+    for peer in peers:
+        for family, source in flow_addresses(role, phase):
+            for other, destination in flow_addresses(peer, phase):
+                if family == other:
+                    yield peer, source, destination
+
+
+def exchange_flows(role, phase, stack, sockets):
+    # All four workers bind before sending. Each direction has its own nonce
+    # so a filtered request cannot hide a leak in the reverse direction.
+    for af, host in flow_addresses(role, phase):
+        if host not in sockets:
+            sock = stack.enter_context(socket.socket(af, socket.SOCK_DGRAM))
+            sock.bind((host, FLOW_PORT))
+            sockets[host] = sock
+    marker(f"bound-{phase}-{role}").touch()
+    wait([f"bound-{phase}-{name}" for name in SUFFIX])
+    sent = []
+    for _, source, destination in flow_paths(role, phase):
+        nonce = secrets.token_bytes(16)
+        sock = sockets[source]
+        if sock.sendto(nonce, (destination, FLOW_PORT)) != len(nonce):
+            raise OSError("Incomplete fixed-port UDP probe")
+        sent.append([*sock.getsockname()[:2], destination, FLOW_PORT, nonce.hex()])
+    marker(f"sent-{phase}-{role}").touch()
+    wait([f"sent-{phase}-{name}" for name in SUFFIX])
+    received = []
+    while ready := select.select(list(sockets.values()), [], [], 0.05)[0]:
+        for sock in ready:
+            payload, source = sock.recvfrom(17)
+            received.append([*source[:2], *sock.getsockname()[:2], payload.hex()])
+            if len(received) > len(sent):
+                raise AssertionError(f"Excess fixed-port UDP at {role} during {phase}")
+    publish(f"flows-{phase}-{role}", [sent, received])
+
+
+def check_flows(phase, evidence):
+    expected = {role: [] for role in SUFFIX}
+    nonces = set()
+    for role in SUFFIX:
+        sent, _ = evidence[role]
+        for row, (peer, source, destination) in zip(sent, flow_paths(role, phase), strict=True):
+            nonce = row[-1]
+            if (row[:-1] != [source, FLOW_PORT, destination, FLOW_PORT]
+                    or len(bytes.fromhex(nonce)) != 16 or nonce in nonces):
+                raise AssertionError(f"Invalid UDP challenge from {role} during {phase}")
+            nonces.add(nonce)
+            client, resource = (role, peer) if role in TARGET else (peer, role)
+            if (TARGET[client] == resource and phase != "isolated"
+                    and not (client == "A" and phase in CUT_OFF)):
+                expected[peer].append(row)
+    # Four client/resource pairs in both directions on two families.
+    # Rotation adds A's second IPv6 path to each resource in both directions.
+    if len(nonces) != (16 if phase in ("isolated", "admitted") else 20):
+        raise AssertionError(f"Incomplete fixed-port UDP coverage during {phase}")
+    for role, rows in expected.items():
+        if sorted(evidence[role][1]) != sorted(rows):
+            raise AssertionError(f"Missing or forbidden fixed-port UDP at {role} during {phase}")
+    counts = " ".join(f"{name}={len(rows)}" for name, rows in expected.items())
+    print(f"{phase} fixed-port UDP receipts {counts}", file=sys.stderr, flush=True)
+
+
+def finish_flows(sockets):
+    wait(["stop"])
+    if select.select(list(sockets.values()), [], [], 0.05)[0]:
+        raise AssertionError("Late fixed-port UDP delivery")
+
+
 def resource(role):
     owner = next(client for client, target in TARGET.items() if target == role)
     with ExitStack() as stack:
@@ -65,14 +143,19 @@ def resource(role):
         for listener in listeners:
             listener.listen()
         marker("ready-" + role).touch()
+        flows = {}
         connections = {}
         receipts, delivered = [], []
         deadline = time.monotonic() + 120
         phases = iter(PHASES)
         phase = next(phases)
+        probing = False
         while True:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"{role} did not receive the stop signal")
+            if phase and not probing and marker("start-" + phase).exists():
+                exchange_flows(role, phase, stack, flows)
+                probing = True
             ready, _, _ = select.select([*listeners, *connections, *datagrams], [], [], 0.02)
             for sock in ready:
                 if sock in datagrams:
@@ -115,8 +198,10 @@ def resource(role):
                 publish(f"{phase}-{role}", [receipts, delivered])
                 receipts, delivered = [], []
                 phase = next(phases, None)
+                probing = False
         if phase or receipts or delivered:
             raise AssertionError("Incomplete witness or late delivery")
+        finish_flows(flows)
 
 
 def echo(sock, version, replies):
@@ -162,10 +247,12 @@ def client(role):
     target = TARGET[role]
     other = "R20" if target == "R10" else "R10"
     with ExitStack() as stack:
+        flows = {}
         held = {v: [] for v in FAMILIES}
         marker("ready-" + role).touch()
         for phase in PHASES:
             wait(["start-" + phase], 90)
+            exchange_flows(role, phase, stack, flows)
             replies, denied, sent = [], [], []
             for version in FAMILIES:
                 # A TCP handshake can fail on the return path alone. Send
@@ -198,6 +285,7 @@ def client(role):
                 blocked(role, other, version, phase)
                 denied.append([version, "cross"])
             publish(f"{phase}-{role}", [replies, denied, sent])
+        finish_flows(flows)
 
 
 def worker(role):
@@ -255,6 +343,8 @@ def check(phase):
     wait([f"{phase}-{name}" for name in TARGET])
     marker("collect-" + phase).touch()
     wait([f"{phase}-{name}" for name in TARGET.values()])
+    check_flows(phase, {role: json.loads(marker(f"flows-{phase}-{role}").read_text())
+                        for role in SUFFIX})
     for sender, receiver in TARGET.items():
         replies, denied, sent = json.loads(marker(f"{phase}-{sender}").read_text())
         receipts, delivered = json.loads(marker(f"{phase}-{receiver}").read_text())

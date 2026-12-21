@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 Convert and verify `next.der` as above with the new issuer. Verify EAP-TLS before retiring the old trust. After a lost response, use the same invitation, exact CSR, current credential and issuer before the invitation expires to recover the same certificate. An expired or revoked credential cannot renew. See [failure recovery and issuer rotation](enrollment.md#recovery-and-trust-changes).
 
+If DNS recovers but issuance returns HTTP 503, verify the invitation, issuer and audit history before retrying. The isolated test aborts the receipt write and checks that the invitation is still usable. Retain the current credential until the replacement is verified.
+
 In the [isolated rotation test](ipv6.md#isolated-system-resolver), only the device signer and EAP trust change. Keep the same database. Leave management and RadSec trust settings unchanged. If you restore the previous EAP trust bundle, verify both revoked credentials still fail full authentication. Check B’s VLAN and accounting binding separately. Verify endpoint connectivity independently.
 
 ## Revoke one device
@@ -204,6 +206,8 @@ For the [verified wired RB4011 profile](routeros.md#verified-wired-disconnect), 
 Run the [revocation tests](getting-started.md#test-local-revocation) only in a disposable lab. The read-only driver rechecks administrator access, device, NAS, grant and session digest. Repeat the observation after a timeout or ambiguous ownership. If the NAS reports a different grant, stop even when local accounting still points to A. Never use a late ACK to close a new attempt. After a restart, discard previous observations. A new accounting Start can invalidate an observation even when all port selectors still match. The [Disconnect tests](m3.md#synthetic-disconnect-evidence) use synthetic UDP peers and a reused RadSec connection on temporary loopback ports. No destination is configurable. Replies leave the outbox pending and live connectivity unknown.
 
 In the [virtual VLAN exercise](getting-started.md#test-virtual-vlans), compare NAS inventory, accounting and resource receipts independently after restart. In `ack_only`, A still owns the session. In `revoked`, the synthetic inventory has lost A but its bridge port still forwards traffic. Even after the harness removes the port, CLI and MCP history must show A as revoked and open until Stop. Check B on both families throughout. Record physical NAS state and endpoint traffic separately.
+
+For [bidirectional UDP](ipv6.md#bidirectional-udp), check the resource and endpoint logs separately. Verify that A cannot receive on either IPv6 address or IPv4 after bridge removal. Require continued delivery both ways for B. UDP 18081 is confined to the disposable namespaces.
 
 If [Stop fails to commit](ipv6.md#traffic-after-a-failed-accounting-stop), keep the open accounting record separate from observed forwarding. Before retrying control, check the current NAS inventory and exact grant. An empty slot suppresses another Disconnect. Verify the original and rotated IPv6 flows separately at the resource and confirm B still has IPv4 and IPv6 access.
 

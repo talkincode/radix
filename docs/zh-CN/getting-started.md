@@ -232,6 +232,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 
 第二个脚本生成两个同名但密钥不同的设备 CA。它用第二个 CA 给 A 续期，重启服务后重复原请求，模拟响应丢失后的重试。撤权后，脚本移除再恢复对第一个 CA 的信任。预期输出 `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.`。B 仍应通过认证并获得 VLAN 20，原 UDP 计费会话保持不变。
 
+在每条隔离链路上检查 `IPv6 Enrollment and renewal each recovered one receipt after DNS failure.` 或对应的 IPv4 输出。两次回执写入首次均失败并返回 HTTP 503。确认每次重试成功只新增一条回执，重放返回的证书字节完全一致。
+
 为 OpenSSL 测试客户端准备可执行程序的私有临时目录。第二个脚本还会在隔离链路上通过 UDP 执行 EAP-TLS 认证和计费，按撤权发生的 UTC 分钟筛选审计记录，在会话号复用后按主机地址和前缀核对 A、B 的历史。预期输出 `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.`。浏览器选证和终端连通性需要单独观察。
 
 [重启测试](../ipv6.md#restart-during-a-dns-outage)在移除首个签发方的信任时保持 DNS 无应答。两种单栈均应输出 `DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.` 测试会丢弃合成设备 B 的新撤权确认，不提交。
@@ -268,6 +270,8 @@ A 在 IPv6 地址轮换期间保留原 TCP 连接。预期输出 `IPv6 rotation 
 [Stop 写入失败演练](../ipv6.md#traffic-after-a-failed-accounting-stop)中，`ack_only` 阶段应收到 A 的 5 条、B 的 4 条 TCP 回执。A 保留 1 条 IPv4 长连接和 2 条分别绑定原地址与轮换地址的 IPv6 长连接。在 `removed`、`stop_failed` 和 `late` 阶段，资源端均不应收到 A 的 TCP 或 UDP 探针，B 则应有 4 条 TCP 回执和 2 条 UDP 送达记录。`stop_failed` 阶段服务处于离线状态。重启后预期输出 `Stop rollback survived restart. Retry closed only A without another Disconnect.`。
 
 [恢复演练](../m5.md#restore-with-live-virtual-traffic)保留同一座网桥和原有连接。服务在 `restore_pending` 阶段离线，在 `restored` 阶段从核验过的副本运行。每个阶段的资源端都应收到 A 的 0 条 TCP、0 条 UDP，以及 B 的 4 条 TCP、2 条 UDP。检查输出 `Verified restore closed only B's reused slot. Original flows survived on both stacks.`
+
+将[双向 UDP 计数](../ipv6.md#bidirectional-udp)与新建套接字的探测结果分开核对。预期输出 `ack_only fixed-port UDP receipts A=3 B=2 R10=3 R20=2` 和 `restored fixed-port UDP receipts A=0 B=2 R10=0 R20=2`。两个资源端都使用 UDP 18081 独立发包。
 
 ## 核对 RouterOS 有线试点记录
 

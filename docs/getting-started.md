@@ -232,6 +232,8 @@ Expect `IPv6 VLAN change and rollback each committed once after DNS and audit re
 
 The second script generates two device CAs with the same name and different keys. It renews A under the second CA, restarts the server, then repeats the request to simulate a lost response. After revocation it removes and restores trust in the first CA. Expect `Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.` B must still authenticate on VLAN 20 and retain its UDP accounting session.
 
+On each isolated link, check for `IPv6 Enrollment and renewal each recovered one receipt after DNS failure.` or the IPv4 equivalent. Both receipt writes first fail with HTTP 503. Verify one receipt per successful retry and identical certificate bytes on replay.
+
 Keep a private executable temporary directory available for the OpenSSL test client. The second script also runs EAP-TLS and accounting over the isolated UDP link. It looks up the exact UTC minute of revocation and compares the histories of A and B by host and prefix after a session ID is reused. Expect `Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.` Browser certificate selection and endpoint connectivity need separate observations.
 
 The [restart check](ipv6.md#restart-during-a-dns-outage) keeps DNS silent while the first issuer is retired. On each stack expect `DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.` The test discards the fresh review for synthetic B.
@@ -268,6 +270,8 @@ Only the harness removes A from VLAN 10. Follow the `removed`, `stop_failed` and
 In the [failed Stop exercise](ipv6.md#traffic-after-a-failed-accounting-stop), check five TCP receipts for A and four for B during `ack_only`. A holds one IPv4 connection and two IPv6 connections, one per address. In `removed`, `stop_failed` and `late`, expect zero TCP and UDP receipts for A, four TCP and two UDP receipts for B. The service is offline during `stop_failed`. After restart expect `Stop rollback survived restart. Retry closed only A without another Disconnect.`
 
 The [restore exercise](m5.md#restore-with-live-virtual-traffic) keeps the same bridge and sockets. In `restore_pending` the server is offline. In `restored` it runs from a verified copy. In each phase require zero TCP and UDP receipts for A, four TCP and two UDP receipts for B. Check for `Verified restore closed only B's reused slot. Original flows survived on both stacks.`
+
+Read the [bidirectional UDP counts](ipv6.md#bidirectional-udp) separately from the fresh probes. Expect `ack_only fixed-port UDP receipts A=3 B=2 R10=3 R20=2` and `restored fixed-port UDP receipts A=0 B=2 R10=0 R20=2`. Both resources initiate traffic independently on UDP 18081.
 
 ## Check a wired RouterOS pilot record
 
