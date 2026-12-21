@@ -220,7 +220,7 @@ bash tests/isolated-resolver.sh target/debug/radix-server
 bash tests/isolated-recovery.sh target/debug/radix-server
 ```
 
-第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 控制、控制超时后重启、RadSec 会话复用、UDP 控制和签发机构退役这五个场景各有两次额外的查询超时。每种单栈环境共 19 次 DNS 超时，约需 38 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
+第一个脚本在另一地址族不可达时验证[回环通信](../ipv6.md#isolated-loopback)。第二个脚本通过私有虚拟链路验证[系统解析器](../ipv6.md#isolated-system-resolver)。DNS 对端在登记、续期、重启后重试续期、VLAN 变更、回滚、控制台撤权、审计日志筛选、地址查询和 RadSec 重连时各丢弃一次应答，反向 RadSec 控制、归属变更后收到应答、控制超时后重启、迟到计费事件、UDP 控制和签发机构退役这六个场景各有两次额外的查询超时。每种单栈环境共 21 次 DNS 超时，约需 42 秒。脚本在每组故障后恢复 DNS。两种单栈环境均应输出 `Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.`。HTTPS 客户端验证只读用户可查诊断、写入被拒，再重试管理员待提交的确认值。预期输出 `Console revocation committed once. B stayed active. Live enforcement unknown.`。这只验证存储状态。
 
 第二个脚本还会在部分 UDP 应答中设置 DNS 截断标志。分别核对每个地址族的 UDP 和 TCP 查询次数。每次截断后，解析器必须向同一对端通过 TCP 再查询一次相同类型的记录。预期输出 `Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.`。解析成功后，只读用户修改 VLAN 仍应收到 HTTP 403。在 `DNS SERVFAIL resolver results` 中分别汇总 UDP 和 TCP 的错误计数，每种传输应各有 9 次失败。两条隔离链路均应输出 `UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.`。恢复后待确认的撤权应只提交一次，再次提交返回 HTTP 409。
 
@@ -243,6 +243,8 @@ bash tests/isolated-recovery.sh target/debug/radix-server
 同一实验在每次建立 RadSec 连接时解析 `radix.test`。合成 NAS 先尝试错误的服务器名称和未固定的证书，再使用已固定的凭据。重连期间 DNS 失败，B 的两个计费绑定都应保持打开。预期输出 `RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.`。审计结果中另一地址族的地址来自合成计费数据。
 
 [反向请求测试](../m3.md#reverse-radsec-during-dns-loss)保留原 RadSec 连接。脚本确认新连接无法解析服务端名称，只读用户无权发送请求。管理员首次收到 NAK，重新核对会话后再次请求并收到 ACK。预期输出 `RadSec Disconnect used the original stream during DNS loss. B kept its binding.`。DNS 恢复后核对审计结果，确认只有匹配的 Stop 才会关闭 A 的第一条会话。
+
+在[双连接测试](../m3.md#radsec-replies-after-a-change-of-owner)中，预期输出 `IPv6 RadSec ACK and NAK after reuse preserved B through DNS loss and restart.` 及对应的 IPv4 结果。对照 MCP 和 HTTPS 返回的四条记录。两条已撤权的授权记录都应在各自应答到达前关闭。
 
 针对 A 的第二条会话，[超时测试](../m3.md#radsec-timeout-while-dns-is-silent)在 DNS 持续无应答时重启服务。每种单栈环境都应输出 `RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.`。将三条离线记录与重连后的 HTTPS 查询结果逐条核对。B 复用会话号后，B 的两条会话应仍然开放，A 的两条会话均已关闭且授权已撤销。测试最后关闭 B 的两条合成 RadSec 会话。
 

@@ -23,6 +23,7 @@ Radix 是用 Rust 开发的自托管网络准入系统。项目目标是让设�
 - [验证重启后迟到的 UDP 应答](docs/m3.md#late-udp-replies-after-restart)。在 B 复用 A 的会话号前后，对照合成 NAS 的会话清单与管理员、只读用户的审计结果。[检查应答到达前的会话号复用](docs/m3.md#udp-session-reuse-before-the-reply)，并拒绝交换了 B 两条会话绑定的备份。
 - 当 B 在合成 NAS 读取请求前接管 A 的会话号时，[验证排队中的 UDP 请求](docs/m3.md#udp-session-reuse-before-nas-processing)。
 - 在两种单栈隔离环境中[验证 DNS 故障期间的反向 RadSec 控制](docs/m3.md#reverse-radsec-during-dns-loss)。分别核对 A 的控制应答和计费关闭，确认 B 能通过同一连接继续上报。
+- [核验会话号复用后的 RadSec 应答](docs/m3.md#radsec-replies-after-a-change-of-owner)，对照 DNS 中断和重启前后 B 的三条会话绑定。
 - [在 RadSec 超时后重启](docs/m3.md#radsec-timeout-while-dns-is-silent)，核对离线历史，确认 DNS 恢复后 A 的迟到事件不会影响 B 的两条会话绑定。
 - B 复用 A 的会话号后再次中断 DNS，[对照离线和恢复后的诊断记录](docs/m3.md#offline-history-after-session-reuse)。
 - [验证跨单栈链路的 UDP Disconnect](docs/m3.md#udp-disconnect-across-a-single-stack-link)。中断 DNS 并重启 Radix，确认迟到的 NAK 和过期观测不会影响 B。将中断期间发起的 MCP 查询结果与 DNS 恢复后的 HTTPS 记录比对。

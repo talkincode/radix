@@ -491,8 +491,42 @@ def check_bindings(db, udp_grant, inventory):
     enforcement.owners(db, expected, nas_key=radsec.NAS_SECRET)
 
 
+def handover_reply(admin, db, original, successor, slots, udp_grant, address, session, fresh, code):
+    """Deliver A's reply on its original stream only after B's Start commits elsewhere."""
+    config = admin.root / "enrollment.toml"
+    retired = slots.grants[session]
+    with control.operator(admin.binary, config, session, retired, token=m3.VIEWER) as proc:
+        control.expect_result(proc, "denied")
+    with control.operator(admin.binary, config, session, retired) as proc:
+        observed = slots.observe(proc, session)
+        enforcement.send(proc, observed)
+        request = control.received_request(original, slots, session, observed)
+        # The peer decides before reuse. A NAK leaves A until the independent handover.
+        reply = control.response_frame(request, code)
+        if code == lab_disconnect.ACK:
+            assert slots.grants.pop(session) == retired
+        else:
+            assert code == lab_disconnect.NAK and slots.grants[session] == retired
+        slots.grants[session] = fresh
+        control.account(successor, m2.START, session, fresh, (address,))
+        check_bindings(db, udp_grant, slots.grants)
+        m2.addresses(db, retired, address, expired=True)
+        m2.addresses(db, fresh, address)
+        changed = m3.snapshot(db)
+        assert proc.poll() is None
+        control.write(original, reply)
+        control.expect_result(proc, "ack" if code == lab_disconnect.ACK else "nak")
+    assert m3.snapshot(db) == changed
+    with control.operator(admin.binary, config, session, retired) as proc:
+        control.expect_result(proc, "ineligible")
+    control.account(original, m2.STOP, session, retired)
+    m2.addresses(db, fresh, address)
+    control.account(successor, m2.INTERIM, session, fresh)
+    check_bindings(db, udp_grant, slots.grants)
+
+
 def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
-    """Keep one authenticated stream while new connections cannot resolve the server name."""
+    """Keep authenticated streams while new connections cannot resolve the server name."""
     family = resolve.family
     host = SERVER[family][1]
     shared = "192.0.2.30" if family == 4 else "2001:db8:30::1"
@@ -524,6 +558,15 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
         slots.grants = {control.PRIMARY: a, control.HELD: held, control.SIBLING: b}
         for session, grant in slots.grants.items():
             control.account(nas, m2.START, session, grant, (shared,))
+        reused = "192.0.2.40" if family == 4 else "2001:db8:40::1"
+        cases = ((m2.SESSION + b"-ack", lab_disconnect.ACK),
+                 (m2.SESSION + b"-nak", lab_disconnect.NAK))
+        retired = {session: authenticate(nas, cert) for session, _ in cases}
+        admin.private.append(reused.encode())
+        admin.private.extend(retired.values())
+        for session, grant in retired.items():
+            control.account(nas, m2.START, session, grant, (reused,))
+        slots.grants.update(retired)
         old, pending, survivor = row(a, 10), row(held, 10), row(b, 20)
         old["policy_version"] = pending["policy_version"] = 3
         assert search(shared) == [survivor, pending, old]
@@ -550,7 +593,7 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
                     control.expect_result(proc, outcome)
                 control.account(nas, m2.INTERIM, control.SIBLING, b)
                 assert m3.snapshot(db) == committed
-            assert slots.grants == {control.HELD: held, control.SIBLING: b}
+            assert slots.grants == {control.HELD: held, control.SIBLING: b, **retired}
         assert m3.snapshot(db) == committed
 
         # Neither the ACK nor the independent inventory update closes accounting.
@@ -564,6 +607,27 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
         m2.addresses(db, b, shared)
         authenticate(nas, cert, expected="reject_revoked")
         admin.private.append(authenticate(nas, "b", expected_vlan=20))
+        with radsec_socket(resolve, truncated=True) as other:
+            successor = connect(other)
+            replacements = {session: authenticate(successor, "b", expected_vlan=20)
+                            for session, _ in cases}
+            admin.private.extend(replacements.values())
+            originals = [dict(row(g, 10), policy_version=3, revoked=True)
+                         for g in reversed(retired.values())]
+            assert search(reused) == originals
+            with resolve.silence(), operations.session(admin) as reader:
+                for session, code in cases:
+                    handover_reply(admin, db, nas, successor, slots, udp_grant, reused,
+                                   session, replacements[session], code)
+                    control.account(nas, m2.INTERIM, control.SIBLING, b)
+                    control.check_no_request(wire, other)
+                active = {session: row(g, 20) for session, g in replacements.items()}
+                handovers = list(reversed(active.values()))
+                handovers.extend(dict(event, closed=True) for event in originals)
+                assert reader.search(reused) == [
+                    {k: v for k, v in event.items() if k != "nas_id"} for event in handovers]
+            successor.close()
+        assert resolve.truncated(lambda: search(reused)) == handovers
         assert m3.snapshot(db)[:4] == committed[:4]
 
         history = [survivor, pending, old]
@@ -577,6 +641,21 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
         control.check_no_request(wire)
         assert m3.snapshot(db) == before
         assert search(shared) == history
+        check_bindings(db, udp_grant, slots.grants)
+        assert search(reused, m3.ADMIN) == handovers
+        for session, event in active.items():
+            with control.operator(admin.binary, config, session, retired[session]) as proc:
+                control.expect_result(proc, "ineligible")
+            control.check_no_request(wire)
+            control.account(nas, m2.STOP, session, retired[session])
+            m2.addresses(db, replacements[session], reused)
+            check_bindings(db, udp_grant, slots.grants)
+            control.account(nas, m2.STOP, session, slots.grants.pop(session))
+            event["closed"] = True
+            check_bindings(db, udp_grant, slots.grants)
+            assert search(reused) == handovers
+        print(f"IPv{family} RadSec ACK and NAK after reuse preserved B through DNS loss and restart.")
+        before = m3.snapshot(db)
 
         # The NAS now reports B before the replacement Start reaches Radix.
         fresh = authenticate(nas, "b", expected_vlan=20)
@@ -1073,7 +1152,7 @@ def client(binary, family):
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
     # Nine interrupted operations and two probes per outage.
-    assert resolve.timeouts == 9 + 2 * 5, resolve.timeouts
+    assert resolve.timeouts == 9 + 2 * 6, resolve.timeouts
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")

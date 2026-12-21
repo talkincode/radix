@@ -23,6 +23,7 @@
 - [Test late UDP replies after restart](docs/m3.md#late-udp-replies-after-restart). Compare the synthetic NAS inventory with both operators’ audit results before and after B reuses A’s session ID. [Check reuse while a reply is pending](docs/m3.md#udp-session-reuse-before-the-reply) and reject backups that swap B’s session bindings.
 - [Test queued UDP requests](docs/m3.md#udp-session-reuse-before-nas-processing) when B takes A’s session ID before the synthetic NAS reads the request.
 - [Test reverse RadSec during DNS loss](docs/m3.md#reverse-radsec-during-dns-loss) on each isolated stack. Verify A’s control reply and accounting closure separately while B continues reporting on the same connection.
+- [Check RadSec replies after session reuse](docs/m3.md#radsec-replies-after-a-change-of-owner). Compare B’s three bindings across DNS loss and restart.
 - [Restart after a RadSec timeout](docs/m3.md#radsec-timeout-while-dns-is-silent). Check the offline history and verify that late reports leave both of B’s bindings intact after DNS recovery.
 - [Compare offline and recovered diagnostics](docs/m3.md#offline-history-after-session-reuse) when DNS fails again after B reuses A’s session ID.
 - [Check UDP Disconnect across a single-stack link](docs/m3.md#udp-disconnect-across-a-single-stack-link). Interrupt DNS, restart Radix and verify that a delayed NAK and a stale observation cannot affect B. Compare a pending MCP search with HTTPS after DNS recovers.

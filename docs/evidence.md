@@ -102,7 +102,7 @@ For A03, A04, A06 and A10, run `python3 tests/udp_disconnect.py target/debug/rad
 
 The [Linux UDP Disconnect step](https://github.com/talkincode/radix/actions/runs/50646926824/job/156279525022) at `d880872` passed the two-NAS cases for status 7 and status 8. Both B bindings survived restart.
 
-For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on a disposable Linux runner. Require [four matching traces](m3.md#offline-history-after-session-reuse) on both isolated links. Check both B grants after each late A event and the exact survivors after each B Stop. The 19 DNS timeouts per family include two HTTPS lookups during this outage. A09 and A11 endpoint traffic remain unknown.
+For A03, A04, A06, A08 and A10, run `bash tests/isolated-resolver.sh target/debug/radix-server` on a disposable Linux runner. Require [four matching traces](m3.md#offline-history-after-session-reuse) on both isolated links. Check both B grants after each late A event and the exact survivors after each B Stop. The 21 DNS timeouts per family include two HTTPS lookups during this outage. A09 and A11 endpoint traffic remain unknown.
 
 The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50647279097/job/156280654177) at `9dde033` logged 174 UDP queries and 58 same-family TCP retries on each isolated link. Offline MCP and recovered HTTPS agreed on all four traces and each Stop closed only its own B grant.
 
@@ -153,3 +153,7 @@ The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50698467
 For A03, A04, A06, A08 and A10, run `python3 tests/udp_disconnect.py target/debug/radix-server` and `bash tests/isolated-loopback.sh target/debug/radix-server` after the [lab build](getting-started.md#test-local-revocation). Expect `IPv4 Synthetic NAS rejected both queued UDP requests. One NAK lost, one verified.` and its IPv6 counterpart. Check [the two selector changes](m3.md#udp-session-reuse-before-nas-processing) and B’s three grants. A09 and A11 endpoint access remain unknown in this test.
 
 For A04, A07, A08, A10 and A13, run `bash tests/isolated-resolver.sh target/debug/radix-server` on the [isolated runner](getting-started.md#verify-each-stack-without-fallback). Require `IPv6 Pending MCP read denied after rotation. Retired viewer stayed blocked over HTTPS.` and the IPv4 counterpart. Verify [rotation and backup rejection](m6.md#viewer-rotation-during-dns-loss) before DNS recovery and both HTTPS roles after restart.
+
+The [Linux hybrid job](https://github.com/talkincode/radix/actions/runs/50704642787/job/156461253034) at `c7c59d3` verified both queued UDP rejections and pending MCP denial after viewer rotation on both families. Each isolated link recorded 219 UDP DNS queries and 88 same-family TCP retries in that run.
+
+For A03, A04, A06, A08, A10 and A12, run `bash tests/isolated-resolver.sh target/debug/radix-server` on the [isolated runner](getting-started.md#verify-each-stack-without-fallback). Require `IPv6 RadSec ACK and NAK after reuse preserved B through DNS loss and restart.` and its IPv4 counterpart. Check [the order of Start and reply](m3.md#radsec-replies-after-a-change-of-owner), all three B bindings after restart and four matching address traces. A09 and A11 endpoint results remain unknown.

@@ -183,6 +183,8 @@ For [two NAS devices](m3.md#accounting-events-on-two-nas-devices) that advertise
 
 During a DNS outage, check the established RadSec connection separately from name resolution for new connections. The [isolated lab](m3.md#reverse-radsec-during-dns-loss) keeps the original pinned stream open. After DNS recovery, check the grant and accounting status for each device, even if both reported the same address. An ACK alone cannot establish session closure or loss of access.
 
+When a [RadSec reply arrives after reassignment](m3.md#radsec-replies-after-a-change-of-owner), record it against the original request. Compare the new Start and grant with the NAS inventory before any further action. Keep endpoint access unknown until independently observed.
+
 After a [RadSec timeout](m3.md#radsec-timeout-while-dns-is-silent), record the result as `unknown`. Check the original stream and the NAS inventory independently. After restart, discard the old observation. A signed Interim on a new connection does not restore control of the original session. Stop if the NAS reports a different grant, even when the old accounting entry is still open.
 
 If [DNS fails after session reuse](m3.md#offline-history-after-session-reuse), compare the local MCP viewer’s trace IDs and closure flags with the HTTPS history after recovery. MCP omits the NAS alias. Check each binding against the NAS inventory independently before acting on a late Stop.
