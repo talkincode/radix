@@ -571,7 +571,11 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
     )?;
     let approved = store.approve_tls(&token, 0, &digest).unwrap();
     store.0.execute_batch(
-        "DROP TABLE operator_passkeys; DROP TABLE browser_operators; PRAGMA user_version=8;",
+        "DROP INDEX trace_access_time;
+         DROP TABLE device_profiles;
+         DROP TABLE operator_passkeys;
+         DROP TABLE browser_operators;
+         PRAGMA user_version=8;",
     )?;
     drop(store);
 
@@ -592,7 +596,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        10
+        11
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -652,5 +656,59 @@ fn approved_v9_migration_preserves_account_rights_and_credentials() -> Result<()
     assert_eq!(store.approved_tls()?, Some(approval));
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+    Ok(())
+}
+
+#[test]
+fn v10_device_profile_migration_is_atomic_and_preserves_credentials() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!("radix-device-profile-{}.db", std::process::id()));
+    let mut store = Store::open(&path)?;
+    let token = [1; 32];
+    let digest = [2; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('local-admin',?1,'admin',1)",
+        [&Sha256::digest(token)[..]],
+    )?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u','lab-owner','active');
+         INSERT INTO devices VALUES ('d','u','active');
+         INSERT INTO local_operators VALUES ('browser/admin',randomblob(32),'admin',1);
+         INSERT INTO browser_operators VALUES
+           ('browser/admin','admin','$argon2id$fixture-password',zeroblob(16),11,0,'admin',31);
+         INSERT INTO operator_passkeys VALUES (X'01','browser/admin','Lab key','{}',7);
+         DROP TABLE device_profiles;
+         DROP INDEX trace_access_time;
+         CREATE INDEX trace_access_time ON auth_traces(id);
+         PRAGMA user_version=10;",
+    )?;
+    let approval = store.approve_tls(&token, 0, &digest).unwrap();
+    drop(store);
+
+    assert!(Store::open_for_tls_service(&path, &digest).is_err());
+    {
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            10
+        );
+        assert!(db.prepare("SELECT 1 FROM device_profiles").is_err());
+        db.execute_batch("DROP INDEX trace_access_time")?;
+    }
+    let store = Store::open_for_tls_service(&path, &digest)?;
+    assert_eq!(store.approved_tls()?, Some(approval));
+    let devices = store.console_devices(&token, None, Some("d"), 1).unwrap();
+    assert_eq!(devices[0].display_name, None);
+    assert_eq!(devices[0].profile_version, 0);
+    let login = store.operator_login("admin").unwrap().unwrap();
+    assert_eq!(login.account.revision, 11);
+    assert_eq!(login.password_hash, "$argon2id$fixture-password");
+    let keys = store.operator_passkeys("browser/admin").unwrap();
+    assert_eq!(keys[0].id, [1]);
+    assert_eq!(keys[0].label, "Lab key");
+    assert_eq!(keys[0].created_at, 7);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
     Ok(())
 }

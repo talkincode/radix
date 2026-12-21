@@ -26,7 +26,7 @@ Authorization requires a registered certificate fingerprint and device policy. S
 
 ## Approve TLS changes
 
-Approval is optional for a new database. First initialize or upgrade the database to v10 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
+Approval is optional for a new database. First initialize or upgrade the database to v11 on an isolated host with the default setting and [provision an administrator](m3.md#provision-a-lab-operator). Preserve a private copy of the last working TLS files. Set `require_tls_approval = true` at the top level of the staged TOML, before the first table. Keep the same database path and provide the same NAS environment as at startup.
 
 An enabled viewer or administrator can review the proposed modes and certificate fingerprints on a trusted host. Both commands validate the configuration and load the TLS keys without starting listeners. Protect the files and command environment. Never give untrusted callers direct access to the keys or database.
 

@@ -2,8 +2,9 @@ use super::http::query_value;
 use super::ui::{Actor, Chrome, Locale, Preferences, Tone, csrf_field, escape, layout};
 use super::{BackTarget, Page};
 use radix_store::{
-    AuditEvent, ConsoleAudit, ConsoleDevice, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas,
-    ConsoleOverview, ConsolePolicy, ConsoleSession, OperatorCapability, RevocationReason,
+    AuditEvent, ConsoleAccessEvent, ConsoleAccessSummary, ConsoleAudit, ConsoleDevice,
+    ConsoleDeviceAccess, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas, ConsoleOverview,
+    ConsolePolicy, ConsoleSession, OperatorCapability, RevocationReason,
 };
 use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
@@ -22,6 +23,9 @@ pub(super) struct Filters<'a> {
     pub(super) open: Option<&'a str>,
     pub(super) transport: Option<&'a str>,
     pub(super) action: Option<&'a str>,
+    pub(super) range: Option<&'a str>,
+    pub(super) status: Option<&'a str>,
+    pub(super) event: Option<i64>,
     pub(super) from: Option<&'a str>,
     pub(super) to: Option<&'a str>,
     pub(super) limit: Option<u16>,
@@ -32,6 +36,7 @@ pub(super) struct Filters<'a> {
 impl Filters<'_> {
     pub(super) fn href(&self, page: Page, extra: &[(&str, &str)]) -> String {
         let session = self.session.map(|id| id.to_string());
+        let event = self.event.map(|id| id.to_string());
         let limit = self.limit.map(|limit| limit.to_string());
         let number = self.page.map(|number| number.to_string());
         let snapshot = self.snapshot.map(|snapshot| snapshot.to_string());
@@ -43,6 +48,9 @@ impl Filters<'_> {
             ("open", self.open),
             ("transport", self.transport),
             ("action", self.action),
+            ("range", self.range),
+            ("status", self.status),
+            ("event", event.as_deref()),
             ("from", self.from),
             ("to", self.to),
             ("limit", limit.as_deref()),
@@ -249,10 +257,14 @@ pub(super) struct ConsoleService {
 }
 
 pub(super) enum PageData {
-    Overview(ConsoleOverview),
+    Overview {
+        overview: ConsoleOverview,
+        summary: Option<ConsoleAccessSummary>,
+    },
     Devices {
         rows: Vec<ConsoleDevice>,
         selected: Option<ConsoleDevice>,
+        access: Option<Box<ConsoleDeviceAccess>>,
     },
     Sessions {
         rows: Vec<ConsoleSession>,
@@ -270,6 +282,12 @@ pub(super) enum PageData {
     Diagnostics {
         address: String,
         results: Option<Vec<AuditEvent>>,
+    },
+    AccessRecords {
+        rows: Vec<ConsoleAccessEvent>,
+        selected: Option<ConsoleAccessEvent>,
+        switches: Vec<String>,
+        summary: ConsoleAccessSummary,
     },
     Audit(Vec<ConsoleAudit>),
     System(ConsoleData),
@@ -317,11 +335,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     let (title, description) = match page {
         Page::Overview => (
             "Access overview",
-            "Admission decisions, session accounting, and local enforcement evidence.",
+            "See recent access activity and investigate connection problems.",
         ),
         Page::Devices => (
             "Devices",
-            "Find provisioned devices and inspect credentials and assigned access.",
+            "Find devices and check their last sign-in, certificates and assigned network.",
         ),
         Page::Sessions => (
             "Sessions",
@@ -341,11 +359,15 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         ),
         Page::Enforcement => (
             "Enforcement",
-            "Review local revocations and the evidence still needed to confirm live enforcement.",
+            "Review revocations and check whether the affected sessions were disconnected.",
+        ),
+        Page::Diagnostics if matches!(&data, PageData::Diagnostics { .. }) => (
+            "Address history",
+            "Find historical access records associated with an observed IP address or network.",
         ),
         Page::Diagnostics => (
             "Access diagnostics",
-            "Search redacted historical grants by observed IPv4, IPv6 or CIDR.",
+            "Find network access attempts by time and switch, even when the device has no IP address.",
         ),
         Page::Audit => ("Audit", "Recorded operator actions and their outcomes."),
         Page::System => ("System", "Loaded listeners, TLS policy and host recovery."),
@@ -359,6 +381,16 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         ),
     };
 
+    let device_heading = match &data {
+        PageData::Devices {
+            selected: Some(device),
+            ..
+        } => Some((
+            inventory::device_name(device, locale).to_owned(),
+            inventory::device_type(device, locale).to_owned(),
+        )),
+        _ => None,
+    };
     let restricted =
         matches!(&data, PageData::Account { account, .. } if account.must_change_password);
     let mut body = String::from("<div class=\"rx-stack\">");
@@ -382,10 +414,14 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     }
     let passkey_script = matches!(&data, PageData::Account { passkeys_enabled: true, account, .. } if !account.must_change_password);
     body.push_str(&match data {
-        PageData::Overview(overview) => operations::overview(overview, context),
-        PageData::Devices { rows, selected } => {
-            inventory::devices(&rows, selected.as_ref(), context)
+        PageData::Overview { overview, summary } => {
+            operations::overview(overview, summary.as_ref(), context)
         }
+        PageData::Devices {
+            rows,
+            selected,
+            access,
+        } => inventory::devices(&rows, selected.as_ref(), access.as_deref(), context),
         PageData::Sessions { rows, selected } => {
             inventory::sessions(&rows, selected.as_ref(), context)
         }
@@ -398,6 +434,12 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         PageData::Diagnostics { address, results } => {
             operations::diagnostics(&address, results.as_deref(), context)
         }
+        PageData::AccessRecords {
+            rows,
+            selected,
+            switches,
+            summary,
+        } => operations::access_records(&rows, selected.as_ref(), &switches, &summary, context),
         PageData::Audit(rows) => operations::audit(&rows, context),
         PageData::System(configuration) => operations::system(configuration, locale),
         PageData::Operators { accounts } => operators::operators(&accounts, context),
@@ -417,6 +459,10 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         } => changes::invitation(&device, &token, ttl_secs, context),
     });
     body.push_str("</div>");
+    let (title, description) = device_heading.as_ref().map_or(
+        (locale.text(title), locale.text(description)),
+        |(name, kind)| (name.as_str(), kind.as_str()),
+    );
     layout(
         page,
         Actor {
@@ -425,8 +471,8 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             access: context.actor.access,
             csrf: context.actor.csrf,
         },
-        locale.text(title),
-        locale.text(description),
+        title,
+        description,
         &body,
         Chrome {
             preferences: context.preferences,
@@ -598,9 +644,31 @@ fn family(locale: Locale, value: u8) -> &'static str {
     }
 }
 
+fn record_time(seconds: i64, locale: Locale) -> String {
+    format!(
+        r#"<span class="rx-access-time" data-access-time>{} <span data-access-time-zone>UTC</span></span>"#,
+        timestamp(locale, seconds),
+    )
+}
+
 fn timestamp(locale: Locale, seconds: i64) -> String {
-    if !(0..=253_402_300_799).contains(&seconds) {
+    let Some(date_time) = utc_datetime(seconds) else {
         return locale.text("Unknown").to_owned();
+    };
+    let visible = date_time.replace('T', " ");
+    format!("<time datetime=\"{date_time}Z\">{visible}</time>")
+}
+
+fn utc_minute(seconds: i64) -> Option<String> {
+    utc_datetime(seconds).map(|mut date_time| {
+        date_time.truncate(16);
+        date_time
+    })
+}
+
+fn utc_datetime(seconds: i64) -> Option<String> {
+    if !(0..=253_402_300_799).contains(&seconds) {
+        return None;
     }
     // Convert Unix days to the proleptic Gregorian calendar, using March as
     // the first month so that February's leap day is at the end of each year.
@@ -614,14 +682,12 @@ fn timestamp(locale: Locale, seconds: i64) -> String {
     let day = year_day - (153 * march_month + 2) / 5 + 1;
     let month = (march_month + 2) % 12 + 1;
     let year = 400 * era + cycle_year + i64::from(month < 3);
-    let date = format!("{year:04}-{month:02}-{day:02}");
-    let time = format!(
-        "{:02}:{:02}:{:02}",
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
         seconds / 3_600 % 24,
         seconds / 60 % 60,
         seconds % 60
-    );
-    format!("<time datetime=\"{date}T{time}Z\">{date} {time}</time>")
+    ))
 }
 
 #[cfg(test)]
@@ -688,6 +754,9 @@ mod tests {
             PageData::Devices {
                 rows: vec![ConsoleDevice {
                     id: "Devices<&>".to_owned(),
+                    display_name: None,
+                    device_type: None,
+                    profile_version: 0,
                     active: true,
                     owner_active: true,
                     vlan: None,
@@ -697,6 +766,7 @@ mod tests {
                     open_bindings: 0,
                 }],
                 selected: None,
+                access: None,
             },
             &chinese_context(OperatorAccess::default()),
         );
@@ -719,6 +789,7 @@ mod tests {
             PageData::Devices {
                 rows: vec![],
                 selected: None,
+                access: None,
             },
             &chinese_context(OperatorAccess::standard(OperatorLevel::Admin)),
         );

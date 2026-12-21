@@ -1,12 +1,17 @@
 use super::*;
 use crate::console::AUDIT_RESULTS_ID;
 
+mod access;
+
+pub(super) use access::{access_records, overview};
+
 const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("", "All actions"),
     ("invitation_created", "Invitation created"),
     ("certificate_issued", "Certificate issued"),
     ("certificate_renewed", "Certificate renewed"),
     ("device_disabled", "Device disabled"),
+    ("device_profile_updated", "Device profile updated"),
     ("certificate_revoked", "Certificate revoked"),
     ("policy_set", "Policy updated"),
     ("policy_rolled_back", "Policy rolled back"),
@@ -22,160 +27,19 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("operator_signed_in", "Operator signed in"),
 ];
 
-pub(super) fn overview(overview: ConsoleOverview, context: &Context<'_>) -> String {
+fn ip_search_form(address: &str, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
-    let metrics = [
-        (Page::Devices, "Registered devices", overview.device_count),
-        (Page::Sessions, "Open bindings", overview.open_bindings),
-        (Page::Network, "Registered NAS", overview.nas_count),
-        (Page::Enforcement, "Queued revocations", overview.queued_revocations),
-    ]
-    .into_iter()
-    .map(|(page, name, number)| {
-        format!(
-            "<a class=\"rx-panel rx-metric\" href=\"{}\"><span>{}</span><strong>{number}</strong></a>",
-            page.path(), locale.text(name)
-        )
-    })
-    .collect::<String>();
-    let decisions = table(
-        locale,
-        &["Trace", "Decision", "Admission transport", "UTC"],
-        overview.decisions.iter().take(8).map(|row| {
-            let trace = format!("#{}", row.trace_id);
-            let state = if row.decision == "accept" {
-                locale.badge("Accepted", Tone::Good)
-            } else {
-                locale.badge("Denied", Tone::Bad)
-            };
-            let details = if row.decision.starts_with("reject_") {
-                format!(
-                    "{state}<br><span class=\"rx-muted\">{}</span>",
-                    escape(locale.text(&readable(&row.decision[7..])))
-                )
-            } else {
-                state
-            };
-            vec![
-                code(&trace),
-                details,
-                format!(
-                    "{}<br><span class=\"rx-muted\">{} · {}</span>",
-                    code(&row.nas_id),
-                    transport(&row.transport),
-                    family(locale, row.family)
-                ),
-                timestamp(locale, row.created_at),
-            ]
-        }),
-        "No admission decisions have been recorded.",
-    );
-    let search = if context.allows(OperatorCapability::Diagnostics) {
-        let link = link(
-            Page::Diagnostics.path(),
-            locale.text("Search access traces"),
-            "rx-button rx-primary",
-        );
-        format!(r#"<div class="rx-actions">{link}</div>"#)
-    } else {
-        String::new()
-    };
-    let summary = decision_summary(&overview.decisions, locale);
-    let recent = panel(
-        locale,
-        "Admission decisions",
-        "",
-        &format!("<div class=\"rx-stack\">{summary}{decisions}{search}</div>"),
-    );
-
-    let evidence = facts(
-        locale,
-        &[
-            (
-                "Queued certificate revocations",
-                overview.queued_revocations.to_string(),
-            ),
-            (
-                "NAS session removal",
-                locale.badge("Unknown", Tone::Neutral),
-            ),
-            (
-                "IPv4 endpoint traffic",
-                locale.badge("Unknown", Tone::Neutral),
-            ),
-            (
-                "IPv6 endpoint traffic",
-                locale.badge("Unknown", Tone::Neutral),
-            ),
-        ],
-    );
-    let open_evidence = link(
-        Page::Enforcement.path(),
-        locale.text("Review enforcement evidence"),
-        "rx-button",
-    );
-    let status = panel(
-        locale,
-        "Enforcement evidence",
-        "Recorded revocation and live enforcement are checked separately.",
-        &format!(
-            "<div class=\"rx-stack\">{evidence}<div class=\"rx-actions\">{open_evidence}</div></div>"
-        ),
-    );
-    let activity = if context.allows(OperatorCapability::Audit) {
-        let activity = audit_table(overview.audit.iter().take(5), false, locale);
-        let open_audit = link(Page::Audit.path(), locale.text("Open audit"), "rx-button");
-        panel(
-            locale,
-            "Recent operator activity",
-            "Local audit trail.",
-            &format!(
-                "<div class=\"rx-stack\">{activity}<div class=\"rx-actions\">{open_audit}</div></div>"
-            ),
-        )
-    } else {
-        String::new()
-    };
+    let limit = context.filters.limit.unwrap_or(20);
     format!(
-        "<div class=\"rx-metrics\">{metrics}</div><div class=\"rx-split\">{recent}{status}</div>{activity}"
-    )
-}
-
-fn decision_summary(decisions: &[radix_store::ConsoleDecision], locale: Locale) -> String {
-    let sample = decisions.len();
-    if sample == 0 {
-        return String::new();
-    }
-    let accepted = decisions
-        .iter()
-        .filter(|entry| entry.decision == "accept")
-        .count();
-    let denied = sample - accepted;
-    let scope = match (locale, sample) {
-        (Locale::En, 1) => String::from("Most recent recorded decision"),
-        (Locale::En, _) => format!("Latest {sample} recorded decisions"),
-        (Locale::Zh, _) => format!("最近 {sample} 条已记录的决策"),
-    };
-    let (accepted_label, denied_label, fraction) = match locale {
-        Locale::En => (
-            format!("{accepted} accepted"),
-            format!("{denied} denied"),
-            format!("{accepted} of {sample}"),
-        ),
-        Locale::Zh => (
-            format!("{accepted} 条准入"),
-            format!("{denied} 条拒绝"),
-            format!("{sample} 条中有 {accepted} 条准入"),
-        ),
-    };
-    format!(
-        r#"<div class="rx-decision-summary">
-        <p class="rx-muted">{scope}</p>
-        <meter class="rx-decision-meter" min="0" max="{sample}" value="{accepted}" aria-label="{meter}">{fraction}</meter>
-        <div class="rx-actions">{}{}</div></div>"#,
-        super::super::ui::badge(&accepted_label, Tone::Good),
-        super::super::ui::badge(&denied_label, Tone::Bad),
-        meter = locale.text("Accepted decisions"),
+        r#"<form class="rx-actions rx-access-ip-form" method="post" action="/console/diagnostics">
+        {}<label class="rx-field"><span>{address_label}</span><input class="rx-input" type="text" name="address" value="{}" placeholder="2001:db8:10::/64" maxlength="128" spellcheck="false" required></label>
+        <label class="rx-field"><span>{limit_label}</span><input class="rx-input" type="number" name="limit" min="1" max="100" value="{limit}" required></label>
+        <button class="rx-button rx-primary" type="submit">{submit}</button></form>"#,
+        context.csrf(),
+        escape(address),
+        address_label = locale.text("IP address or CIDR"),
+        limit_label = locale.text("Results limit"),
+        submit = locale.text("Search traces"),
     )
 }
 
@@ -186,17 +50,7 @@ pub(super) fn diagnostics(
 ) -> String {
     let locale = context.preferences.locale;
     let limit = context.filters.limit.unwrap_or(20);
-    let search = format!(
-        r#"<form class="rx-actions" method="post" action="/console/diagnostics">
-        {}<label class="rx-field"><span>{address_label}</span><input class="rx-input" type="text" name="address" value="{}" placeholder="2001:db8:10::/64" maxlength="128" spellcheck="false" required></label>
-        <label class="rx-field"><span>{limit_label}</span><input class="rx-input" type="number" name="limit" min="1" max="100" value="{limit}" required></label>
-        <button class="rx-button rx-primary" type="submit">{submit}</button></form>"#,
-        context.csrf(),
-        escape(address),
-        address_label = locale.text("IP address or CIDR"),
-        limit_label = locale.text("Results limit"),
-        submit = locale.text("Search traces"),
-    );
+    let search = ip_search_form(address, context);
     let search = panel(
         locale,
         "Trace search",

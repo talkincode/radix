@@ -199,14 +199,14 @@ def inspect_pages(fixture, db, client, ids, grants):
         assert all(secret not in html for secret in grants)
         assert m2.SESSION.decode() not in html and lab.KEY.decode() not in html
     _, overview = client.request("/console/")
-    assert "Admission decisions" in overview and "lab" in overview
+    assert "Recent access records" in overview and "lab" in overview
     _, escaped = client.request("/console/devices?device=synthetic-%3Cdevice%3E")
     assert "synthetic-&lt;device&gt;" in escaped and "synthetic-<device>" not in escaped
     client.request("/console/devices?device=missing", expect=404)
     device_list = f"/console/devices?q={m3.DEVICE}&limit=1"
     _, devices = client.request(device_list)
     assert m3.DEVICE in devices
-    detail_link = re.search(rf'<a class="rx-code" href="([^"]+)">{m3.DEVICE}</a>', devices)
+    detail_link = re.search(r'<a\b[^>]*href="([^"]+)">Unnamed device</a>', devices)
     assert detail_link
     detail_path = unescape(detail_link[1])
     _, device_detail = client.request(detail_path)

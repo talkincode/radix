@@ -766,6 +766,7 @@ mod tests {
         crate::migrate_v7(&mut db).unwrap();
         crate::migrate_v8(&mut db).unwrap();
         crate::migrate_v9(&mut db).unwrap();
+        crate::migrate_v10(&mut db).unwrap();
         db.execute(
             "INSERT INTO local_operators VALUES ('legacy',?1,'admin',1)",
             [&Sha256::digest(LEGACY)[..]],
