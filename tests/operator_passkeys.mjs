@@ -317,6 +317,11 @@ async function accessTicket(width, mobile) {
     }, toggle, target);
     assert.ok(expanded, "Inspect a rejection without leaving the list or suggesting an unverified owner");
     await ticketLayout(page);
+    assert.ok(await inBrowser(() => [...document.querySelectorAll(".rx-access-result .rx-badge")].every((badge) => {
+      const style = getComputedStyle(badge);
+      return badge.offsetHeight <= Math.ceil(parseFloat(style.lineHeight)
+        + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom));
+    })), `Outcomes fit a single line at ${width}px`);
     if (page === "diagnostics") break;
     const minute = await inBrowser((trigger) => {
       const toggle = document.querySelector(trigger);

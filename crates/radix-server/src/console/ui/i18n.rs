@@ -685,7 +685,7 @@ pub(super) fn chinese(message: &str) -> &str {
         }
         "No editable policy is available for this device." => "这台设备当前没有可编辑的策略。",
         "Past results do not confirm current access or connectivity." => {
-            "历史记录仅反映当时的情况，无法确认设备现在是否在线。"
+            "历史记录无法确认设备当前是否在线。"
         }
         "Last successful authentication" => "上次认证通过",
         "Allowed at that time" => "当时允许接入",
