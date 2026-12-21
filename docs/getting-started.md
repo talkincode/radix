@@ -151,6 +151,8 @@ On each stack, expect `Restore rejected extra audit access and a missing invitat
 
 To try managed operators in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console) and bootstrap a local administrator. Use **Operators** to create separate operators and assign their capabilities. Select your account name and use **Operator settings** to enroll a Passkey with a trusted authenticator.
 
+Start with **Devices needing attention** on **Overview**. Check the reason, suggested action and valid certificate count at the top of a device. Leave retired devices disabled. If all certificates have expired, have an administrator verify the device and reissue a certificate. A previous approval or an unclosed session cannot confirm that the device is online. Times follow the browser unless you select UTC in Audit or a custom access search. Without JavaScript, use UTC.
+
 If an employee has no IP address, select the switch and time in **Overview**. Expand a record to inspect the result. With JavaScript enabled, a custom range with only a start time searches that minute. Select a confirmed device to compare its configured VLAN, granted VLAN and recorded session addresses.
 
 ## Test TLS approval

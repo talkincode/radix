@@ -158,6 +158,7 @@ pub(crate) struct Console {
 enum Error {
     Invalid,
     AuditTime,
+    RenewalUnavailable,
     Password,
     Limited,
     Forbidden,
@@ -177,7 +178,7 @@ impl Error {
             Self::AuditTime => (
                 400,
                 "Invalid request",
-                "Enter a valid UTC range. The start must be at or before the end.",
+                "Enter a valid time range. The start must be at or before the end.",
             ),
             Self::Password => (
                 400,
@@ -194,6 +195,11 @@ impl Error {
                 404,
                 "Record unavailable",
                 "Return to the console and check the selected record.",
+            ),
+            Self::RenewalUnavailable => (
+                409,
+                "Renewal unavailable",
+                "Renewal requires a valid certificate. Check the device status and contact an administrator to verify the device.",
             ),
             Self::Conflict => (
                 409,
@@ -365,11 +371,12 @@ impl Job {
                 renewal,
             } => {
                 let records = db.console_devices(identity.auth(), None, Some(device), 1)?;
-                if records
-                    .first()
-                    .is_none_or(|record| (record.credential_count > 0) != *renewal)
-                {
+                let record = records.first().ok_or(Error::Conflict)?;
+                if (record.credential_count > 0) != *renewal {
                     return Err(Error::Conflict);
+                }
+                if !can_invite(record) {
+                    return Err(Error::RenewalUnavailable);
                 }
                 let invitation = secret().ok_or(Error::Storage)?;
                 db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
@@ -1062,8 +1069,15 @@ impl Console {
                     })
                 }
                 Page::Devices => {
-                    let rows =
-                        db.console_devices_page(identity.auth(), query.q.as_deref(), None, window)?;
+                    let rows = if query.status.as_deref() == Some("attention") {
+                        db.console_devices_attention_page(
+                            identity.auth(),
+                            query.q.as_deref(),
+                            window,
+                        )?
+                    } else {
+                        db.console_devices_page(identity.auth(), query.q.as_deref(), None, window)?
+                    };
                     let selected = if let Some(id) = device {
                         Some(
                             db.console_devices(identity.auth(), None, Some(id), 1)?
@@ -1133,7 +1147,19 @@ impl Console {
                     } else {
                         None
                     };
-                    PageView::paged(rows, |rows| PageData::Sessions { rows, selected })
+                    let current = selected
+                        .as_ref()
+                        .map(|s| s.device_id.as_str())
+                        .or(device)
+                        .map(|id| db.console_devices(identity.auth(), None, Some(id), 1))
+                        .transpose()?
+                        .and_then(|mut devices| devices.pop())
+                        .map(Box::new);
+                    PageView::paged(rows, |rows| PageData::Sessions {
+                        rows,
+                        selected,
+                        current,
+                    })
                 }
                 Page::Network => {
                     let switches = db.console_nas_ids(identity.auth())?;
@@ -1155,6 +1181,16 @@ impl Console {
                 Page::Policies => {
                     let choices = device_choices()?;
                     match device {
+                        Some(id)
+                            if choices.data.iter().any(|d| {
+                                d.id == id && (!d.active || !d.owner_active || d.vlan.is_none())
+                            }) =>
+                        {
+                            PageView::plain(PageData::Policies {
+                                policy: None,
+                                choices,
+                            })
+                        }
                         Some(id) => PageView::paged(
                             db.console_policy_page(identity.auth(), id, window)?,
                             |policy| PageData::Policies {
@@ -1280,6 +1316,9 @@ impl Console {
                         .console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
+                    if !can_invite(&record) {
+                        return Err(Error::RenewalUnavailable);
+                    }
                     let renewal = record.credential_count > 0;
                     let review = Review::Invitation {
                         device: record,
@@ -1322,6 +1361,18 @@ impl Console {
         })
         .await
     }
+}
+
+// Renewal requires an existing credential strictly before expiry, even
+// though authentication accepts the final second. Never downgrade to enrollment.
+fn can_invite(device: &radix_store::ConsoleDevice) -> bool {
+    device.active
+        && device.owner_active
+        && device.policy_version.is_some()
+        && (device.credential_count == 0
+            || device
+                .usable_until
+                .is_some_and(|expiry| expiry > device.checked_at))
 }
 
 fn review_policy(
@@ -1497,7 +1548,7 @@ impl Query {
     fn parse(page: Page, fields: &Fields) -> Result<Self> {
         if !fields.only(match page {
             Page::Overview => &["limit", "back"],
-            Page::Devices => &["device", "q", "limit", "page", "back"],
+            Page::Devices => &["device", "q", "status", "limit", "page", "back"],
             Page::Sessions => &[
                 "device",
                 "session",
@@ -1546,7 +1597,12 @@ impl Query {
         let range = field_id(fields.get("range"))?;
         let status = field_id(fields.get("status"))?;
         if range.is_some_and(|value| !matches!(value, "15m" | "1h" | "24h" | "custom"))
-            || status.is_some_and(|value| value != "denied")
+            || status.is_some_and(|value| {
+                !matches!(
+                    (page, value),
+                    (Page::Devices, "attention") | (Page::Diagnostics, "denied")
+                )
+            })
         {
             return Err(Error::Invalid);
         }

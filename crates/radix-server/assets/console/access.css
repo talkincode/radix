@@ -157,7 +157,7 @@
   .rx-access-table :is(td, th) { width: auto; height: auto; padding: 0; }
   .rx-access-row {
     display: grid;
-    grid-template-columns: minmax(4.7rem, 24%) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(5.8rem, 24%) minmax(0, 1fr) auto;
     grid-template-areas: "number time time" "result reason view" "switch target view";
     gap: 4px 6px;
     align-items: center;

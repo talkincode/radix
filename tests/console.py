@@ -367,6 +367,17 @@ def issue_invitation(fixture, db, admin, ip):
     csr = enrollment.csr(fixture.root, "console-client")
     digest = hashlib.sha256(csr).hexdigest()
     fields = dict(device=NEW_DEVICE, csr_sha256=digest, ttl_secs=600)
+    with db:
+        db.execute("INSERT INTO devices VALUES ('expired-only','b','active')")
+        db.execute("INSERT INTO device_policies VALUES ('expired-only',30,1)")
+        db.execute("""INSERT INTO certificates VALUES
+                      ('past','fixture',x'01','b','expired-only',unixepoch()-120,unixepoch()-60)""")
+    _, blocked = admin.request("/console/credentials?device=expired-only")
+    assert 'data-device-state="expired"' in blocked and 'action="/console/credentials/review"' not in blocked
+    _, warning = admin.post("/console/credentials/review", expect=409, device="expired-only",
+                            csr_sha256=digest, ttl_secs=600)
+    assert "Renewal unavailable" in warning
+    assert db.execute("SELECT count(*) FROM enrollment_invitations").fetchone() == (0,)
     review, page = admin.review("credentials", **fields)
     assert_review_target(page, NEW_DEVICE)
     assert digest in page and "Review enrollment invitation" in page

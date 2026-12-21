@@ -30,23 +30,26 @@ pub(super) fn devices(
         locale,
         &[
             "Device",
-            "Device type",
-            "Registration",
+            "Current status",
+            "Valid / total certificates",
             "Configured VLAN",
-            "Certificates",
-            "Revoked certificates",
             "Open bindings",
+            "Next step",
         ],
         rows.iter().map(|device| {
             let href = context.drill_to(Page::Devices, Page::Devices, ("device", &device.id));
             vec![
-                identity_link(&href, device_name(device, locale), None, &device.id),
-                escape(device_type(device, locale)),
-                device_status(device, locale),
+                identity_link(
+                    &href,
+                    device_name(device, locale),
+                    device.device_type.as_deref(),
+                    &device.id,
+                ),
+                current::badge(device, locale),
+                current::valid_count(device),
                 vlan(device.vlan),
-                device.credential_count.to_string(),
-                revoked_count(device),
                 device.open_bindings.to_string(),
+                current::next_step(device, locale),
             ]
         }),
         "No devices match this filter.",
@@ -59,7 +62,7 @@ pub(super) fn devices(
     )
 }
 
-fn identity_link(href: &str, name: &str, kind: Option<&str>, id: &str) -> String {
+pub(super) fn identity_link(href: &str, name: &str, kind: Option<&str>, id: &str) -> String {
     let mut title = link(href, name, "");
     if let Some(kind) = kind {
         let _ = write!(
@@ -72,25 +75,6 @@ fn identity_link(href: &str, name: &str, kind: Option<&str>, id: &str) -> String
         r#"{title}<span class="rx-device-id rx-code rx-muted">{}</span>"#,
         escape(id),
     )
-}
-
-fn revoked_count(device: &ConsoleDevice) -> String {
-    if device.revoked_credentials == 0 {
-        return "0".into();
-    }
-    super::super::ui::badge(&device.revoked_credentials.to_string(), Tone::Warn)
-}
-
-pub(super) fn device_status(device: &ConsoleDevice, locale: Locale) -> String {
-    if !device.active {
-        locale.badge("Disabled", Tone::Bad)
-    } else if !device.owner_active {
-        locale.badge("Owner disabled", Tone::Warn)
-    } else if device.credential_count == 0 {
-        locale.badge("Awaiting credentials", Tone::Neutral)
-    } else {
-        locale.badge("Registered", Tone::Good)
-    }
 }
 
 pub(super) fn device_name(device: &ConsoleDevice, locale: Locale) -> &str {
@@ -118,47 +102,61 @@ fn device_details(
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
-    let summary = facts(
-        locale,
-        &[
-            ("Device type", escape(device_type(device, locale))),
-            ("Device ID", code(&device.id)),
-            (
-                "Owner account",
-                if device.owner_active {
-                    locale.badge("Enabled", Tone::Good)
-                } else {
-                    locale.badge("Disabled", Tone::Bad)
-                },
-            ),
-            ("Open bindings", device.open_bindings.to_string()),
-        ],
-    );
+    let mut fields = vec![
+        ("Device type", escape(device_type(device, locale))),
+        ("Device ID", code(&device.id)),
+        (
+            "Owner account",
+            current::enabled(device.owner_active, locale),
+        ),
+        ("Open bindings", device.open_bindings.to_string()),
+    ];
+    if let Some(reason) = &device.disabled_reason {
+        fields.push(("Disable reason", changes::revocation_reason(locale, reason)));
+    }
+    let summary = facts(locale, &fields);
     let profile = if context.actor.access.level() == OperatorLevel::Admin {
         profile_form(device, context)
     } else {
         String::new()
     };
     let identity = panel(locale, "Device details", "", &format!("{summary}{profile}"));
+    let mut policy = vec![
+        ("Configured VLAN", vlan(device.vlan)),
+        (
+            "Policy revision",
+            device
+                .policy_version
+                .map_or_else(|| "—".into(), |version| version.to_string()),
+        ),
+        ("Certificates", device.credential_count.to_string()),
+        (
+            "Expired certificates",
+            device.expired_credentials.to_string(),
+        ),
+        (
+            "Revoked certificates",
+            device.revoked_credentials.to_string(),
+        ),
+    ];
+    for (label, count) in [
+        ("Not yet valid", device.pending_credentials),
+        (
+            "Missing certificate fingerprint",
+            device.unpinned_credentials,
+        ),
+    ] {
+        if count > 0 {
+            policy.push((label, count.to_string()));
+        }
+    }
     let policy = panel(
         locale,
         "Policy and certificates",
         "",
-        &facts(
-            locale,
-            &[
-                ("Configured VLAN", vlan(device.vlan)),
-                (
-                    "Policy revision",
-                    device
-                        .policy_version
-                        .map_or_else(|| "—".into(), |version| version.to_string()),
-                ),
-                ("Certificates", device.credential_count.to_string()),
-                ("Revoked certificates", revoked_count(device)),
-            ],
-        ),
+        &facts(locale, &policy),
     );
+    let current = current::summary(device, locale);
     let records = access.map_or_else(String::new, |access| {
         device_access(access, latest_session, context)
     });
@@ -184,7 +182,7 @@ fn device_details(
         r#"<nav class="rx-panel rx-device-tabs" aria-label="{}">
             <span class="rx-button" aria-current="page">{}</span>{related}
         </nav>
-        <div class="rx-device-grid">{identity}{policy}{records}</div>"#,
+        {current}<div class="rx-device-sections rx-stack"><div class="rx-device-grid">{identity}{policy}</div>{records}</div>"#,
         locale.text("Device details"),
         locale.text("Device overview"),
     )
@@ -202,7 +200,10 @@ fn device_access(
         || empty_record(locale, "No confirmed admission has been recorded."),
         |event| {
             let mut fields = vec![
-                ("Access result", locale.badge("Admitted", Tone::Good)),
+                (
+                    "Access result",
+                    locale.badge("Allowed at that time", Tone::Neutral),
+                ),
                 ("Admission time", record_time(event.created_at, locale)),
                 ("Switch or access point", escape(&event.nas_id)),
                 ("Granted VLAN", vlan(event.granted_vlan)),
@@ -230,7 +231,7 @@ fn device_access(
             let closed_at = event.session.as_ref().and_then(|binding| binding.closed_at);
             let state = match closed_at {
                 Some(_) => locale.badge("End recorded", Tone::Neutral),
-                None => locale.badge("No end recorded", Tone::Info),
+                None => locale.badge("No end recorded", Tone::Neutral),
             };
             let mut fields = vec![("Binding state", state)];
             if access.latest.as_ref().map(|row| row.trace_id) != Some(event.trace_id) {
@@ -270,8 +271,13 @@ fn device_access(
         },
     );
     format!(
-        "{}{}",
-        panel(locale, "Last confirmed admission", "", &admission),
+        r#"<section class="rx-history" data-device-history>
+          <div class="rx-history-heading"><h2>{}</h2><span class="rx-muted">{}</span></div>
+          <div class="rx-device-grid">{}{}</div>
+        </section>"#,
+        locale.text("Access history"),
+        locale.text("Past results do not confirm current access or connectivity."),
+        panel(locale, "Last successful authentication", "", &admission),
         panel(locale, "Latest recorded session", "", &accounting),
     )
 }
@@ -352,6 +358,7 @@ fn profile_form(device: &ConsoleDevice, context: &Context<'_>) -> String {
 pub(super) fn sessions(
     rows: &[ConsoleSession],
     selected: Option<&ConsoleSession>,
+    current: Option<&ConsoleDevice>,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
@@ -487,7 +494,8 @@ pub(super) fn sessions(
             context.pager()
         ),
     );
-    format!("{info}{list}")
+    let state = current.map_or_else(String::new, |d| current::scoped(d, Page::Sessions, context));
+    format!("{state}{info}{list}")
 }
 
 fn session_device(session: &ConsoleSession, context: &Context<'_>) -> String {
@@ -523,7 +531,7 @@ fn binding(session: &ConsoleSession, locale: Locale) -> String {
     if session.closed_at.is_some() {
         locale.badge("Closed", Tone::Neutral)
     } else {
-        locale.badge("Open", Tone::Info)
+        locale.badge("No end recorded", Tone::Neutral)
     }
 }
 
@@ -551,7 +559,7 @@ fn session_details(session: &ConsoleSession, context: &Context<'_>) -> String {
             (
                 "Credential recorded revoked",
                 if session.revoked {
-                    locale.badge("Yes", Tone::Warn)
+                    locale.badge("Yes", Tone::Bad)
                 } else {
                     locale.text("No").to_owned()
                 },
@@ -651,7 +659,7 @@ pub(super) fn network(rows: &[ConsoleNas], switches: &[String], context: &Contex
                     &nas.id,
                     "",
                 ),
-                nas_registration(nas, locale),
+                current::enabled(nas.enabled, locale),
                 address_summary(
                     nas.endpoints.iter().map(endpoint_address),
                     nas.endpoints_truncated,
@@ -756,14 +764,6 @@ fn endpoint_address(endpoint: &ConsoleEndpoint) -> String {
     }
 }
 
-fn nas_registration(nas: &ConsoleNas, locale: Locale) -> String {
-    if nas.enabled {
-        locale.badge("Enabled", Tone::Good)
-    } else {
-        locale.badge("Disabled", Tone::Neutral)
-    }
-}
-
 fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let endpoints = table(
@@ -778,11 +778,7 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
                     (_, purpose) => escape(purpose),
                 },
                 transport(&endpoint.transport),
-                if endpoint.enabled {
-                    locale.badge("Enabled", Tone::Good)
-                } else {
-                    locale.badge("Disabled", Tone::Neutral)
-                },
+                current::enabled(endpoint.enabled, locale),
             ]
         }),
         "No address endpoints are registered for this NAS.",
@@ -822,7 +818,7 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
                 locale,
                 &[
                     ("Switch or access point", escape(&nas.id)),
-                    ("Registration", nas_registration(nas, locale))
+                    ("Registration", current::enabled(nas.enabled, locale))
                 ]
             ),
             locale.text("Registered endpoints"),
@@ -850,7 +846,14 @@ fn search_form<'a>(
 ) -> String {
     let locale = context.preferences.locale;
     let search = search_field(context, label, hints);
-    let reset = if context.filters.q.is_some() {
+    let state = select(
+        locale,
+        "status",
+        "Device attention",
+        context.filters.status.unwrap_or(""),
+        &[("", "All devices"), ("attention", "Needs attention")],
+    );
+    let reset = if context.filters.q.is_some() || context.filters.status.is_some() {
         link(
             page.path(),
             locale.text("Clear scope"),
@@ -860,7 +863,7 @@ fn search_form<'a>(
         String::new()
     };
     format!(
-        r#"<form class="rx-actions rx-inventory-filter" method="get" action="{}">{}{search}
+        r#"<form class="rx-actions rx-inventory-filter" method="get" action="{}">{}{search}{state}
         <button class="rx-button rx-primary" type="submit">{}</button>{reset}</form>"#,
         page.path(),
         context.limit_field(),

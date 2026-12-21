@@ -128,11 +128,7 @@ pub(super) fn operators(accounts: &[OperatorAccount], context: &Context<'_>) -> 
 fn operator(account: &OperatorAccount, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let role_name = level_label(account.access.level());
-    let state = if account.enabled {
-        locale.badge("Enabled", Tone::Good)
-    } else {
-        locale.badge("Disabled", Tone::Warn)
-    };
+    let state = current::enabled(account.enabled, locale);
     let password_state = if account.must_change_password {
         locale.badge("Password change required", Tone::Warn)
     } else {
@@ -240,7 +236,7 @@ pub(super) fn account(
         .into_iter()
         .map(|capability| {
             let state = if account.access.allows(capability) {
-                locale.badge("Granted", Tone::Good)
+                locale.badge("Granted", Tone::Info)
             } else {
                 locale.badge("Not granted", Tone::Neutral)
             };
@@ -282,7 +278,7 @@ pub(super) fn account(
     let rows = passkeys.iter().map(|passkey| passkey_row(passkey, context));
     let credentials = table(
         locale,
-        &["Passkey name", "Created (UTC)", "Action"],
+        &["Passkey name", "Created", "Action"],
         rows,
         "No passkeys registered.",
     );
@@ -316,7 +312,7 @@ fn passkey_row(passkey: &OperatorPasskey, context: &Context<'_>) -> Vec<String> 
     );
     vec![
         escape(&passkey.label),
-        timestamp(locale, passkey.created_at),
+        record_time(passkey.created_at, locale),
         remove,
     ]
 }
