@@ -179,8 +179,12 @@ pub fn run_cli_with_extension(
                 "offline self-check passed: RADIUS framing, two-device policy, embedded schema"
             );
         }
-        (Some(command), _) => {
-            let rest: Vec<_> = args.collect();
+        (Some(command), first_arg) => {
+            let mut rest = Vec::new();
+            if let Some(arg) = first_arg {
+                rest.push(arg);
+            }
+            rest.extend(args);
             if let Some(code) = extension.handle(command, &rest) {
                 return code;
             }
