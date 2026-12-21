@@ -100,6 +100,8 @@ pub struct RecoveryCheckpoint {
     pub trace_max_id: Option<i64>,
     pub observations_count: u64,
     pub observations_digest: [u8; 32],
+    pub external_events_count: u64,
+    pub external_events_digest: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1056,6 +1058,58 @@ fn compute_checkpoint(conn: &Connection) -> Result<RecoveryCheckpoint, RecoveryE
         (count, w.finish())
     };
 
+    let (external_events_count, external_events_digest) = {
+        let mut w = DigestWriter::new();
+        let mut count = 0u64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT source,event_id,sequence,action,target_id,actor,reason,revoked_certs,applied_at
+                 FROM external_events ORDER BY source,event_id",
+            )
+            .map_err(|_| RecoveryError::InvalidBackup)?;
+        let mut rows = stmt.query([]).map_err(|_| RecoveryError::InvalidBackup)?;
+        while let Some(r) = rows.next().map_err(|_| RecoveryError::InvalidBackup)? {
+            w.feed_str(
+                &r.get::<_, String>(0)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(1)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_i64(
+                r.get::<_, i64>(2)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(3)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(4)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(5)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(6)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_i64(
+                r.get::<_, i64>(7)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_i64(
+                r.get::<_, i64>(8)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            count += 1;
+        }
+        (count, w.finish())
+    };
+
     Ok(RecoveryCheckpoint {
         schema_version,
         schema_digest,
@@ -1082,6 +1136,8 @@ fn compute_checkpoint(conn: &Connection) -> Result<RecoveryCheckpoint, RecoveryE
         trace_max_id,
         observations_count,
         observations_digest,
+        external_events_count,
+        external_events_digest,
     })
 }
 

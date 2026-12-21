@@ -364,7 +364,7 @@ fn audit(
                     'operator_passkey_removed','operator_signed_in','device_profile_updated',
                     'local_operator_bootstrapped','local_operator_created','local_operator_rotated',
                     'local_operator_status','user_created','user_enabled','user_disabled','device_created',
-                    'retention_pruned','enforcement_observed')
+                    'retention_pruned','enforcement_observed','external_event_applied')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -1039,6 +1039,7 @@ mod tests {
         crate::migrate_v10(&mut db)?;
         crate::migrate_v11(&mut db)?;
         crate::migrate_v12(&mut db)?;
+        crate::migrate_v13(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",

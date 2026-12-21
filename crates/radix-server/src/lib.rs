@@ -50,8 +50,32 @@ fn self_check() -> bool {
         && !radix_store::MIGRATION_001.is_empty()
 }
 
+/// Public extension hook allowing downstream editions (such as `radix-ee`)
+/// to mount additional CLI commands without duplicating Core dispatch or checks.
+pub trait CliExtension {
+    fn usage_lines(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn handle(&self, _command: &str, _args: &[std::ffi::OsString]) -> Option<ExitCode> {
+        None
+    }
+}
+
+struct NoExtension;
+impl CliExtension for NoExtension {}
+
 /// Both binaries use this CLI. Fail before startup on a version mismatch.
 pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
+    run_cli_with_extension(name, package_version, &NoExtension)
+}
+
+/// Run the shared CLI with an optional downstream extension hook.
+pub fn run_cli_with_extension(
+    name: &str,
+    package_version: &str,
+    extension: &dyn CliExtension,
+) -> ExitCode {
     if package_version != VERSION {
         eprintln!("incompatible package {package_version} and core {VERSION}");
         return ExitCode::FAILURE;
@@ -136,6 +160,9 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
                 maintenance::RESTORE_CHECK,
                 maintenance::RECORD_OBSERVATION
             );
+            for line in extension.usage_lines() {
+                println!("       {name} {line}");
+            }
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {
             if let Err(reason) = service::run(path.as_ref()) {
@@ -151,6 +178,23 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
             println!(
                 "offline self-check passed: RADIUS framing, two-device policy, embedded schema"
             );
+        }
+        (Some(command), _) => {
+            let rest: Vec<_> = args.collect();
+            if let Some(code) = extension.handle(command, &rest) {
+                return code;
+            }
+            eprintln!(
+                "Usage: {name} --version | --self-check | --config PATH | --help | {} | {} | {} | {} | {} | {} | {}",
+                admin::REVOKE,
+                admin::INVITE,
+                admin::AUDIT,
+                admin::MCP,
+                admin::tls::REVIEW,
+                admin::tls::APPROVE,
+                disconnect::USAGE
+            );
+            return ExitCode::from(2);
         }
         _ => {
             eprintln!(
@@ -175,5 +219,26 @@ mod tests {
     #[test]
     fn mismatched_downstream_fails_before_startup() {
         assert_eq!(run_cli("test", "incompatible"), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn cli_extension_handles_custom_commands_without_weakening_core() {
+        struct Custom;
+        impl CliExtension for Custom {
+            fn usage_lines(&self) -> &'static [&'static str] {
+                &["custom-cmd --flag VALUE"]
+            }
+
+            fn handle(&self, command: &str, args: &[std::ffi::OsString]) -> Option<ExitCode> {
+                (command == "custom-cmd" && args.is_empty()).then_some(ExitCode::SUCCESS)
+            }
+        }
+        let custom = Custom;
+        assert_eq!(custom.handle("custom-cmd", &[]), Some(ExitCode::SUCCESS));
+        assert_eq!(custom.handle("unknown-cmd", &[]), None);
+        assert_eq!(
+            run_cli_with_extension("test", "incompatible", &custom),
+            ExitCode::FAILURE
+        );
     }
 }

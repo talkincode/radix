@@ -165,7 +165,7 @@ secret_env = "ABSENT"
             time.sleep(0.02)
         db = sqlite3.connect(database)
         try:
-            assert db.execute("PRAGMA user_version").fetchone() == (13,)
+            assert db.execute("PRAGMA user_version").fetchone() == (14,)
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             for ip in ips:
                 exercise(ip, db)

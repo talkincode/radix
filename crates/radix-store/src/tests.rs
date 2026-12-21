@@ -575,6 +575,9 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
          DROP TABLE device_profiles;
          DROP TABLE operator_passkeys;
          DROP TABLE browser_operators;
+         DROP TRIGGER keep_external_event;
+         DROP TRIGGER fixed_external_event;
+         DROP TABLE external_events;
          DROP TRIGGER keep_enforcement_observation;
          DROP TRIGGER fixed_enforcement_observation;
          DROP TABLE enforcement_observations;
@@ -601,7 +604,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        13
+        14
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -686,6 +689,9 @@ fn v10_device_profile_migration_is_atomic_and_preserves_credentials() -> Result<
          DROP TABLE device_profiles;
          DROP INDEX trace_access_time;
          CREATE INDEX trace_access_time ON auth_traces(id);
+         DROP TRIGGER keep_external_event;
+         DROP TRIGGER fixed_external_event;
+         DROP TABLE external_events;
          DROP TRIGGER keep_enforcement_observation;
          DROP TRIGGER fixed_enforcement_observation;
          DROP TABLE enforcement_observations;
@@ -758,6 +764,9 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
             FOREIGN KEY (device_id,user_id) REFERENCES devices(id,user_id),
             UNIQUE (token_hash,csr_hash)
          ) STRICT;
+         DROP TRIGGER keep_external_event;
+         DROP TRIGGER fixed_external_event;
+         DROP TABLE external_events;
          DROP TRIGGER keep_enforcement_observation;
          DROP TRIGGER fixed_enforcement_observation;
          DROP TABLE enforcement_observations;
@@ -774,7 +783,7 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        13
+        14
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -801,7 +810,10 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
     )?;
     let approval = store.approve_tls(&token, 0, &digest).unwrap();
     store.0.execute_batch(
-        "DROP TRIGGER keep_enforcement_observation;
+        "DROP TRIGGER keep_external_event;
+         DROP TRIGGER fixed_external_event;
+         DROP TABLE external_events;
+         DROP TRIGGER keep_enforcement_observation;
          DROP TRIGGER fixed_enforcement_observation;
          DROP TABLE enforcement_observations;
          PRAGMA user_version=12;",
@@ -814,7 +826,7 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        13
+        14
     );
     drop(store);
     std::fs::remove_file(path).unwrap();

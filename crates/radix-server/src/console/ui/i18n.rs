@@ -774,6 +774,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
         "Enforcement observation recorded" => "已记录执行观测证据",
+        "External identity event applied" => "已应用外部身份事件",
         "Ack" => "已确认 (ACK)",
         "Nak" => "已拒绝 (NAK)",
         "Timeout" => "超时",

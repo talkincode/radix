@@ -58,7 +58,8 @@ def saved_rows(db):
     # establish that the restored permissions and invitation bindings match.
     tables = ("policy_history", "auth_traces", "grants", "tls_approvals",
               "browser_operators", "operator_passkeys", "enrollment_invitations",
-              "certificate_issuances", "device_profiles", "enforcement_observations")
+              "certificate_issuances", "device_profiles", "enforcement_observations",
+              "external_events")
     # Startup rebuilds UDP source rows from configuration. Compare the saved
     # registry before startup, using logical keys rather than insertion order.
     devices = db.execute("SELECT id,enabled FROM nas_devices ORDER BY id").fetchall()
@@ -138,7 +139,7 @@ def restore(source, destination, expected, *, progress=None):
     definitions, rows, sequence = expected
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone() != (13,) or schema(db) != definitions:
+        if db.execute("PRAGMA user_version").fetchone() != (14,) or schema(db) != definitions:
             return False
         if trace_sequence(db) != sequence or saved_rows(db) != rows:
             return False
@@ -170,7 +171,7 @@ def reject_schema_drift(db, root, target, expected):
         backup(db, candidate)
         with closing(sqlite3.connect(candidate)) as altered:
             altered.executescript(change)
-            assert altered.execute("PRAGMA user_version").fetchone() == (13,)
+            assert altered.execute("PRAGMA user_version").fetchone() == (14,)
             assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert not altered.execute("PRAGMA foreign_key_check").fetchall()
             assert m3.snapshot(altered) == m3.snapshot(db)
