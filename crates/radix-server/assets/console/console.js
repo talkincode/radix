@@ -82,6 +82,55 @@ function accessLocalTime(input, form) {
   return date;
 }
 
+for (const field of document.querySelectorAll("[data-access-switch]")) {
+  const mode = field.querySelector("[data-switch-mode]");
+  const picker = field.querySelector("select");
+  const manual = document.createElement("input");
+  manual.type = "search";
+  manual.name = picker.name;
+  manual.id = picker.id;
+  manual.className = "rx-input";
+  manual.placeholder = picker.options[0].label;
+  manual.maxLength = 256;
+  manual.spellcheck = false;
+  const enter = mode.textContent;
+  mode.hidden = false;
+  mode.addEventListener("click", () => {
+    if (picker.isConnected) {
+      manual.value = picker.value;
+      picker.replaceWith(manual);
+      mode.textContent = mode.dataset.pick;
+      manual.focus();
+      manual.select();
+    } else {
+      picker.value = manual.value;
+      if (picker.selectedIndex < 0) picker.selectedIndex = 0;
+      manual.replaceWith(picker);
+      mode.textContent = enter;
+      picker.focus();
+    }
+  });
+}
+
+for (const toggle of document.querySelectorAll("[data-access-toggle]")) {
+  const inline = document.getElementById(toggle.getAttribute("aria-controls"));
+  const row = toggle.closest("tr");
+  toggle.hidden = false;
+  toggle.addEventListener("click", () => {
+    inline.hidden = !inline.hidden;
+    toggle.setAttribute("aria-expanded", String(!inline.hidden));
+  });
+  row.addEventListener("click", (event) => {
+    if (event.target.closest("a, button") || !window.getSelection().isCollapsed) return;
+    toggle.click();
+  });
+}
+
+const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+for (const clock of document.querySelectorAll("[data-access-clock]")) {
+  if (localZone) clock.textContent = localZone;
+}
+
 for (const form of document.querySelectorAll("form[data-access-filters]")) {
   const range = form.elements.namedItem("range");
   const zone = form.querySelector("[data-access-zone]");
@@ -89,13 +138,39 @@ for (const form of document.querySelectorAll("form[data-access-filters]")) {
   const inputs = ["from", "to"].map((name) => form.elements.namedItem(name));
   const utcLabels = form.querySelectorAll("[data-access-utc]");
   const local = zone.querySelector('[value="local"]');
-  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (localZone) local.textContent += ` (${localZone})`;
   form.querySelector("[data-access-zone-field]").hidden = false;
+  form.querySelector("[data-access-minute]").hidden = false;
+  const [from, to] = inputs;
 
   for (const input of inputs) {
     if (input.value) input.value = accessWallTime(new Date(`${input.value}Z`), true);
-    input.addEventListener("input", () => input.setCustomValidity(""));
+    input.addEventListener("input", () => {
+      input.setCustomValidity("");
+      to.setCustomValidity("");
+    });
+  }
+
+  // Keep the submitted search visible on small screens, even as the
+  // operator edits the next search. Use only the applied filter values.
+  const summary = form.previousElementSibling;
+  if (summary?.matches(".rx-filter-summary")) {
+    const nas = form.elements.namedItem("nas");
+    const status = form.elements.namedItem("status");
+    const time = range.value === "custom"
+      ? [from.value, to.value !== from.value && to.value].filter(Boolean).join(" – ").replaceAll("T", " ")
+      : range.selectedOptions[0].textContent;
+    summary.querySelector("span").textContent = [
+      time, nas.value || nas.selectedOptions?.[0]?.textContent || nas.placeholder,
+      status.value && status.selectedOptions[0].textContent,
+    ].filter(Boolean).join(" · ");
+    const update = (expanded) => {
+      summary.setAttribute("aria-expanded", String(expanded));
+      summary.querySelector("strong").textContent = expanded ? summary.dataset.collapse : summary.dataset.edit;
+    };
+    summary.hidden = false;
+    update(false);
+    summary.addEventListener("click", () => update(summary.getAttribute("aria-expanded") === "false"));
   }
 
   const syncRange = () => {
@@ -103,7 +178,7 @@ for (const form of document.querySelectorAll("form[data-access-filters]")) {
     fields.hidden = !custom;
     for (const input of inputs) {
       input.disabled = !custom;
-      input.required = custom;
+      input.required = custom && input === from;
       input.setCustomValidity("");
     }
   };
@@ -126,21 +201,32 @@ for (const form of document.querySelectorAll("form[data-access-filters]")) {
   });
 
   form.addEventListener("submit", (event) => {
-    if (zone.value !== "local" || range.value !== "custom") return;
-    for (const input of inputs) {
-      if (accessLocalTime(input, form)) continue;
+    if (range.value !== "custom") return;
+    if (zone.value === "local") {
+      for (const input of inputs) {
+        if (!input.value || accessLocalTime(input, form)) continue;
+        event.preventDefault();
+        input.reportValidity();
+        return;
+      }
+    }
+    if (to.value && to.valueAsNumber < from.valueAsNumber) {
       event.preventDefault();
-      input.reportValidity();
-      break;
+      to.setCustomValidity(form.dataset.accessOrder);
+      to.reportValidity();
     }
   });
 
   form.addEventListener("formdata", ({ formData }) => {
-    if (zone.value !== "local" || range.value !== "custom") return;
-    for (const input of inputs) {
-      const date = accessLocalTime(input, form);
-      if (date) formData.set(input.name, accessWallTime(date, false));
+    if (range.value !== "custom") return;
+    if (zone.value === "local") {
+      for (const input of inputs) {
+        if (!input.value) continue;
+        const date = accessLocalTime(input, form);
+        if (date) formData.set(input.name, accessWallTime(date, false));
+      }
     }
+    if (!to.value) formData.set("to", formData.get("from"));
   });
 }
 

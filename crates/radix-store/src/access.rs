@@ -111,6 +111,29 @@ fn event(row: &Row<'_>) -> rusqlite::Result<ConsoleAccessEvent> {
     })
 }
 
+pub(crate) fn recent_decisions(
+    tx: &Transaction<'_>,
+    access: OperatorAccess,
+    limit: u16,
+) -> rusqlite::Result<Vec<ConsoleAccessEvent>> {
+    list(
+        tx,
+        &format!(
+            "SELECT {EVENT_COLUMNS} {FROM_TRACES} {EVENT_CONTEXT}
+                  WHERE {COMPLETED} ORDER BY t.id DESC LIMIT ?1"
+        ),
+        [limit],
+        |row| {
+            let mut record = event(row)?;
+            if !access.allows(OperatorCapability::Diagnostics) {
+                record.granted_vlan = None;
+                record.session = None;
+            }
+            Ok(record)
+        },
+    )
+}
+
 fn access_summary(
     tx: &Transaction<'_>,
     filter: ConsoleAccessFilter<'_>,
@@ -157,7 +180,24 @@ fn device_event(
     .optional()
 }
 
+fn registered_switches(tx: &Transaction<'_>) -> Result<Vec<String>, ConsoleError> {
+    Ok(list(
+        tx,
+        "SELECT id FROM nas_devices ORDER BY id LIMIT 100",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
+    /// Bounded list of identifiers available in the network inventory.
+    pub fn console_nas_ids<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+    ) -> Result<Vec<String>, ConsoleError> {
+        self.console_read(auth, |tx, _| registered_switches(tx))
+    }
+
     /// Suggest registered switch and access-point identifiers. Exact filters
     /// may use any registered identifier even when it is not a suggestion.
     pub fn console_access_switches<'a>(
@@ -166,12 +206,7 @@ impl Store {
     ) -> Result<Vec<String>, ConsoleError> {
         self.console_read(auth, |tx, access| {
             require_diagnostics(access)?;
-            Ok(list(
-                tx,
-                "SELECT id FROM nas_devices ORDER BY id LIMIT 100",
-                [],
-                |row| row.get(0),
-            )?)
+            registered_switches(tx)
         })
     }
 

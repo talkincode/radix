@@ -394,6 +394,8 @@ def test_delegated_access(fixture, db, ip):
     assert 'href="/console/audit"' in operator_home and audit_marker in operator_home
     assert 'href="/console/diagnostics"' not in operator_home
     assert "data-access-event" not in operator_home
+    assert "data-access-toggle" not in operator_home and "data-access-filters" not in operator_home
+    assert "VLAN 10" not in operator_home and "VLAN 20" not in operator_home
     assert 'href="/console/operators"' not in operator_home
     operator_header = operator_home.split('<header class="rx-top">', 1)[1].split("</header>", 1)[0]
     assert 'href="/console/account"' in operator_header
@@ -578,6 +580,8 @@ def test_access_ticket(admin, viewer, db, trace_id):
     headers, _ = admin.request("/", expect=303)
     assert headers["Location"] == "/console/"
     _, home = admin.request(headers["Location"])
+    assert 'data-access-filters' in home and 'id="access-nas"' in home
+    assert f'data-access-toggle="{denied}"' in home
     home_record = access_link(home, "data-access-event", denied)
     _, denied_detail = admin.request(home_record)
     assert "revoked" in denied_detail.lower()
@@ -592,6 +596,11 @@ def test_access_ticket(admin, viewer, db, trace_id):
     _, named_device = admin.request(access_link(accepted_detail, "data-access-device"))
     assert "Lobby kiosk" in named_device and "Kiosk" in named_device
     assert "VLAN 10" in named_device
+    assert all(marker in named_device for marker in (
+        'rx-device-grid', 'list="device-kinds"', 'Last confirmed admission', 'Latest recorded session',
+    ))
+    _, sessions = admin.request("/console/sessions?q=Kiosk")
+    assert "Lobby kiosk" in sessions and str(trace_id) in sessions
     assert all(name not in parse_qs(urlsplit(accepted).query) for name in ("address", "ip"))
 
     admin.request(query + "&event=9223372036854775807", expect=404)
@@ -897,6 +906,18 @@ def chromium_exercise(fixture, chromium, screenshots):
     fixture.initialize()
     with fixture.service() as db:
         m3.enroll(fixture.root, db)
+        with db:
+            db.execute("INSERT INTO device_profiles VALUES (?, 'Lobby kiosk', 'Kiosk', 1)", (m3.DEVICE,))
+            db.executescript("""
+                INSERT INTO auth_traces
+                    (id,created_at,nas_id,family,identifier,decision,eap,framed_count,mode,tls_version,tls_group)
+                VALUES (11,unixepoch(),'lab',4,3,'accept',1,0,'preferred','TLS1.3','X25519'),
+                       (12,unixepoch(),'lab',4,4,'reject_revoked',1,0,'preferred',NULL,NULL);
+                INSERT INTO grants VALUES ('browser-grant','lab','a','11',1,10,unixepoch());
+                INSERT INTO accounting_bindings VALUES ('browser-grant','lab','browser-session',11,NULL);
+                INSERT INTO session_addresses VALUES
+                    ('browser-grant',6,x'20010db80000000000000000000000a1',128,'accounting',unixepoch()+1,unixepoch()+1,NULL);
+            """)
         audit_target = "browser-audit-page-fixture"
         with db:
             db.executemany("""INSERT INTO audit_logs (actor, action, target_id, reason, created_at)

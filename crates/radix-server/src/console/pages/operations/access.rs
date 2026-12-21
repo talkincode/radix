@@ -1,53 +1,60 @@
 use super::*;
-use radix_store::{ConsoleAccessEvent, ConsoleAccessSummary, ConsoleDecision};
+use crate::console::ui::badge;
+use radix_store::{ConsoleAccessEvent, ConsoleAccessSummary};
 
 pub(in crate::console::pages) fn overview(
     overview: ConsoleOverview,
     summary: Option<&ConsoleAccessSummary>,
+    switches: &[String],
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
     let can_diagnose = context.allows(OperatorCapability::Diagnostics);
     let search = if can_diagnose {
-        let summary = summary.map_or_else(String::new, |summary| summary_strip(summary, locale));
-        let action = link(
-            Page::Diagnostics.path(),
-            words(locale, "Troubleshoot access", "排查接入故障"),
-            "rx-button rx-primary",
-        );
-        format!(
-            r#"<section class="rx-panel rx-access-start">
-                <div>
-                    <h2>{}</h2>
-                    <p>{}</p>
-                </div>
-                <div class="rx-access-start-action">{action}</div>
-                {summary}
-            </section>"#,
-            words(
-                locale,
-                "Network access in the past hour",
-                "过去 1 小时接入情况"
-            ),
-            words(
-                locale,
-                "Start with the time and switch. The employee does not need an IP address.",
-                "知道故障时间和接入交换机，就可以开始排查。",
-            ),
+        let counts = summary.map_or_else(String::new, |summary| {
+            format!(
+                r#"<div class="rx-access-summary"><span>{}</span>{}</div>"#,
+                locale.text("Last hour"),
+                summary_strip(summary, locale),
+            )
+        });
+        section(
+            locale.text("Access diagnostics"),
+            &counts,
+            &filter_form(switches, context),
         )
     } else {
         String::new()
     };
-
+    let more = if can_diagnose {
+        // An idle switch may have no records in the default hour. Anchor
+        // the link to the day ending at the newest displayed decision.
+        let latest = overview.decisions.iter().map(|row| row.created_at).max();
+        let listing = latest.and_then(|time| {
+            let from = utc_minute(time.saturating_sub((24 * 60 - 1) * 60).max(0))?;
+            let to = utc_minute(time)?;
+            Some(url(
+                Page::Diagnostics,
+                &[("range", "custom"), ("from", &from), ("to", &to)],
+            ))
+        });
+        link(
+            listing
+                .as_deref()
+                .unwrap_or_else(|| Page::Diagnostics.path()),
+            words(locale, "More records", "更多记录"),
+            "rx-access-more",
+        )
+    } else {
+        String::new()
+    };
     let recent = record_list(
-        overview.decisions.iter().take(8).map(AccessRow::from),
+        overview.decisions.iter().take(8),
         |id| {
-            can_diagnose.then(|| {
-                url(
-                    Page::Diagnostics,
-                    &[("event", &id.to_string()), ("back", Page::Overview.path())],
-                )
-            })
+            url(
+                Page::Diagnostics,
+                &[("event", &id.to_string()), ("back", Page::Overview.path())],
+            )
         },
         can_diagnose.then_some(Page::Overview.path()),
         locale,
@@ -57,18 +64,19 @@ pub(in crate::console::pages) fn overview(
             "还没有接入记录。",
         ),
     );
-    let recent = panel(locale, "Recent access records", "", &recent);
+    let recent = section(locale.text("Recent access records"), &more, &recent);
 
     let metrics = [
         (Page::Devices, "Registered devices", "已登记设备", overview.device_count),
-        (Page::Sessions, "Sessions without an end record", "未结束的会话记录", overview.open_bindings),
-        (Page::Network, "Network access equipment", "接入设备", overview.nas_count),
+        (Page::Sessions, "Sessions without an end record", "未结束会话", overview.open_bindings),
+        (Page::Network, "Switches and APs", "交换机与 AP", overview.nas_count),
         (Page::Enforcement, "Queued revocations", "待处理撤销", overview.queued_revocations),
     ]
     .into_iter()
     .map(|(page, en, zh, number)| {
+        let pending = if page == Page::Enforcement && number > 0 { " rx-pending" } else { "" };
         format!(
-            r#"<a class="rx-panel rx-metric" href="{}"><span>{}</span><strong>{number}</strong></a>"#,
+            r#"<a class="rx-panel rx-metric{pending}" href="{}"><span>{}</span><strong>{number}</strong></a>"#,
             page.path(),
             words(locale, en, zh),
         )
@@ -77,19 +85,29 @@ pub(in crate::console::pages) fn overview(
 
     let activity = if context.allows(OperatorCapability::Audit) {
         let activity = audit_table(overview.audit.iter().take(5), false, locale);
-        let open_audit = link(Page::Audit.path(), locale.text("Open audit"), "rx-button");
-        panel(
-            locale,
-            "Recent operator activity",
-            "",
-            &format!(
-                r#"<div class="rx-stack">{activity}<div class="rx-actions">{open_audit}</div></div>"#
-            ),
+        let open_audit = link(
+            Page::Audit.path(),
+            locale.text("Open audit"),
+            "rx-access-more",
+        );
+        section(
+            locale.text("Recent operator activity"),
+            &open_audit,
+            &activity,
         )
     } else {
         String::new()
     };
-    format!(r#"{search}{recent}<div class="rx-metrics">{metrics}</div>{activity}"#)
+    format!(r#"<div class="rx-metrics">{metrics}</div>{search}{recent}{activity}"#)
+}
+
+fn section(title: &str, tools: &str, content: &str) -> String {
+    format!(
+        r#"<section class="rx-panel rx-access-panel">
+            <div class="rx-panel-head"><h2>{title}</h2>{tools}</div>
+            {content}
+        </section>"#
+    )
 }
 
 pub(in crate::console::pages) fn access_records(
@@ -115,12 +133,12 @@ pub(in crate::console::pages) fn access_records(
     }
     let search = filter_form(switches, context);
     let rows = record_list(
-        records.iter().map(AccessRow::from),
+        records.iter(),
         |id| {
-            Some(filters.href(
+            filters.href(
                 Page::Diagnostics,
                 &[("event", &id.to_string()), ("back", &list_href)],
-            ))
+            )
         },
         Some(&list_href),
         locale,
@@ -130,38 +148,82 @@ pub(in crate::console::pages) fn access_records(
             "没有匹配的接入记录。可以扩大时间范围，或核对交换机名称。",
         ),
     );
-    let results = panel(
-        locale,
-        "Access records",
-        "",
+    let by_ip = super::ip_search_form("", context);
+    let by_ip_label = words(locale, "Search by IP address", "按 IP 地址查询");
+    let counts = format!(
+        r#"<div class="rx-access-summary"><span>{}</span>{}</div>"#,
+        words(locale, "In this time range", "时段内合计"),
+        summary_strip(summary, locale),
+    );
+    let compact = if filters.range.is_some()
+        || filters.nas.is_some()
+        || filters.from.is_some()
+        || filters.status.is_some()
+    {
+        format!(
+            r#"<button hidden class="rx-filter-summary" type="button" aria-expanded="false" aria-controls="access-filters"
+            data-edit="{}" data-collapse="{}"><span></span><strong></strong></button>"#,
+            words(locale, "Edit filters", "修改筛选"),
+            words(locale, "Collapse", "收起筛选")
+        )
+    } else {
+        String::new()
+    };
+    let results = section(
+        locale.text("Access records"),
+        &counts,
         &format!(
-            r#"<div class="rx-stack">{}{rows}{}</div>"#,
-            summary_strip(summary, locale),
+            r#"{compact}{search}
+            <details class="rx-access-ip"><summary>{by_ip_label}</summary>{by_ip}</details>
+            {rows}{}"#,
             context.pager(),
         ),
     );
-    let by_ip = super::ip_search_form("", context);
+    format!(r#"<div id="access-results" tabindex="-1">{results}</div>"#)
+}
+
+fn switch_field(switches: &[String], picked: &str, locale: Locale) -> String {
+    let label = locale.text("Switch or access point");
+    let all = words(locale, "All switches and APs", "全部交换机和 AP");
+    let mut options = String::new();
+    for switch in switches {
+        let value = escape(switch);
+        let selected = if switch == picked { " selected" } else { "" };
+        let _ = write!(
+            options,
+            r#"<option value="{value}"{selected}>{value}</option>"#
+        );
+    }
+    if !(1..=20).contains(&switches.len())
+        || (!picked.is_empty() && !switches.iter().any(|switch| switch == picked))
+    {
+        return format!(
+            r#"<label class="rx-field"><span>{label}</span>
+            <input class="rx-input" type="search" name="nas" list="access-switches"
+                value="{}" placeholder="{all}" maxlength="256" spellcheck="false">
+            <datalist id="access-switches">{options}</datalist></label>"#,
+            escape(picked),
+        );
+    }
+    // The list is small enough to show every registered switch. Preserve
+    // exact searches for equipment no longer in the list as well.
     format!(
-        r#"{search}<div id="access-results" tabindex="-1">{results}</div>
-        <details class="rx-panel rx-access-ip">
-            <summary>{}</summary>
-            {by_ip}
-        </details>"#,
-        words(
-            locale,
-            "Search historical records by IP address",
-            "按 IP 地址查历史记录"
-        ),
+        r#"<div class="rx-field" data-access-switch>
+            <div><label for="access-nas">{label}</label>
+                <button type="button" hidden data-switch-mode data-pick="{choose}">{manual}</button></div>
+            <select class="rx-select" id="access-nas" name="nas">
+                <option value="">{all}</option>{options}
+            </select>
+        </div>"#,
+        choose = words(locale, "Use list", "从列表选"),
+        manual = words(locale, "Enter name", "手动输入"),
     )
 }
 
 fn filter_form(switches: &[String], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let picked = context.filters.nas.unwrap_or_default();
-    let mut options = String::new();
-    for switch in switches {
-        let _ = write!(options, r#"<option value="{}"></option>"#, escape(switch),);
-    }
+    let switch = switch_field(switches, picked, locale);
     let time = context.filters.range.unwrap_or_else(|| {
         if context.filters.from.is_some() && context.filters.to.is_some() {
             "custom"
@@ -191,17 +253,12 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
     let from = escape(context.filters.from.unwrap_or_default());
     let to = escape(context.filters.to.unwrap_or_default());
     let save_limit = context.limit_field();
-    let html = format!(
-        r#"<form class="rx-access-filters" action="/console/diagnostics#access-results" method="get" data-access-filters
-            data-access-invalid-time="{invalid}" data-access-ambiguous-time="{ambiguous}">
+    format!(
+        r#"<form id="access-filters" class="rx-access-filters" action="/console/diagnostics#access-results" method="get" data-access-filters
+            data-access-invalid-time="{invalid}" data-access-ambiguous-time="{ambiguous}" data-access-order="{order}">
             {save_limit}
             {range}
-            <label class="rx-field">
-                <span>{switch}</span>
-                <input class="rx-input" name="nas" type="search" list="access-switches"
-                    value="{picked}" placeholder="{any_switch}" maxlength="256" spellcheck="false">
-                <datalist id="access-switches">{options}</datalist>
-            </label>
+            {switch}
             {status}
             <div class="rx-access-custom-time" data-access-custom>
                 <label class="rx-field">
@@ -209,7 +266,7 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
                     <input class="rx-input" name="from" type="datetime-local" value="{from}">
                 </label>
                 <label class="rx-field">
-                    <span>{to_label} <span data-access-utc>(UTC)</span></span>
+                    <span>{to_label} <span data-access-utc>(UTC)</span> <small hidden data-access-minute>{minute}</small></span>
                     <input class="rx-input" name="to" type="datetime-local" value="{to}">
                 </label>
                 <label class="rx-field" data-access-zone-field hidden>
@@ -223,17 +280,20 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
             </div>
             <button class="rx-button rx-primary" type="submit">{search}</button>
         </form>"#,
-        switch = words(locale, "Switch or access point", "交换机或接入点"),
-        picked = escape(picked),
-        any_switch = words(locale, "All switches", "所有接入点"),
-        from_label = words(locale, "From", "开始"),
-        to_label = words(locale, "Through", "结束（含）"),
+        from_label = words(locale, "From", "开始时间"),
+        to_label = words(locale, "Through", "结束时间"),
+        minute = words(locale, "Blank for one minute", "留空只查这一分钟"),
+        order = words(
+            locale,
+            "Choose an end time at or after the start.",
+            "结束时间不能早于开始时间。"
+        ),
         zone_label = words(locale, "Time zone", "时区"),
         local = words(locale, "This device", "本机时间"),
         no_script = words(
             locale,
-            "Enter UTC times for a custom range.",
-            "自定义时间范围使用 UTC。"
+            "Enter both UTC times for a custom range.",
+            "自定义时间请填写起止时间，使用 UTC。"
         ),
         invalid = escape(words(
             locale,
@@ -245,27 +305,19 @@ fn filter_form(switches: &[String], context: &Context<'_>) -> String {
             "This local time occurs twice. Use UTC to select the exact time.",
             "这个本机时间对应两个时刻。请改用 UTC 指定确切时间。"
         )),
-        search = words(locale, "Find access records", "查找接入记录"),
-    );
-    panel(locale, "Find a request", "", &html)
+        search = words(locale, "Search", "查询"),
+    )
 }
 
 fn summary_strip(summary: &ConsoleAccessSummary, locale: Locale) -> String {
     let accepted = match locale {
         Locale::En => format!("{} allowed", summary.accepted),
-        Locale::Zh => format!("{} 条允许接入", summary.accepted),
+        Locale::Zh => format!("允许 {}", summary.accepted),
     };
     let denied = match locale {
         Locale::En => format!("{} denied", summary.rejected),
-        Locale::Zh => format!("{} 条拒绝", summary.rejected),
+        Locale::Zh => format!("拒绝 {}", summary.rejected),
     };
-    let latest = summary.last_at.map_or_else(String::new, |time| {
-        format!(
-            r#"<span class="rx-access-latest"><span>{}</span>{}</span>"#,
-            words(locale, "Latest", "最近一条"),
-            record_time(time, locale),
-        )
-    });
     let accepted_tone = if summary.accepted > 0 {
         Tone::Good
     } else {
@@ -277,54 +329,15 @@ fn summary_strip(summary: &ConsoleAccessSummary, locale: Locale) -> String {
         Tone::Neutral
     };
     format!(
-        r#"<div class="rx-access-summary">{}{denied}{latest}</div>"#,
-        super::super::super::ui::badge(&accepted, accepted_tone),
-        denied = super::super::super::ui::badge(&denied, denied_tone),
+        "{}{}",
+        badge(&accepted, accepted_tone),
+        badge(&denied, denied_tone)
     )
 }
 
-#[derive(Clone, Copy)]
-struct AccessRow<'a> {
-    trace_id: i64,
-    created_at: i64,
-    nas_id: &'a str,
-    decision: &'a str,
-    device_id: Option<&'a str>,
-    device_name: Option<&'a str>,
-    device_type: Option<&'a str>,
-}
-
-impl<'a> From<&'a ConsoleDecision> for AccessRow<'a> {
-    fn from(row: &'a ConsoleDecision) -> Self {
-        Self {
-            trace_id: row.trace_id,
-            created_at: row.created_at,
-            nas_id: &row.nas_id,
-            decision: &row.decision,
-            device_id: row.device_id.as_deref(),
-            device_name: row.device_name.as_deref(),
-            device_type: row.device_type.as_deref(),
-        }
-    }
-}
-
-impl<'a> From<&'a ConsoleAccessEvent> for AccessRow<'a> {
-    fn from(event: &'a ConsoleAccessEvent) -> Self {
-        Self {
-            trace_id: event.trace_id,
-            created_at: event.created_at,
-            nas_id: &event.nas_id,
-            decision: &event.decision,
-            device_id: event.device_id.as_deref(),
-            device_name: event.device_name.as_deref(),
-            device_type: event.device_type.as_deref(),
-        }
-    }
-}
-
 fn record_list<'a>(
-    rows: impl IntoIterator<Item = AccessRow<'a>>,
-    event_href: impl Fn(i64) -> Option<String>,
+    rows: impl IntoIterator<Item = &'a ConsoleAccessEvent>,
+    event_href: impl Fn(i64) -> String,
     back: Option<&str>,
     locale: Locale,
     empty: &str,
@@ -333,87 +346,131 @@ fn record_list<'a>(
     if rows.peek().is_none() {
         return format!(r#"<p class="rx-empty">{}</p>"#, escape(empty));
     }
-    let mut html = String::from(r#"<ul class="rx-access-list">"#);
+    let device_header = back.map_or_else(String::new, |_| {
+        format!(
+            r#"<th scope="col" class="rx-access-target">{}</th><th scope="col" class="rx-access-view">{}</th>"#,
+            words(locale, "Device / Type", "设备 / 类型"),
+            words(locale, "Details", "详情"),
+        )
+    });
+    let mut html = format!(
+        r#"<table class="rx-access-table" role="table">
+            <thead><tr>
+                <th scope="col" class="rx-access-number">{}</th>
+                <th scope="col" class="rx-access-at">{} <small data-access-clock>UTC</small></th>
+                <th scope="col" class="rx-access-switch">{}</th>
+                <th scope="col" class="rx-access-result">{}</th>
+                <th scope="col">{}</th>
+                {device_header}
+            </tr></thead>"#,
+        words(locale, "No.", "编号"),
+        locale.text("Time"),
+        words(locale, "Switch / AP", "交换机 / AP"),
+        words(locale, "Result", "结果"),
+        words(locale, "Reason / VLAN", "接入说明"),
+    );
     for row in rows {
-        let status = result_badge(row.decision, locale);
-        let reason = if row.decision == "accept" {
-            String::new()
+        let id = row.trace_id;
+        let number = if back.is_some() {
+            format!(
+                r#"<a href="{}" data-access-event="{id}" title="{}">#{id}</a>"#,
+                escape(&event_href(id)),
+                words(locale, "Open record", "单独查看记录"),
+            )
         } else {
-            format!(
-                r#"<span class="rx-access-reason">{}</span>"#,
-                reason_text(row.decision, locale),
-            )
+            format!("#{id}")
         };
-        let view = event_href(row.trace_id).map_or_else(String::new, |href| {
-            let label = words(locale, "View record", "查看记录");
-            format!(
-                r#"<a class="rx-button" href="{}" data-access-event="{}">{}<span class="rx-sr-only"> #{}</span></a>"#,
-                escape(&href),
-                row.trace_id,
-                label,
-                row.trace_id,
-            )
-        });
+        let reason = match row.granted_vlan {
+            Some(vlan) => code(&format!("VLAN {vlan}")),
+            None => reason_text(&row.decision, locale).to_owned(),
+        };
         let _ = write!(
             html,
-            r#"<li class="rx-access-row">
-                <div class="rx-access-outcome">
-                    <div class="rx-access-result">{status}{reason}</div>
-                    {}
-                </div>
-                <div class="rx-access-target">
-                    <span class="rx-access-switch">{} <strong>{}</strong></span>
-                    {}
-                </div>
-                <div class="rx-access-open">{view}</div>
-            </li>"#,
+            r#"<tbody><tr class="rx-access-row">
+                <th scope="row" id="access-number-{id}" class="rx-access-number">{number}</th>
+                <td class="rx-access-at">{}</td>
+                <td class="rx-access-switch"><span>{} </span><strong>{}</strong></td>
+                <td class="rx-access-result">{}</td>
+                <td class="rx-access-reason">{reason}</td>"#,
             record_time(row.created_at, locale),
-            words(locale, "Via", "接入点"),
-            escape(row.nas_id),
-            back.map_or_else(String::new, |back| device_link(row, back, locale)),
+            words(locale, "Via", "经由"),
+            escape(&row.nas_id),
+            result_badge(&row.decision, locale),
         );
+        if let Some(back) = back {
+            let _ = write!(
+                html,
+                r#"<td class="rx-access-target">{}</td>
+                    <td class="rx-access-view">
+                        <button type="button" hidden data-access-toggle="{id}" aria-expanded="false"
+                            aria-controls="access-inline-{id}" aria-describedby="access-number-{id}">
+                            <span>{}</span><span>{}</span>
+                        </button>
+                    </td>
+                </tr>
+                <tr class="rx-access-inline" id="access-inline-{id}" hidden>
+                    <td colspan="7"><div class="rx-access-context">{}{}</div></td>"#,
+                device_link(row, back, locale),
+                words(locale, "Show", "展开"),
+                words(locale, "Hide", "收起"),
+                guidance(row, locale),
+                request_facts(row, locale),
+            );
+        }
+        html.push_str("</tr></tbody>");
     }
-    html.push_str("</ul>");
+    html.push_str("</table>");
     html
 }
 
-fn detail(event: &ConsoleAccessEvent, back: &str, locale: Locale) -> String {
-    let row = AccessRow::from(event);
+fn request_facts(row: &ConsoleAccessEvent, locale: Locale) -> String {
+    let vlan = row
+        .granted_vlan
+        .map_or_else(|| "—".to_string(), |vlan| format!("VLAN {vlan}"));
+    facts(
+        locale,
+        &[
+            ("Granted VLAN", vlan),
+            ("Session record", session_status(row, locale).to_owned()),
+            (
+                "Switch protocol",
+                format!(
+                    "{} · {}",
+                    transport(&row.transport),
+                    family(locale, row.family)
+                ),
+            ),
+            ("Decision code", code(&row.decision)),
+        ],
+    )
+}
+
+fn detail(row: &ConsoleAccessEvent, back: &str, locale: Locale) -> String {
     let summary = facts(
         locale,
         &[
-            ("Access result", result_badge(row.decision, locale)),
-            ("Time", record_time(row.created_at, locale)),
-            ("Switch or access point", escape(row.nas_id)),
-            ("Device", device_link(row, back, locale)),
-            (
-                "Granted VLAN",
-                event
-                    .granted_vlan
-                    .map_or_else(|| "—".to_owned(), |vlan| format!("VLAN {vlan}")),
-            ),
-            ("Session record", session_status(event, locale).to_owned()),
-        ],
-    );
-    let technical = facts(
-        locale,
-        &[
             ("Record number", code(&format!("#{}", row.trace_id))),
-            ("Decision code", code(row.decision)),
-            (
-                "Admission transport",
-                format!(
-                    "{} · {}",
-                    transport(&event.transport),
-                    family(locale, event.family)
-                ),
-            ),
+            ("Time", record_time(row.created_at, locale)),
+            ("Switch or access point", escape(&row.nas_id)),
+            ("Device", device_link(row, back, locale)),
         ],
     );
-    let technical_label = words(locale, "Technical details", "技术详情");
-    let next_label = words(locale, "What to check next", "下一步查哪里");
-    let title = reason_text(row.decision, locale);
-    let next = next_step(row.decision, locale);
+    format!(
+        r#"<section class="rx-panel rx-stack rx-access-detail" id="access-event-detail">
+            <div class="rx-panel-head"><h2>{}</h2>{}</div>
+            <div class="rx-access-context">{summary}{}</div>
+            {}
+        </section>"#,
+        reason_text(&row.decision, locale),
+        result_badge(&row.decision, locale),
+        request_facts(row, locale),
+        guidance(row, locale),
+    )
+}
+
+fn guidance(row: &ConsoleAccessEvent, locale: Locale) -> String {
+    let next_label = words(locale, "What to check next", "下一步检查");
+    let next = next_step(&row.decision, locale);
     let nearby = utc_minute(row.created_at.saturating_sub(600).max(0))
         .zip(utc_minute(row.created_at.saturating_add(600)))
         .map_or_else(String::new, |(from, to)| {
@@ -423,32 +480,24 @@ fn detail(event: &ConsoleAccessEvent, back: &str, locale: Locale) -> String {
                     ("range", "custom"),
                     ("from", &from),
                     ("to", &to),
-                    ("nas", row.nas_id),
+                    ("nas", &row.nas_id),
                 ],
             );
             link(
                 &href,
                 words(
                     locale,
-                    "See nearby requests on this switch",
-                    "查这个接入点前后的记录",
+                    "Same switch, 10 minutes before and after",
+                    "查看同一接入点前后 10 分钟的记录",
                 ),
-                "rx-button",
+                "rx-access-more",
             )
         });
-    format!(
-        r#"<section class="rx-panel rx-stack rx-access-detail" id="access-event-detail">
-            <h2>{title}</h2>
-            {summary}
-            <div class="rx-access-next"><h3>{next_label}</h3><p>{next}</p></div>
-            <div class="rx-actions">{nearby}</div>
-            <details class="rx-access-technical"><summary>{technical_label}</summary>{technical}</details>
-        </section>"#,
-    )
+    format!(r#"<div class="rx-access-next"><h3>{next_label}</h3><p>{next}</p>{nearby}</div>"#,)
 }
 
-fn device_link(row: AccessRow<'_>, back: &str, locale: Locale) -> String {
-    let Some(id) = row.device_id else {
+fn device_link(row: &ConsoleAccessEvent, back: &str, locale: Locale) -> String {
+    let Some(id) = row.device_id.as_deref() else {
         return format!(
             r#"<span class="rx-muted">{}</span>"#,
             words(locale, "Device not confirmed", "设备未确认"),
@@ -457,13 +506,14 @@ fn device_link(row: AccessRow<'_>, back: &str, locale: Locale) -> String {
     let href = url(Page::Devices, &[("device", id), ("back", back)]);
     let name = escape(
         row.device_name
+            .as_deref()
             .unwrap_or_else(|| locale.text("Unnamed device")),
     );
-    let identifier = row.device_name.map_or_else(
+    let identifier = row.device_name.as_deref().map_or_else(
         || format!(r#"<span class="rx-muted"> · {}</span>"#, escape(id)),
         |_| String::new(),
     );
-    let kind = row.device_type.map_or_else(String::new, |kind| {
+    let kind = row.device_type.as_deref().map_or_else(String::new, |kind| {
         format!(r#"<span class="rx-muted"> · {}</span>"#, escape(kind))
     });
     format!(
@@ -474,9 +524,9 @@ fn device_link(row: AccessRow<'_>, back: &str, locale: Locale) -> String {
 
 fn result_badge(decision: &str, locale: Locale) -> String {
     if decision == "accept" {
-        super::super::super::ui::badge(words(locale, "Allowed", "允许接入"), Tone::Good)
+        badge(words(locale, "Allowed", "允许"), Tone::Good)
     } else {
-        super::super::super::ui::badge(words(locale, "Denied", "拒绝"), Tone::Bad)
+        badge(words(locale, "Denied", "拒绝"), Tone::Bad)
     }
 }
 
@@ -538,7 +588,7 @@ fn next_step(decision: &str, locale: Locale) -> &'static str {
         ),
         "reject_revoked" => (
             "Check why this certificate was revoked and confirm which device the employee is using. For an approved device, use the enrollment process to renew access.",
-            "先核对证书撤销原因和员工实际使用的设备。确认设备可以接入后，通过登记流程重新发放证书。",
+            "核对员工使用的设备和证书撤销原因。确认允许接入后，重新登记并签发证书。",
         ),
         "reject_expired" | "reject_not_yet_valid" => (
             "Check the device clock and the certificate validity dates. Request a renewal if the certificate has expired.",

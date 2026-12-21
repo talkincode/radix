@@ -1,41 +1,52 @@
 use super::*;
-use radix_store::{ConsoleDeviceAccess, OperatorLevel};
+use radix_store::{ConsoleDeviceAccess, ConsoleEndpoint, OperatorLevel};
 
 pub(super) fn devices(
     rows: &[ConsoleDevice],
     selected: Option<&ConsoleDevice>,
     access: Option<&ConsoleDeviceAccess>,
+    latest_session: Option<&ConsoleSession>,
     context: &Context<'_>,
 ) -> String {
     if let Some(device) = selected {
-        return device_details(device, access, context);
+        return device_details(device, access, latest_session, context);
     }
     let locale = context.preferences.locale;
     let filter = search_form(
-        locale,
+        context,
         Page::Devices,
         "Device name, type or ID",
-        context.filters.q.unwrap_or(""),
-        &context.limit_field(),
+        rows.iter().flat_map(|device| {
+            [
+                device.display_name.as_deref(),
+                device.device_type.as_deref(),
+                Some(&device.id),
+            ]
+            .into_iter()
+            .flatten()
+        }),
     );
     let records = table(
         locale,
-        &["Device", "Device type", "Registration", "Configured VLAN"],
+        &[
+            "Device",
+            "Device type",
+            "Registration",
+            "Configured VLAN",
+            "Certificates",
+            "Revoked certificates",
+            "Open bindings",
+        ],
         rows.iter().map(|device| {
             let href = context.drill_to(Page::Devices, Page::Devices, ("device", &device.id));
-            let name = link(&href, device_name(device, locale), "");
             vec![
-                if device.display_name.is_some() {
-                    name
-                } else {
-                    format!(
-                        "{name}<br><span class=\"rx-muted\">{}</span>",
-                        escape(&device.id)
-                    )
-                },
+                identity_link(&href, device_name(device, locale), None, &device.id),
                 escape(device_type(device, locale)),
                 device_status(device, locale),
                 vlan(device.vlan),
+                device.credential_count.to_string(),
+                revoked_count(device),
+                device.open_bindings.to_string(),
             ]
         }),
         "No devices match this filter.",
@@ -48,7 +59,29 @@ pub(super) fn devices(
     )
 }
 
-fn device_status(device: &ConsoleDevice, locale: Locale) -> String {
+fn identity_link(href: &str, name: &str, kind: Option<&str>, id: &str) -> String {
+    let mut title = link(href, name, "");
+    if let Some(kind) = kind {
+        let _ = write!(
+            title,
+            r#" <span class="rx-muted">· {}</span>"#,
+            escape(kind)
+        );
+    }
+    format!(
+        r#"{title}<span class="rx-device-id rx-code rx-muted">{}</span>"#,
+        escape(id),
+    )
+}
+
+fn revoked_count(device: &ConsoleDevice) -> String {
+    if device.revoked_credentials == 0 {
+        return "0".into();
+    }
+    super::super::ui::badge(&device.revoked_credentials.to_string(), Tone::Warn)
+}
+
+pub(super) fn device_status(device: &ConsoleDevice, locale: Locale) -> String {
     if !device.active {
         locale.badge("Disabled", Tone::Bad)
     } else if !device.owner_active {
@@ -81,29 +114,55 @@ fn vlan(value: Option<u16>) -> String {
 fn device_details(
     device: &ConsoleDevice,
     access: Option<&ConsoleDeviceAccess>,
+    latest_session: Option<&ConsoleSession>,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
-    let detail = locale.text("Device details");
-    let records = facts(
+    let summary = facts(
         locale,
         &[
-            ("Registration", device_status(device, locale)),
-            ("Configured VLAN", vlan(device.vlan)),
-            ("Certificates", device.credential_count.to_string()),
+            ("Device type", escape(device_type(device, locale))),
+            ("Device ID", code(&device.id)),
             (
-                "Revoked certificates",
-                device.revoked_credentials.to_string(),
+                "Owner account",
+                if device.owner_active {
+                    locale.badge("Enabled", Tone::Good)
+                } else {
+                    locale.badge("Disabled", Tone::Bad)
+                },
             ),
+            ("Open bindings", device.open_bindings.to_string()),
         ],
     );
-    let access_records = access.map_or_else(String::new, |access| device_access(access, context));
     let profile = if context.actor.access.level() == OperatorLevel::Admin {
         profile_form(device, context)
     } else {
         String::new()
     };
-    let technical_actions = [
+    let identity = panel(locale, "Device details", "", &format!("{summary}{profile}"));
+    let policy = panel(
+        locale,
+        "Policy and certificates",
+        "",
+        &facts(
+            locale,
+            &[
+                ("Configured VLAN", vlan(device.vlan)),
+                (
+                    "Policy revision",
+                    device
+                        .policy_version
+                        .map_or_else(|| "—".into(), |version| version.to_string()),
+                ),
+                ("Certificates", device.credential_count.to_string()),
+                ("Revoked certificates", revoked_count(device)),
+            ],
+        ),
+    );
+    let records = access.map_or_else(String::new, |access| {
+        device_access(access, latest_session, context)
+    });
+    let related = [
         (Page::Sessions, "View sessions"),
         (Page::Policies, "View policy"),
         (Page::Credentials, "View certificates"),
@@ -113,93 +172,129 @@ fn device_details(
     .map(|(page, label)| {
         link(
             &context.drill_to(Page::Devices, page, ("device", &device.id)),
-            locale.text(label),
+            locale.text(match locale {
+                Locale::En => label,
+                Locale::Zh => page.label(),
+            }),
             "rx-button",
         )
     })
     .collect::<String>();
-    let technical_fields = facts(
-        locale,
-        &[
-            ("Device ID", code(&device.id)),
-            (
-                "Policy revision",
-                device
-                    .policy_version
-                    .map_or_else(|| "—".into(), |revision| revision.to_string()),
-            ),
-        ],
-    );
     format!(
-        r#"<section class="rx-panel rx-stack" aria-label="{detail}">{records}</section>
-        {access_records}{profile}
-        <details class="rx-panel"><summary>{technical}</summary><div class="rx-stack">
-        {technical_fields}<div class="rx-actions">{technical_actions}</div></div></details>"#,
-        technical = locale.text("Technical details and related pages"),
+        r#"<nav class="rx-panel rx-device-tabs" aria-label="{}">
+            <span class="rx-button" aria-current="page">{}</span>{related}
+        </nav>
+        <div class="rx-device-grid">{identity}{policy}{records}</div>"#,
+        locale.text("Device details"),
+        locale.text("Device overview"),
     )
 }
 
-fn device_access(access: &ConsoleDeviceAccess, context: &Context<'_>) -> String {
+fn device_access(
+    access: &ConsoleDeviceAccess,
+    latest_session: Option<&ConsoleSession>,
+    context: &Context<'_>,
+) -> String {
     let locale = context.preferences.locale;
-    let latest = access.latest.as_ref().map_or_else(
-        || {
-            locale
-                .text("No confirmed admission has been recorded.")
-                .into()
-        },
+    // An admission can precede the first accounting update, so the latest
+    // two records can refer to different authentication attempts.
+    let admission = access.latest.as_ref().map_or_else(
+        || empty_record(locale, "No confirmed admission has been recorded."),
         |event| {
-            let href = context.drill_to(
-                Page::Devices,
-                Page::Diagnostics,
-                ("event", &event.trace_id.to_string()),
-            );
-            format!(
-                "{} · {}<br>{}",
-                record_time(event.created_at, locale),
-                escape(&event.nas_id),
-                link(&href, locale.text("Open access record"), ""),
-            )
-        },
-    );
-    let session = access.latest_session.as_ref().map_or_else(
-        || locale.text("No session start has been recorded.").into(),
-        |event| {
-            let state = match event.session.as_ref().and_then(|session| session.closed_at) {
-                Some(time) => format!(
-                    "{} · {}",
-                    locale.text("Session end recorded"),
-                    record_time(time, locale)
+            let mut fields = vec![
+                ("Access result", locale.badge("Admitted", Tone::Good)),
+                ("Admission time", record_time(event.created_at, locale)),
+                ("Switch or access point", escape(&event.nas_id)),
+                ("Granted VLAN", vlan(event.granted_vlan)),
+                (
+                    "Switch protocol",
+                    transport_label(&event.transport, event.family, locale),
                 ),
-                None => locale
-                    .text("Session start recorded; end not recorded")
-                    .into(),
-            };
-            let href = context.drill_to(
-                Page::Devices,
-                Page::Sessions,
-                ("session", &event.trace_id.to_string()),
-            );
-            format!(
-                "{state}<br>{} · {} · {}<br>{}",
-                locale.text("Admitted"),
-                record_time(event.created_at, locale),
-                vlan(event.granted_vlan),
-                link(&href, locale.text("Open session record"), ""),
-            )
+            ];
+            if event.session.is_none() {
+                fields.push((
+                    "Session record",
+                    locale.badge("No session record", Tone::Neutral),
+                ));
+            }
+            fields.push((
+                "Record number",
+                record_link(context, Page::Diagnostics, event.trace_id),
+            ));
+            facts(locale, &fields)
         },
     );
-    let records = facts(
-        locale,
-        &[
-            ("Last confirmed admission", latest),
-            (
-                "Last granted VLAN",
-                vlan(access.latest.as_ref().and_then(|event| event.granted_vlan)),
-            ),
-            ("Latest recorded session", session),
-        ],
+    let accounting = access.latest_session.as_ref().map_or_else(
+        || empty_record(locale, "No session start has been recorded."),
+        |event| {
+            let closed_at = event.session.as_ref().and_then(|binding| binding.closed_at);
+            let state = match closed_at {
+                Some(_) => locale.badge("End recorded", Tone::Neutral),
+                None => locale.badge("No end recorded", Tone::Info),
+            };
+            let mut fields = vec![("Binding state", state)];
+            if access.latest.as_ref().map(|row| row.trace_id) != Some(event.trace_id) {
+                fields.extend([
+                    ("Admission time", record_time(event.created_at, locale)),
+                    ("Switch or access point", escape(&event.nas_id)),
+                    ("Granted VLAN", vlan(event.granted_vlan)),
+                ]);
+            }
+            if let Some(session) = latest_session.filter(|s| s.trace_id == event.trace_id) {
+                let addresses = if session.addresses.is_empty() {
+                    locale
+                        .text("This binding has no recorded address observations.")
+                        .to_owned()
+                } else {
+                    session_addresses(session)
+                };
+                fields.push(("Address records", addresses));
+                if let Some(last) = session
+                    .addresses
+                    .iter()
+                    .map(|address| address.last_seen)
+                    .max()
+                {
+                    fields.push(("Last seen", record_time(last, locale)));
+                }
+            }
+            fields.push((
+                "Session end",
+                closed_at.map_or_else(|| "—".into(), |time| record_time(time, locale)),
+            ));
+            fields.push((
+                "Record number",
+                record_link(context, Page::Sessions, event.trace_id),
+            ));
+            facts(locale, &fields)
+        },
     );
-    panel(locale, "Access history", "", &records)
+    format!(
+        "{}{}",
+        panel(locale, "Last confirmed admission", "", &admission),
+        panel(locale, "Latest recorded session", "", &accounting),
+    )
+}
+
+fn empty_record(locale: Locale, message: &str) -> String {
+    format!(r#"<p class="rx-empty">{}</p>"#, locale.text(message))
+}
+
+fn record_link(context: &Context<'_>, page: Page, trace_id: i64) -> String {
+    let (param, action) = if page == Page::Diagnostics {
+        ("event", "Open access record")
+    } else {
+        ("session", "Open session record")
+    };
+    link(
+        &context.drill_to(Page::Devices, page, (param, &trace_id.to_string())),
+        &format!("#{trace_id} · {}", context.preferences.locale.text(action)),
+        "",
+    )
+}
+
+fn transport_label(protocol: &str, version: u8, locale: Locale) -> String {
+    format!("{} · {}", transport(protocol), family(locale, version))
 }
 
 fn profile_form(device: &ConsoleDevice, context: &Context<'_>) -> String {
@@ -213,12 +308,36 @@ fn profile_form(device: &ConsoleDevice, context: &Context<'_>) -> String {
             .filters
             .href(Page::Devices, &[("device", &device.id)]),
     );
+    let kinds = match locale {
+        Locale::En => [
+            "Office computer",
+            "Laptop",
+            "Phone",
+            "Tablet",
+            "Printer",
+            "Desk phone",
+            "Camera",
+            "Server",
+        ],
+        Locale::Zh => [
+            "办公终端",
+            "笔记本",
+            "手机",
+            "平板电脑",
+            "打印机",
+            "座机",
+            "摄像头",
+            "服务器",
+        ],
+    };
+    let choices = suggestions(kinds);
     format!(
-        r#"<details class="rx-panel"><summary>{edit}</summary>
-        <form class="rx-stack" method="post" action="/console/devices/profile">{csrf}{identity}{version}{back}
-        <div class="rx-actions"><label class="rx-field"><span>{name}</span><input class="rx-input" name="name" value="{current_name}" maxlength="80" placeholder="{example_name}"></label>
-        <label class="rx-field"><span>{kind}</span><input class="rx-input" name="kind" value="{current_kind}" maxlength="40" placeholder="{example_kind}"></label>
-        <button class="rx-button rx-primary" type="submit">{save}</button></div></form></details>"#,
+        r#"<details class="rx-profile-editor"><summary>{edit}</summary>
+        <form class="rx-profile-form" method="post" action="/console/devices/profile">{csrf}{identity}{version}{back}
+        <label class="rx-field"><span>{name}</span><input class="rx-input" name="name" value="{current_name}" maxlength="80" placeholder="{example_name}"></label>
+        <label class="rx-field"><span>{kind}</span><input class="rx-input" name="kind" type="search" list="device-kinds" autocomplete="off" value="{current_kind}" maxlength="40" placeholder="{example_kind}"></label>
+        <datalist id="device-kinds">{choices}</datalist>
+        <button class="rx-button rx-primary" type="submit">{save}</button></form></details>"#,
         edit = locale.text("Edit device name and type"),
         name = locale.text("Device name"),
         current_name = escape(device.display_name.as_deref().unwrap_or("")),
@@ -236,10 +355,19 @@ pub(super) fn sessions(
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
-    let query = format!(
-        "<label class=\"rx-field\"><span>{}</span><input class=\"rx-input\" type=\"search\" name=\"q\" value=\"{}\"></label>",
-        locale.text("Device or NAS"),
-        escape(context.filters.q.unwrap_or(""))
+    let query = search_field(
+        context,
+        "Device or NAS",
+        rows.iter().flat_map(|session| {
+            [
+                session.display_name.as_deref(),
+                session.device_type.as_deref(),
+                Some(session.device_id.as_str()),
+                Some(session.nas_id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+        }),
     );
     let state = select(
         locale,
@@ -263,10 +391,21 @@ pub(super) fn sessions(
     let mut keys = context.limit_field();
     for (name, label, value) in [
         ("device", "Device", context.filters.device),
-        ("nas", "NAS", context.filters.nas),
+        ("nas", "Switch or access point", context.filters.nas),
     ] {
         if let Some(value) = value {
-            let _ = write!(scope, "<span>{} {}</span>", locale.text(label), code(value));
+            let device = rows
+                .first()
+                .filter(|entry| name == "device" && entry.device_id == value);
+            let title = device
+                .and_then(|entry| entry.display_name.as_deref())
+                .map_or_else(String::new, |label| format!("{} · ", escape(label)));
+            let _ = write!(
+                scope,
+                "<span>{} {title}{}</span>",
+                locale.text(label),
+                code(value)
+            );
             keys.push_str(&hidden(name, value));
         }
     }
@@ -277,7 +416,11 @@ pub(super) fn sessions(
             locale.text("Viewing a selected trace")
         );
     }
-    if !scope.is_empty() {
+    if !scope.is_empty()
+        || context.filters.q.is_some()
+        || context.filters.open.is_some()
+        || context.filters.transport.is_some()
+    {
         let clear = link(
             Page::Sessions.path(),
             locale.text("Clear scope"),
@@ -286,7 +429,7 @@ pub(super) fn sessions(
         scope = format!("<div class=\"rx-actions\">{scope}{clear}</div>");
     }
     let filter = format!(
-        "<div class=\"rx-stack\">{scope}<form class=\"rx-actions\" method=\"get\" action=\"{}\">{keys}{query}{state}{transport_filter}<button class=\"rx-button\" type=\"submit\">{}</button></form></div>",
+        "<div class=\"rx-stack\">{scope}<form class=\"rx-actions rx-session-filter\" method=\"get\" action=\"{}\">{keys}{query}{state}{transport_filter}<button class=\"rx-button rx-primary\" type=\"submit\">{}</button></form></div>",
         Page::Sessions.path(),
         locale.text("Filter")
     );
@@ -298,10 +441,11 @@ pub(super) fn sessions(
         &[
             "Trace",
             "Device",
-            "Admission transport",
+            "Switch or access point",
             "Binding",
             "Granted VLAN",
-            "Grant time (UTC)",
+            "Address records",
+            "Admission time",
         ],
         rows.iter().map(|session| {
             let trace_id = session.trace_id.to_string();
@@ -311,24 +455,16 @@ pub(super) fn sessions(
                     &format!("#{trace_id}"),
                     "rx-code",
                 ),
-                link(
-                    &context.drill_to(
-                        Page::Sessions,
-                        Page::Devices,
-                        ("device", &session.device_id),
-                    ),
-                    &session.device_id,
-                    "rx-code",
-                ),
+                session_device(session, context),
                 format!(
-                    "{}<br><span class=\"rx-muted\">{} · {}</span>",
-                    code(&session.nas_id),
-                    transport(&session.transport),
-                    family(locale, session.family)
+                    r#"{}<br><span class="rx-muted">{}</span>"#,
+                    escape(&session.nas_id),
+                    transport_label(&session.transport, session.family, locale),
                 ),
                 binding(session, locale),
-                session.vlan.to_string(),
-                timestamp(locale, session.issued_at),
+                vlan(Some(session.vlan)),
+                session_addresses(session),
+                record_time(session.issued_at, locale),
             ]
         }),
         "No accounting bindings match this filter.",
@@ -338,20 +474,49 @@ pub(super) fn sessions(
         "Accounting bindings",
         &match locale {
             Locale::En => format!(
-                "Showing up to {} matching bindings. Admission and accounting may use different transports.",
+                "Up to {} records per page. An open session does not guarantee that the device is still online.",
                 context.result_limit()
             ),
             Locale::Zh => format!(
-                "最多显示 {} 条匹配的绑定。准入和计费可能使用不同的传输方式。",
+                "每页最多 {} 条。未收到会话结束记录的设备可能已经离线。",
                 context.result_limit()
             ),
         },
         &format!(
-            "<div class=\"rx-stack\">{filter}{records}</div>{}",
+            r#"<div class="rx-stack">{filter}{records}</div>{}"#,
             context.pager()
         ),
     );
     format!("{info}{list}")
+}
+
+fn session_device(session: &ConsoleSession, context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
+    let href = context.drill_to(
+        Page::Sessions,
+        Page::Devices,
+        ("device", &session.device_id),
+    );
+    let name = session
+        .display_name
+        .as_deref()
+        .unwrap_or_else(|| locale.text("Unnamed device"));
+    identity_link(
+        &href,
+        name,
+        session.device_type.as_deref(),
+        &session.device_id,
+    )
+}
+
+fn session_addresses(session: &ConsoleSession) -> String {
+    address_summary(
+        session
+            .addresses
+            .iter()
+            .map(|entry| format!("{}/{}", entry.address, entry.prefix)),
+        session.addresses_truncated,
+    )
 }
 
 fn binding(session: &ConsoleSession, locale: Locale) -> String {
@@ -365,67 +530,70 @@ fn binding(session: &ConsoleSession, locale: Locale) -> String {
 fn session_details(session: &ConsoleSession, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let trace_id = format!("#{}", session.trace_id);
-    let device = link(
-        &context.drill_to(
-            Page::Sessions,
-            Page::Devices,
-            ("device", &session.device_id),
-        ),
-        &session.device_id,
-        "rx-code",
+    let summary = facts(
+        locale,
+        &[
+            ("Device", session_device(session, context)),
+            ("Switch or access point", escape(&session.nas_id)),
+            (
+                "Switch protocol",
+                transport_label(&session.transport, session.family, locale),
+            ),
+            (
+                "Granted policy",
+                format!(
+                    "VLAN {} · {} {}",
+                    session.vlan,
+                    locale.text("Revision"),
+                    session.policy_version,
+                ),
+            ),
+            (
+                "Credential recorded revoked",
+                if session.revoked {
+                    locale.badge("Yes", Tone::Warn)
+                } else {
+                    locale.text("No").to_owned()
+                },
+            ),
+        ],
     );
-    let mut fields = vec![
-        ("Trace", code(&trace_id)),
-        ("Device", device),
-        ("NAS", code(&session.nas_id)),
-        (
-            "Admission transport",
-            format!(
-                "{} · {}",
-                transport(&session.transport),
-                family(locale, session.family)
+    let notes = facts(
+        locale,
+        &[
+            ("Trace", code(&trace_id)),
+            ("Binding state", binding(session, locale)),
+            ("Admission time", record_time(session.issued_at, locale)),
+            (
+                "Session end",
+                session
+                    .closed_at
+                    .map_or_else(|| "—".into(), |time| record_time(time, locale)),
             ),
-        ),
-        ("Accounting", binding(session, locale)),
-        (
-            "Granted policy",
-            format!(
-                "VLAN {} · {} {}",
-                session.vlan,
-                locale.text("Revision"),
-                session.policy_version
-            ),
-        ),
-        (
-            "Credential recorded revoked",
-            locale
-                .text(if session.revoked { "Yes" } else { "No" })
-                .to_owned(),
-        ),
-        ("Grant time (UTC)", timestamp(locale, session.issued_at)),
-    ];
-    if let Some(closed) = session.closed_at {
-        fields.push(("Binding closure (UTC)", timestamp(locale, closed)));
-    }
-    let notes = facts(locale, &fields);
+        ],
+    );
     let addresses = table(
         locale,
         &[
             "Observed range",
             "Source",
-            "First seen (UTC)",
-            "Last seen (UTC)",
-            "Expiry (UTC)",
+            "First seen",
+            "Last seen",
+            "Expiry",
         ],
         session.addresses.iter().map(|address| {
             vec![
                 code(&format!("{}/{}", address.address, address.prefix)),
-                escape(&address.source),
-                timestamp(locale, address.first_seen),
-                timestamp(locale, address.last_seen),
+                if address.source == "accounting" {
+                    locale.text("Accounting report").into()
+                } else {
+                    escape(&address.source)
+                },
+                record_time(address.first_seen, locale),
+                record_time(address.last_seen, locale),
                 address
                     .expires_at
-                    .map_or_else(|| String::from("—"), |seconds| timestamp(locale, seconds)),
+                    .map_or_else(|| String::from("—"), |seconds| record_time(seconds, locale)),
             ]
         }),
         "This binding has no recorded address observations.",
@@ -438,7 +606,7 @@ fn session_details(session: &ConsoleSession, context: &Context<'_>) -> String {
     } else {
         String::new()
     };
-    let evidence = link(
+    let enforcement = link(
         &context.drill_to(
             Page::Sessions,
             Page::Enforcement,
@@ -452,41 +620,41 @@ fn session_details(session: &ConsoleSession, context: &Context<'_>) -> String {
         "Session details",
         "An accounting binding records the grant and observations reported by the NAS.",
         &format!(
-            "<div class=\"rx-stack\">{notes}<h3>{}</h3>{addresses}{availability}<div class=\"rx-actions\">{evidence}</div></div>",
+            "<div class=\"rx-stack\"><div class=\"rx-device-grid\">{summary}{notes}</div><h3>{}</h3>{addresses}{availability}<div class=\"rx-actions\">{enforcement}</div></div>",
             locale.text("Address observations")
         ),
     )
 }
 
-pub(super) fn network(rows: &[ConsoleNas], context: &Context<'_>) -> String {
+pub(super) fn network(rows: &[ConsoleNas], switches: &[String], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let selected = context
         .filters
         .nas
         .and_then(|id| rows.iter().find(|nas| nas.id == id));
-    let details = selected
-        .map(|nas| nas_details(nas, context))
-        .unwrap_or_default();
+    let filter = network_filter(switches, context);
+    if let Some(nas) = selected {
+        return format!("{filter}{}", nas_details(nas, context));
+    }
     let records = table(
         locale,
         &[
-            "NAS",
+            "Switch or access point",
             "Registration",
             "Registered endpoints",
-            "Latest observation (UTC)",
+            "Latest contact",
         ],
         rows.iter().map(|nas| {
             vec![
                 link(
                     &context.drill_to(Page::Network, Page::Network, ("nas", &nas.id)),
                     &nas.id,
-                    "rx-code",
+                    "",
                 ),
                 nas_registration(nas, locale),
-                format!(
-                    "{}{}",
-                    nas.endpoints.len(),
-                    if nas.endpoints_truncated { "+" } else { "" }
+                address_summary(
+                    nas.endpoints.iter().map(endpoint_address),
+                    nas.endpoints_truncated,
                 ),
                 nas.observations
                     .iter()
@@ -494,12 +662,22 @@ pub(super) fn network(rows: &[ConsoleNas], context: &Context<'_>) -> String {
                     .max()
                     .map_or_else(
                         || locale.text("Unknown").to_owned(),
-                        |seconds| timestamp(locale, seconds),
+                        |seconds| record_time(seconds, locale),
                     ),
             ]
         }),
         "No registered NAS records match this view.",
     );
+    panel(
+        locale,
+        "Network access servers",
+        "",
+        &format!("{filter}{records}{}", context.pager()),
+    )
+}
+
+fn network_filter(switches: &[String], context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
     let nas = context.filters.nas.unwrap_or("");
     let clear = if nas.is_empty() {
         String::new()
@@ -510,25 +688,72 @@ pub(super) fn network(rows: &[ConsoleNas], context: &Context<'_>) -> String {
             "rx-button rx-quiet",
         )
     };
-    let filter = format!(
-        r#"<form class="rx-actions" method="get" action="/console/network">{limit}
-        <label class="rx-field"><span>{}</span><input name="nas" class="rx-input" value="{}" spellcheck="false"></label>
-        <button type="submit" class="rx-button">{}</button>{clear}</form>"#,
+    // A full set of suggestions may have been truncated. Preserve exact manual lookup.
+    let field = if switches.len() < 100 && (nas.is_empty() || switches.iter().any(|id| id == nas)) {
+        let mut choices = format!(
+            r#"<option value="">{}</option>"#,
+            locale.text("All switches")
+        );
+        for id in switches {
+            let selected = if nas == id { " selected" } else { "" };
+            let value = escape(id);
+            let _ = write!(
+                choices,
+                r#"<option value="{value}"{selected}>{value}</option>"#
+            );
+        }
+        format!(r#"<select class="rx-select" name="nas">{choices}</select>"#)
+    } else {
+        format!(
+            r#"<input type="search" name="nas" class="rx-input" list="network-switches" autocomplete="off" value="{}" spellcheck="false">
+            <datalist id="network-switches">{}</datalist>"#,
+            escape(nas),
+            suggestions(switches.iter().map(String::as_str)),
+        )
+    };
+    format!(
+        r#"<form class="rx-actions rx-inventory-filter" method="get" action="/console/network">{limit}
+        <label class="rx-field"><span>{}</span>{field}</label>
+        <button type="submit" class="rx-button rx-primary">{}</button>{clear}</form>"#,
         locale.text("Exact NAS ID"),
-        escape(nas),
         locale.text("Find NAS"),
         limit = context.limit_field(),
-    );
-    let list = panel(
-        locale,
-        "Network access servers",
-        "Registration and observations are scoped to each NAS.",
-        &format!(
-            "<div class=\"rx-stack\">{filter}{records}</div>{}",
-            context.pager()
-        ),
-    );
-    format!("{details}{list}")
+    )
+}
+
+fn address_summary(addresses: impl Iterator<Item = String>, truncated: bool) -> String {
+    let entries = addresses.map(|entry| code(&entry)).collect::<Vec<_>>();
+    if entries.is_empty() {
+        return "—".into();
+    }
+    let (primary, others) = entries.split_at(entries.len().min(3));
+    let mut content = primary.join("<br>");
+    if !others.is_empty() {
+        let more = if truncated { "+" } else { "" };
+        let _ = write!(
+            content,
+            r#"<details><summary>+{}{more}</summary>{}</details>"#,
+            others.len(),
+            others.join("<br>"),
+        );
+    }
+    format!(r#"<div class="rx-inventory-addresses">{content}</div>"#)
+}
+
+fn endpoint_address(endpoint: &ConsoleEndpoint) -> String {
+    match endpoint.address {
+        std::net::IpAddr::V4(ip) if endpoint.port > 0 => format!("{ip}:{}", endpoint.port),
+        std::net::IpAddr::V6(ip) if endpoint.port > 0 && endpoint.scope > 0 => {
+            format!("[{ip}%{}]:{}", endpoint.scope, endpoint.port)
+        }
+        std::net::IpAddr::V6(ip) if endpoint.port > 0 => {
+            format!("[{ip}]:{}", endpoint.port)
+        }
+        std::net::IpAddr::V6(ip) if endpoint.scope > 0 => {
+            format!("{ip}%{}", endpoint.scope)
+        }
+        ip => ip.to_string(),
+    }
 }
 
 fn nas_registration(nas: &ConsoleNas, locale: Locale) -> String {
@@ -545,22 +770,13 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
         locale,
         &["Endpoint", "Purpose", "Transport", "Registration"],
         nas.endpoints.iter().map(|endpoint| {
-            let address = match endpoint.address {
-                std::net::IpAddr::V4(ip) if endpoint.port > 0 => format!("{ip}:{}", endpoint.port),
-                std::net::IpAddr::V6(ip) if endpoint.port > 0 && endpoint.scope > 0 => {
-                    format!("[{ip}%{}]:{}", endpoint.scope, endpoint.port)
-                }
-                std::net::IpAddr::V6(ip) if endpoint.port > 0 => {
-                    format!("[{ip}]:{}", endpoint.port)
-                }
-                std::net::IpAddr::V6(ip) if endpoint.scope > 0 => {
-                    format!("{ip}%{}", endpoint.scope)
-                }
-                ip => ip.to_string(),
-            };
             vec![
-                code(&address),
-                escape(&endpoint.purpose),
+                code(&endpoint_address(endpoint)),
+                match (locale, endpoint.purpose.as_str()) {
+                    (Locale::Zh, "source") => "请求来源".into(),
+                    (Locale::Zh, "control") => "控制地址".into(),
+                    (_, purpose) => escape(purpose),
+                },
                 transport(&endpoint.transport),
                 if endpoint.enabled {
                     locale.badge("Enabled", Tone::Good)
@@ -581,12 +797,12 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
     };
     let observations = table(
         locale,
-        &["NAS transport family", "Transport", "Last seen (UTC)"],
+        &["NAS transport family", "Transport", "Last seen"],
         nas.observations.iter().map(|observation| {
             vec![
                 family(locale, observation.family).to_owned(),
                 transport(&observation.transport),
-                timestamp(locale, observation.last_at),
+                record_time(observation.last_at, locale),
             ]
         }),
         "No transport observations are recorded.",
@@ -605,7 +821,7 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
             facts(
                 locale,
                 &[
-                    ("NAS", code(&nas.id)),
+                    ("Switch or access point", escape(&nas.id)),
                     ("Registration", nas_registration(nas, locale))
                 ]
             ),
@@ -615,12 +831,55 @@ fn nas_details(nas: &ConsoleNas, context: &Context<'_>) -> String {
     )
 }
 
-fn search_form(locale: Locale, page: Page, label: &str, value: &str, limit: &str) -> String {
+fn suggestions<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    let mut options = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        if seen.insert(value) {
+            let _ = write!(options, r#"<option value="{}"></option>"#, escape(value));
+        }
+    }
+    options
+}
+
+fn search_form<'a>(
+    context: &Context<'_>,
+    page: Page,
+    label: &str,
+    hints: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let locale = context.preferences.locale;
+    let search = search_field(context, label, hints);
+    let reset = if context.filters.q.is_some() {
+        link(
+            page.path(),
+            locale.text("Clear scope"),
+            "rx-button rx-quiet",
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<form class=\"rx-actions\" method=\"get\" action=\"{}\">{limit}<label class=\"rx-field\"><span>{}</span><input class=\"rx-input\" type=\"search\" name=\"q\" value=\"{}\"></label><button class=\"rx-button\" type=\"submit\">{}</button></form>",
+        r#"<form class="rx-actions rx-inventory-filter" method="get" action="{}">{}{search}
+        <button class="rx-button rx-primary" type="submit">{}</button>{reset}</form>"#,
         page.path(),
+        context.limit_field(),
+        locale.text("Filter"),
+    )
+}
+
+fn search_field<'a>(
+    context: &Context<'_>,
+    label: &str,
+    hints: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let locale = context.preferences.locale;
+    format!(
+        r#"<label class="rx-field"><span>{}</span>
+        <input class="rx-input" type="search" name="q" list="inventory-hints" value="{}" autocomplete="off" spellcheck="false"></label>
+        <datalist id="inventory-hints">{}</datalist>"#,
         escape(locale.text(label)),
-        escape(value),
-        locale.text("Filter")
+        escape(context.filters.q.unwrap_or_default()),
+        suggestions(hints),
     )
 }

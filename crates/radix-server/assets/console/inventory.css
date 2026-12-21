@@ -1,0 +1,87 @@
+/* Keep each pair of records comparable without forcing two columns on a phone. */
+.rx-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.rx-device-grid .rx-facts {
+  grid-template-columns: minmax(0, min(36%, 150px)) minmax(0, 1fr);
+}
+
+.rx-device-grid .rx-code { font-size: 1em; }
+.rx-device-grid > .rx-facts { align-self: start; }
+
+.rx-device-tabs.rx-panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 4px;
+}
+
+.rx-device-tabs .rx-button {
+  color: var(--rx-muted);
+  background: transparent;
+  border-color: transparent;
+  font-weight: 500;
+}
+
+.rx-device-tabs a.rx-button:hover { background: var(--rx-soft); color: var(--rx-text); }
+.rx-device-tabs [aria-current="page"] {
+  color: var(--rx-primary-text);
+  background: var(--rx-primary);
+  font-weight: 650;
+}
+
+.rx-profile-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.rx-profile-editor { margin-block-start: 8px; }
+.rx-profile-editor > summary { inline-size: fit-content; font-size: 13px; }
+.rx-profile-form .rx-input { inline-size: 100%; }
+.rx-panel .rx-inventory-filter { margin-block-end: 12px; }
+.rx-session-filter .rx-field:first-of-type { flex: 0 1 22rem; }
+.rx-inventory-filter .rx-field { flex: 0 1 24rem; }
+.rx-inventory-filter :is(.rx-input, .rx-select) { inline-size: 100%; }
+.rx-device-id { display: block; font-size: 12px; font-weight: 400; margin-block-start: 2px; }
+.rx-inventory-addresses { font-size: 12px; }
+.rx-inventory-addresses summary { margin-block: 3px 0; }
+
+@media (min-width: 985px) {
+  .rx-device-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 1110px) {
+  .rx-profile-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .rx-profile-form .rx-button { grid-column: 1 / -1; justify-self: start; }
+}
+
+@media (max-width: 755px) {
+  /* Keep the ticket and its address records together above the editable profile. */
+  .rx-device-grid { reading-flow: grid-rows; }
+  .rx-device-grid > section:nth-child(n + 3):has(.rx-facts) { order: -1; }
+}
+
+@media (max-width: 570px) {
+  .rx-device-tabs.rx-panel:lang(zh) { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .rx-device-tabs .rx-button { padding-inline: 1px; min-height: 44px; }
+  .rx-device-tabs:lang(en) .rx-button { padding-inline: 7px; }
+  .rx-session-filter .rx-field:first-of-type { flex: 1 0 100%; }
+  .rx-session-filter .rx-field { flex: 1; }
+  .rx-profile-editor > summary { padding-block: 8px; }
+  .rx-profile-form { grid-template-columns: minmax(0, 1fr); }
+  .rx-inventory-filter .rx-field { flex: 1 1 10rem; }
+  .rx-inventory-filter:has([name="device"]) .rx-field { flex-basis: 100%; }
+}
+
+@media (max-width: 360px) {
+  .rx-device-tabs .rx-button { font-size: 12px; }
+  .rx-device-grid:lang(zh) .rx-facts dt { padding-inline-end: 4px; }
+  .rx-session-filter .rx-button { width: 100%; }
+}

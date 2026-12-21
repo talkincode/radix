@@ -233,7 +233,11 @@ fn audit_table<'a>(
     details: bool,
     locale: Locale,
 ) -> String {
-    let mut headers = vec!["Action", "Target", "Recorded (UTC)"];
+    let mut headers = vec![
+        "Action",
+        "Target",
+        if details { "Recorded (UTC)" } else { "Time" },
+    ];
     if details {
         headers.extend(["Actor", "Detail"]);
     }
@@ -248,7 +252,11 @@ fn audit_table<'a>(
             let mut cells = vec![
                 escape(locale.text(&action)),
                 code(&entry.target_id),
-                timestamp(locale, entry.created_at),
+                if details {
+                    timestamp(locale, entry.created_at)
+                } else {
+                    record_time(entry.created_at, locale)
+                },
             ];
             if details {
                 cells.extend([escape(&entry.actor), escape(&entry.reason)]);

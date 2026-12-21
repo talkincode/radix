@@ -207,6 +207,85 @@ async function capture(name) {
   await writeFile(join(screenshots, `${name}.png`), Buffer.from(data, "base64"));
 }
 
+async function accessTicket(width, mobile) {
+  await viewport(width, mobile ? 844 : 940, mobile);
+  await navigate("/console/", "[data-access-filters]");
+  await layout(width, "Access overview");
+  await capture(`overview-${width}`);
+  const toggle = '[data-access-toggle="12"]';
+  const target = "#access-inline-12";
+  for (const page of ["overview", "diagnostics"]) {
+    const expanded = await inBrowser((trigger, selector) => {
+      const row = document.querySelector(trigger).closest("tr");
+      const inline = document.querySelector(selector);
+      const previous = location.href;
+      row.querySelector(".rx-access-reason").click();
+      return !inline.hidden && previous === location.href && inline.innerText.includes("撤销")
+        && row.innerText.includes("设备未确认") && !row.querySelector("[data-access-device]")
+        && document.querySelector(trigger).getAttribute("aria-expanded") === "true";
+    }, toggle, target);
+    assert.ok(expanded, "Inspect a rejection without leaving the list or suggesting an unverified owner");
+    await layout(width, page);
+    if (page === "diagnostics") break;
+    const minute = await inBrowser((trigger) => {
+      const toggle = document.querySelector(trigger);
+      toggle.click();
+      if (toggle.getAttribute("aria-expanded") !== "false") return null;
+      const time = toggle.closest("tr").querySelector("time");
+      const form = document.querySelector("[data-access-filters]");
+      const { range, nas, from, to } = form.elements;
+      if (!(nas instanceof HTMLSelectElement) || to.value || form.querySelector("[name=address]")) return null;
+      nas.value = "lab";
+      range.value = "custom";
+      range.dispatchEvent(new Event("change"));
+      from.value = time.textContent.replace(" ", "T").slice(0, 16);
+      form.requestSubmit();
+      return time.dateTime.slice(0, 16);
+    }, toggle);
+    assert.ok(minute);
+    await waitFor("single minute search from the overview", () => inBrowser((value, selector) => {
+      const filters = new URLSearchParams(location.search);
+      return location.pathname === "/console/diagnostics" && document.readyState === "complete"
+        && filters.get("nas") === "lab" && filters.get("from") === value
+        && filters.get("to") === value && !filters.has("address") && !!document.querySelector(selector);
+    }, minute, toggle));
+  }
+  await capture(`diagnostics-${width}`);
+  if (mobile) {
+    assert.ok(await inBrowser(() => {
+      const summary = document.querySelector(".rx-filter-summary");
+      const form = document.querySelector("[data-access-filters]");
+      if (!summary.checkVisibility() || !summary.innerText.includes("lab") || form.checkVisibility()) return false;
+      summary.click();
+      const editable = form.checkVisibility() && form.elements.nas.value === "lab";
+      summary.click();
+      return editable && !form.checkVisibility();
+    }), "Mobile search results keep filters visible and editable");
+  }
+  const search = await inBrowser(() => {
+    const query = location.search;
+    const device = document.querySelector(".rx-access-row [data-access-device]");
+    if (device.textContent !== "Lobby kiosk") return null;
+    device.click();
+    return query;
+  });
+  assert.ok(search);
+  await pageAt("/console/devices", ".rx-device-grid", "verified device in the same minute");
+  await layout(width, "Device overview");
+  assert.ok(await inBrowser(() => {
+    const grid = document.querySelector(".rx-device-grid");
+    return grid.querySelectorAll(".rx-panel").length === 4
+      && ["VLAN 10", "Kiosk", "2001:db8::a1"].every((text) => grid.innerText.includes(text));
+  }), "Device, network and recorded session are visible together");
+  await capture(`device-${width}`);
+  await inBrowser(() => document.querySelector("main a.rx-back").click());
+  await pageAt("/console/diagnostics", "[data-access-filters]", "restored ticket search");
+  const restored = await inBrowser(() => Object.fromEntries(new URLSearchParams(location.search)));
+  for (const [key, value] of new URLSearchParams(search)) {
+    if (value) assert.equal(restored[key], value);
+  }
+}
+
 try {
   const login = "form[data-passkey-login]";
   const register = "form[data-passkey-register]";
@@ -328,6 +407,11 @@ try {
   await capture("mobile-overview-zh-dark");
   await viewport(320, 640, true);
   await preferencesLayout("Chinese dark overview at 320px", "mobile-overview-preferences");
+  await viewport(390, 844, true);
+
+  await accessTicket(1440, false);
+  await accessTicket(390, true);
+  await accessTicket(320, true);
   await viewport(390, 844, true);
 
   const devices = "/console/devices";
@@ -459,10 +543,10 @@ try {
   }, audit, auditForm));
 
   await navigate("/console/operators", createOperator);
-  assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "操作员");
+  assert.equal(await inBrowser(() => document.querySelector("h1").textContent), "账户管理");
   assert.equal(
     await inBrowser(() => document.querySelector('.rx-sidebar a[href="/console/operators"]')?.textContent.trim()),
-    "操作员",
+    "账户管理",
   );
   assert.equal(
     await inBrowser(() => Boolean(document.querySelector('.rx-sidebar a[href="/console/account"]'))),
@@ -490,7 +574,7 @@ try {
     };
   });
   assert.deepEqual(back, {
-    path: devices, filters: { q: "private", limit: "1" }, text: "返回设备", visible: true,
+    path: devices, filters: { q: "private", limit: "1" }, text: "返回设备列表", visible: true,
   });
   await layout(390, "Mobile filtered device detail");
   await capture("mobile-device-zh-dark");

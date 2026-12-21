@@ -1,7 +1,11 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> String {
+pub(super) fn credentials(
+    data: &ConsoleEnrollment,
+    choices: &DeviceChoices,
+    context: &Context<'_>,
+) -> String {
     let locale = context.preferences.locale;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -30,14 +34,14 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
                 locale.badge("Stored", Tone::Neutral)
             };
             vec![
-                link(
+                device_link(
+                    choices,
                     &context.drill_to(
                         Page::Credentials,
                         Page::Devices,
                         ("device", &certificate.device_id),
                     ),
                     &certificate.device_id,
-                    "rx-code",
                 ),
                 code(&certificate.id),
                 code(&certificate.issuer_id),
@@ -66,14 +70,14 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
                 locale.badge("Pending", Tone::Info)
             };
             vec![
-                link(
+                device_link(
+                    choices,
                     &context.drill_to(
                         Page::Credentials,
                         Page::Devices,
                         ("device", &invitation.device_id),
                     ),
                     &invitation.device_id,
-                    "rx-code",
                 ),
                 locale
                     .text(if invitation.renewal {
@@ -89,36 +93,18 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
         }),
         "No invitations match this view.",
     );
-    let device = context.filters.device.unwrap_or("");
-    let filter = device_lookup(context, Page::Credentials, device, "Show credentials", true);
-    let cert_panel = panel(
-        locale,
-        "Device certificates",
-        &match locale {
-            Locale::En => format!(
-                "Showing up to {} records. Current issuer trust and endpoint admission are evaluated independently.",
-                context.result_limit()
-            ),
-            Locale::Zh => format!(
-                "最多显示 {} 条记录。分别评估当前签发者信任和端点准入。",
-                context.result_limit()
-            ),
-        },
-        &format!("<div class=\"rx-stack\">{filter}{certificates}</div>"),
-    );
-
+    let filter = device_lookup(context, Page::Credentials, choices, "Show credentials");
     let can_issue =
         context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment;
     let form = if can_issue {
         format!(
             r#"<form class="rx-stack" method="post" action="/console/credentials/review">{}
-            <label class="rx-field"><span>{device_label}</span><input class="rx-input" name="device" value="{}" spellcheck="false" required></label>
+            {device_field}
             <label class="rx-field"><span>{digest}</span><input class="rx-input rx-code" name="csr_sha256" minlength="64" maxlength="64" pattern="[0-9a-fA-F]{{64}}" spellcheck="false" autocomplete="off" required></label>
             <label class="rx-field"><span>{lifetime}</span><input class="rx-input" type="number" name="ttl_secs" min="1" max="3600" value="600" required></label>
             <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form>"#,
             context.review_fields(Page::Credentials),
-            escape(device),
-            device_label = locale.text("Device ID"),
+            device_field = device_field(context, Page::Credentials, choices, false),
             digest = locale.text("Verified signing request digest (SHA-256)"),
             lifetime = locale.text("Lifetime (seconds)"),
             submit = locale.text("Review invitation"),
@@ -135,12 +121,32 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
             locale.text("The enrollment listener is disabled.")
         )
     };
-    let prepare = panel(
+    let prepare = if can_issue {
+        format!(
+            r#"<details><summary>{title}</summary><div class="rx-stack">
+            <p class="rx-muted">{note}</p>{form}</div></details>"#,
+            title = locale.text("Prepare an invitation"),
+            note = locale.text("Verify the owner, exact device ID and signing request digest through a trusted channel."),
+        )
+    } else {
+        format!(r#"<div class="rx-muted">{form}</div>"#)
+    };
+    let cert_panel = panel(
         locale,
-        "Prepare an invitation",
-        "Verify the owner, exact device ID and signing request digest through a trusted channel.",
-        &form,
+        "Device certificates",
+        &match locale {
+            Locale::En => format!(
+                "Showing up to {} records. Current issuer trust and endpoint admission are evaluated independently.",
+                context.result_limit()
+            ),
+            Locale::Zh => format!(
+                "最多显示 {} 条记录。证书已登记也可能无法接入，请核对签发机构和认证结果。",
+                context.result_limit()
+            ),
+        },
+        &format!("<div class=\"rx-stack\">{filter}{prepare}{certificates}</div>"),
     );
+
     let rotation = panel(
         locale,
         "Issuer lifecycle",
@@ -163,31 +169,32 @@ pub(super) fn credentials(data: &ConsoleEnrollment, context: &Context<'_>) -> St
         },
         &format!("{invitations}{}", context.pager()),
     );
-    if can_issue {
-        format!("<div class=\"rx-grid\">{prepare}{rotation}</div>{cert_panel}{invite_panel}")
-    } else {
-        format!("{cert_panel}{invite_panel}<div class=\"rx-grid\">{prepare}{rotation}</div>")
-    }
+    format!("{cert_panel}{invite_panel}{rotation}")
 }
 
-pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) -> String {
+pub(super) fn policies(
+    policy: Option<&ConsolePolicy>,
+    choices: &DeviceChoices,
+    context: &Context<'_>,
+) -> String {
     let locale = context.preferences.locale;
     let device = context.filters.device.unwrap_or("");
-    let read = device_lookup(context, Page::Policies, device, "Read policy", false);
+    let read = device_lookup(context, Page::Policies, choices, "Read policy");
     let Some(policy) = policy else {
         return panel(
             locale,
             "Current policy",
-            "Enter the exact, case-sensitive device ID from trusted provisioning records.",
+            "Choose a device to view its VLAN and revision history.",
             &read,
         );
     };
 
     let current = policy.current;
-    let details = facts(
+    let details = device_facts(
         locale,
+        device,
+        choices.data.iter().find(|item| item.id == device),
         &[
-            ("Device ID", code(device)),
             ("Configured VLAN", current.vlan.to_string()),
             ("Revision", current.version.to_string()),
         ],
@@ -231,7 +238,7 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
                     context.review_fields(Page::Policies),
                     aria = match locale {
                         Locale::En => format!("Review rollback to revision {}", revision.version),
-                        Locale::Zh => format!("审核回滚至修订 {}", revision.version),
+                        Locale::Zh => format!("确认回滚到版本 {}", revision.version),
                     },
                     label = locale.text("Review rollback"),
                 )
@@ -248,25 +255,27 @@ pub(super) fn policies(policy: Option<&ConsolePolicy>, context: &Context<'_>) ->
         "A rollback records the restored VLAN under a new revision.",
         &format!("{history}{}", context.pager()),
     );
-    format!("{current_panel}{history}")
+    format!(r#"<div class="rx-device-grid">{current_panel}{history}</div>"#)
 }
 
 pub(super) fn enforcement(
     evidence: &ConsoleEnforcement,
-    device: Option<&ConsoleDevice>,
+    choices: &DeviceChoices,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
     let target = context.filters.device.unwrap_or("");
+    let device = choices.data.iter().find(|item| item.id == target);
     let summary = device.map_or_else(String::new, |device| {
-        facts(
+        device_facts(
             locale,
+            target,
+            Some(device),
             &[
-                ("Device ID", code(&device.id)),
                 (
                     "Local device status",
                     if device.active {
-                        locale.badge("Active", Tone::Neutral)
+                        locale.badge("Active", Tone::Good)
                     } else {
                         locale.badge("Disabled", Tone::Bad)
                     },
@@ -279,7 +288,7 @@ pub(super) fn enforcement(
             ],
         )
     });
-    let lookup = device_lookup(context, Page::Enforcement, target, "Show evidence", true);
+    let lookup = device_lookup(context, Page::Enforcement, choices, "Show evidence");
     let review = if context.allows(OperatorCapability::RevokeDevice) {
         let reason = select(
             locale,
@@ -293,12 +302,13 @@ pub(super) fn enforcement(
             ],
         );
         format!(
-            r#"<form class="rx-actions" method="post" action="/console/enforcement/review">{}
-            <label class="rx-field"><span>{device_label}</span><input class="rx-input" name="device" value="{}" spellcheck="false" required></label>{reason}
-            <button class="rx-button rx-danger" type="submit">{submit}</button></form>"#,
+            r#"<details><summary>{action}</summary>
+            <form class="rx-actions" method="post" action="/console/enforcement/review">{}
+            {device_field}{reason}
+            <button class="rx-button rx-danger" type="submit">{submit}</button></form></details>"#,
             context.review_fields(Page::Enforcement),
-            escape(target),
-            device_label = locale.text("Exact device ID"),
+            action = locale.text("Revoke device access"),
+            device_field = device_field(context, Page::Enforcement, choices, false),
             submit = locale.text("Review revocation"),
         )
     } else {
@@ -349,14 +359,14 @@ pub(super) fn enforcement(
         commit_fields,
         evidence.devices.iter().map(|entry| {
             let mut row = vec![
-                link(
+                device_link(
+                    choices,
                     &context.drill_to(
                         Page::Enforcement,
                         Page::Enforcement,
                         ("device", &entry.target_id),
                     ),
                     &entry.target_id,
-                    "rx-code",
                 ),
                 locale.badge("Committed", Tone::Good),
             ];
@@ -394,14 +404,14 @@ pub(super) fn enforcement(
         certificate_fields,
         evidence.revocations.iter().map(|entry| {
             let mut row = vec![
-                link(
+                device_link(
+                    choices,
                     &context.drill_to(
                         Page::Enforcement,
                         Page::Enforcement,
                         ("device", &entry.device_id),
                     ),
                     &entry.device_id,
-                    "rx-code",
                 ),
                 code(&entry.certificate_id),
             ];
@@ -420,43 +430,154 @@ pub(super) fn enforcement(
         }),
         "No certificate revocations are recorded in this view.",
     );
-    let devices = panel(
-        locale,
-        "Local revocation commits",
-        "Persisted device disable events.",
-        &devices,
-    );
+    let devices = panel(locale, "Local revocation commits", "", &devices);
     let revocations = panel(
         locale,
         "Certificate revocations",
-        "Stored revocations and local queue records.",
+        "",
         &format!("{revocations}{}", context.pager()),
     );
-    format!("{case}{devices}{live}{revocations}")
+    format!(r#"<div class="rx-device-grid">{case}{live}</div>{devices}{revocations}"#)
+}
+
+fn device_link(choices: &DeviceChoices, href: &str, id: &str) -> String {
+    let Some(device) = choices.data.iter().find(|device| device.id == id) else {
+        return link(href, id, "rx-code");
+    };
+    let mut label = match &device.display_name {
+        Some(name) => link(href, name, ""),
+        None => link(href, id, "rx-code"),
+    };
+    if let Some(kind) = &device.device_type {
+        let _ = write!(
+            label,
+            r#"<span class="rx-muted"> · {}</span>"#,
+            escape(kind)
+        );
+    }
+    if device.display_name.is_some() {
+        let _ = write!(label, r#"<br><span class="rx-muted">{}</span>"#, code(id));
+    }
+    label
+}
+
+fn device_facts(
+    locale: Locale,
+    id: &str,
+    device: Option<&ConsoleDevice>,
+    fields: &[(&str, String)],
+) -> String {
+    let mut rows = Vec::new();
+    if let Some(name) = device.and_then(|item| item.display_name.as_deref()) {
+        rows.push(("Device name", escape(name)));
+    }
+    if let Some(kind) = device.and_then(|item| item.device_type.as_deref()) {
+        rows.push(("Device type", escape(kind)));
+    }
+    rows.push(("Device ID", code(id)));
+    rows.extend_from_slice(fields);
+    facts(locale, &rows)
+}
+
+fn device_field(
+    context: &Context<'_>,
+    page: Page,
+    choices: &DeviceChoices,
+    optional: bool,
+) -> String {
+    let locale = context.preferences.locale;
+    let current = context.filters.device.unwrap_or("");
+    let required = if optional { "" } else { " required" };
+    let placeholder = locale.text(if optional {
+        "All devices"
+    } else {
+        "Select a device"
+    });
+    let needs_policy = page == Page::Policies || (page == Page::Credentials && !optional);
+    let mut options = String::new();
+    for device in &choices.data {
+        if needs_policy
+            && !(device.active && device.owner_active && device.policy_version.is_some())
+        {
+            continue;
+        }
+        // Names may be duplicated. Display the exact ID and use it as the sole submitted value.
+        let id = escape(&device.id);
+        let label = [
+            device.display_name.as_deref(),
+            device.device_type.as_deref(),
+            Some(device.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(escape)
+        .collect::<Vec<_>>()
+        .join(" · ");
+        if choices.has_next {
+            let _ = write!(options, r#"<option value="{id}" label="{label}"></option>"#);
+        } else {
+            let selected = if current == device.id {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                options,
+                r#"<option value="{id}"{selected}>{label}</option>"#
+            );
+        }
+    }
+    if choices.has_next {
+        let list = if optional {
+            "device-filter"
+        } else {
+            "device-target"
+        };
+        format!(
+            r#"<label class="rx-field"><span>{}</span>
+            <input class="rx-input" name="device" list="{list}" value="{}" placeholder="{placeholder}" title="{}" autocomplete="off" spellcheck="false"{required}>
+            <datalist id="{list}">{options}</datalist></label>"#,
+            locale.text("Device name, type or ID"),
+            escape(current),
+            locale.text("Find a device by name, type or ID, then select a match."),
+        )
+    } else {
+        format!(
+            r#"<label class="rx-field"><span>{}</span>
+            <select class="rx-select" name="device"{required}><option value="">{placeholder}</option>{options}</select></label>"#,
+            locale.text("Device"),
+        )
+    }
 }
 
 fn device_lookup(
     context: &Context<'_>,
     page: Page,
-    device: &str,
+    choices: &DeviceChoices,
     submit: &str,
-    optional: bool,
 ) -> String {
     let locale = context.preferences.locale;
-    let required = if optional { "" } else { " required" };
-    let clear = if optional && !device.is_empty() {
+    let optional = page != Page::Policies;
+    let clear = if optional && context.filters.device.is_some() {
         link(page.path(), locale.text("Show all"), "rx-button rx-quiet")
     } else {
         String::new()
     };
+    let more = if choices.has_next {
+        format!(
+            r#"<p class="rx-muted">{} {}</p>"#,
+            locale.text("Only the first 50 devices are suggested. Enter the exact ID or search the inventory for other devices."),
+            link(Page::Devices.path(), locale.text("Search devices"), ""),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r#"<form class="rx-actions" method="get" action="{}">{limit}
-        <label class="rx-field"><span>{device_label}</span><input class="rx-input" name="device" value="{}" spellcheck="false"{required}></label>
-        <button class="rx-button" type="submit">{}</button>{clear}</form>"#,
+        r#"<form class="rx-actions rx-inventory-filter" method="get" action="{}">{limit}{field}
+        <button class="rx-button" type="submit">{}</button>{clear}</form>{more}"#,
         page.path(),
-        escape(device),
         escape(locale.text(submit)),
-        device_label = locale.text("Device ID"),
+        field = device_field(context, page, choices, optional),
         limit = context.limit_field(),
     )
 }
@@ -472,7 +593,6 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             restore_version,
         } => {
             let mut details = vec![
-                ("Device ID", code(&device)),
                 ("Expected revision", expected_version.to_string()),
                 ("Configured VLAN", current_vlan.to_string()),
                 ("Proposed VLAN", proposed_vlan.to_string()),
@@ -490,7 +610,7 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                 } else {
                     "Review policy change"
                 },
-                facts(locale, &details),
+                device_facts(locale, &device.id, Some(&device), &details),
                 "The policy is checked again at commit. A successful change applies on the next full authentication.",
                 if restore_version.is_some() {
                     "Apply rollback"
@@ -513,10 +633,11 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             } else {
                 "Review enrollment invitation"
             },
-            facts(
+            device_facts(
                 locale,
+                &device.id,
+                Some(&device),
                 &[
-                    ("Device ID", code(&device)),
                     ("Verified signing request digest", code(&csr_sha256)),
                     ("Lifetime (seconds)", ttl_secs.to_string()),
                 ],
@@ -533,21 +654,20 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
         Review::Revocation { device, reason } => (
             Page::Enforcement,
             "Review local revocation",
-            facts(
+            device_facts(
                 locale,
-                &[
-                    ("Device ID", code(&device)),
-                    (
-                        "Reason",
-                        locale
-                            .text(match reason {
-                                RevocationReason::Lost => "Lost",
-                                RevocationReason::Compromised => "Compromised",
-                                RevocationReason::Retired => "Retired",
-                            })
-                            .to_owned(),
-                    ),
-                ],
+                &device.id,
+                Some(&device),
+                &[(
+                    "Reason",
+                    locale
+                        .text(match reason {
+                            RevocationReason::Lost => "Lost",
+                            RevocationReason::Compromised => "Compromised",
+                            RevocationReason::Retired => "Retired",
+                        })
+                        .to_owned(),
+                )],
             ),
             "Revocation is permanent. The transaction denies future authentication. NAS removal and endpoint traffic require separate evidence.",
             "Revoke device",
@@ -555,7 +675,7 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             device,
         ),
     };
-    let fallback = url(page, &[("device", &device)]);
+    let fallback = url(page, &[("device", &device.id)]);
     let cancel = context.back_to(page, &fallback);
     let back = context
         .back

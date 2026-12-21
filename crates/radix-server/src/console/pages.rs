@@ -256,28 +256,39 @@ pub(super) struct ConsoleService {
     pub(super) mode: Option<String>,
 }
 
+type DeviceChoices = radix_store::Paged<Vec<ConsoleDevice>>;
+
 pub(super) enum PageData {
     Overview {
         overview: ConsoleOverview,
         summary: Option<ConsoleAccessSummary>,
+        switches: Vec<String>,
     },
     Devices {
         rows: Vec<ConsoleDevice>,
         selected: Option<ConsoleDevice>,
         access: Option<Box<ConsoleDeviceAccess>>,
+        latest_session: Option<Box<ConsoleSession>>,
     },
     Sessions {
         rows: Vec<ConsoleSession>,
         selected: Option<ConsoleSession>,
     },
-    Network(Vec<ConsoleNas>),
-    Credentials(ConsoleEnrollment),
+    Network {
+        rows: Vec<ConsoleNas>,
+        switches: Vec<String>,
+    },
+    Credentials {
+        enrollment: ConsoleEnrollment,
+        choices: DeviceChoices,
+    },
     Policies {
         policy: Option<ConsolePolicy>,
+        choices: DeviceChoices,
     },
     Enforcement {
         evidence: ConsoleEnforcement,
-        device: Option<ConsoleDevice>,
+        choices: DeviceChoices,
     },
     Diagnostics {
         address: String,
@@ -312,20 +323,20 @@ pub(super) enum PageData {
 
 pub(super) enum Review {
     Policy {
-        device: String,
+        device: ConsoleDevice,
         expected_version: i64,
         current_vlan: u16,
         proposed_vlan: u16,
         restore_version: Option<i64>,
     },
     Invitation {
-        device: String,
+        device: ConsoleDevice,
         csr_sha256: String,
         ttl_secs: u64,
         renewal: bool,
     },
     Revocation {
-        device: String,
+        device: ConsoleDevice,
         reason: RevocationReason,
     },
 }
@@ -333,10 +344,7 @@ pub(super) enum Review {
 pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let (title, description) = match page {
-        Page::Overview => (
-            "Access overview",
-            "See recent access activity and investigate connection problems.",
-        ),
+        Page::Overview => ("Access overview", ""),
         Page::Devices => (
             "Devices",
             "Find devices and check their last sign-in, certificates and assigned network.",
@@ -365,10 +373,7 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             "Address history",
             "Find historical access records associated with an observed IP address or network.",
         ),
-        Page::Diagnostics => (
-            "Access diagnostics",
-            "Find network access attempts by time and switch, even when the device has no IP address.",
-        ),
+        Page::Diagnostics => ("Access diagnostics", ""),
         Page::Audit => ("Audit", "Recorded operator actions and their outcomes."),
         Page::System => ("System", "Loaded listeners, TLS policy and host recovery."),
         Page::Operators => (
@@ -388,15 +393,18 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         } => Some((
             inventory::device_name(device, locale).to_owned(),
             inventory::device_type(device, locale).to_owned(),
+            inventory::device_status(device, locale),
         )),
         _ => None,
     };
     let restricted =
         matches!(&data, PageData::Account { account, .. } if account.must_change_password);
     let mut body = String::from("<div class=\"rx-stack\">");
-    if !restricted && let Some(back) = context.page_back(page, &data) {
-        body.push_str(&back);
-    }
+    let back = if restricted {
+        None
+    } else {
+        context.page_back(page, &data)
+    };
     if let Some(notice) = &context.notice {
         let (label, tone, status) = match notice.tone {
             Tone::Bad => ("Request failed", Tone::Bad, "alert"),
@@ -414,22 +422,36 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     }
     let passkey_script = matches!(&data, PageData::Account { passkeys_enabled: true, account, .. } if !account.must_change_password);
     body.push_str(&match data {
-        PageData::Overview { overview, summary } => {
-            operations::overview(overview, summary.as_ref(), context)
-        }
+        PageData::Overview {
+            overview,
+            summary,
+            switches,
+        } => operations::overview(overview, summary.as_ref(), &switches, context),
         PageData::Devices {
             rows,
             selected,
             access,
-        } => inventory::devices(&rows, selected.as_ref(), access.as_deref(), context),
+            latest_session,
+        } => inventory::devices(
+            &rows,
+            selected.as_ref(),
+            access.as_deref(),
+            latest_session.as_deref(),
+            context,
+        ),
         PageData::Sessions { rows, selected } => {
             inventory::sessions(&rows, selected.as_ref(), context)
         }
-        PageData::Network(rows) => inventory::network(&rows, context),
-        PageData::Credentials(enrollment) => changes::credentials(&enrollment, context),
-        PageData::Policies { policy } => changes::policies(policy.as_ref(), context),
-        PageData::Enforcement { evidence, device } => {
-            changes::enforcement(&evidence, device.as_ref(), context)
+        PageData::Network { rows, switches } => inventory::network(&rows, &switches, context),
+        PageData::Credentials {
+            enrollment,
+            choices,
+        } => changes::credentials(&enrollment, &choices, context),
+        PageData::Policies { policy, choices } => {
+            changes::policies(policy.as_ref(), &choices, context)
+        }
+        PageData::Enforcement { evidence, choices } => {
+            changes::enforcement(&evidence, &choices, context)
         }
         PageData::Diagnostics { address, results } => {
             operations::diagnostics(&address, results.as_deref(), context)
@@ -459,10 +481,14 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         } => changes::invitation(&device, &token, ttl_secs, context),
     });
     body.push_str("</div>");
-    let (title, description) = device_heading.as_ref().map_or(
-        (locale.text(title), locale.text(description)),
-        |(name, kind)| (name.as_str(), kind.as_str()),
-    );
+    let (title, description, badges) = match &device_heading {
+        Some((name, kind, status)) => (
+            name.as_str(),
+            "",
+            format!("{}{}", super::ui::badge(kind, Tone::Neutral), status),
+        ),
+        None => (locale.text(title), locale.text(description), String::new()),
+    };
     layout(
         page,
         Actor {
@@ -471,8 +497,12 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             access: context.actor.access,
             csrf: context.actor.csrf,
         },
-        title,
-        description,
+        super::ui::Heading {
+            title,
+            description,
+            badges: &badges,
+            back: back.as_deref(),
+        },
         &body,
         Chrome {
             preferences: context.preferences,
@@ -767,6 +797,7 @@ mod tests {
                 }],
                 selected: None,
                 access: None,
+                latest_session: None,
             },
             &chinese_context(OperatorAccess::default()),
         );
@@ -790,6 +821,7 @@ mod tests {
                 rows: vec![],
                 selected: None,
                 access: None,
+                latest_session: None,
             },
             &chinese_context(OperatorAccess::standard(OperatorLevel::Admin)),
         );
@@ -804,8 +836,24 @@ mod tests {
             .and_then(|part| part.split("</header>").next())
             .expect("top bar markup");
         assert!(sidebar.contains(r#"href="/console/operators""#));
-        assert!(sidebar.contains("操作员"));
-        assert!(!sidebar.contains("操作员管理"));
+        let mut previous = 0;
+        for label in [
+            "接入概览",
+            "接入诊断",
+            "终端设备",
+            "会话记录",
+            "网络设备",
+            "证书管理",
+            "接入策略",
+            "接入撤销",
+            "操作审计",
+            "系统状态",
+            "账户管理",
+        ] {
+            let position = sidebar.find(&format!("<span>{label}</span>")).unwrap();
+            assert!(position > previous);
+            previous = position;
+        }
         assert!(!sidebar.contains(r#"href="/console/account""#));
         assert!(header.contains(r#"href="/console/account""#));
         assert!(header.contains("操作员设置"));

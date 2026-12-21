@@ -149,7 +149,9 @@ python3 tests/operator_console.py target/debug/radix-server
 
 On each stack, expect `Restore rejected extra audit access and a missing invitation. Operator roles preserved.` The test checks two inconsistent copies before starting the service on a fresh restore. It signs in as a diagnostics-only viewer and an administrator, then checks that a disabled operator cannot sign in.
 
-To try managed operators in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console) and bootstrap a local administrator. Use **Operators** to create separate operators and assign their capabilities. Use the top-right **Operator settings** entry to enroll a Passkey with a trusted authenticator.
+To try managed operators in a browser, configure the dedicated listener from [Enable the browser console](deployment.md#enable-the-browser-console) and bootstrap a local administrator. Use **Operators** to create separate operators and assign their capabilities. Select your account name and use **Operator settings** to enroll a Passkey with a trusted authenticator.
+
+If an employee has no IP address, select the switch and time in **Overview**. Expand a record to inspect the result. With JavaScript enabled, a custom range with only a start time searches that minute. Select a confirmed device to compare its configured VLAN, granted VLAN and recorded session addresses.
 
 ## Test TLS approval
 
