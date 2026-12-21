@@ -52,10 +52,17 @@ class Client:
         assert ("result" in reply) != ("error" in reply)
         return reply
 
-    def request(self, method, params, *, error=None):
+    def request(self, method, params, *, error=None, before_lf=None):
         ident = self.next_id
         self.next_id += 1
-        self.send(json.dumps(dict(jsonrpc="2.0", id=ident, method=method, params=params)).encode())
+        frame = json.dumps(dict(jsonrpc="2.0", id=ident, method=method, params=params)).encode()
+        if before_lf is not None:
+            self.proc.stdin.write(frame)
+            self.proc.stdin.flush()
+            before_lf()
+            assert not select.select([self.proc.stdout], [], [], 0)[0], "Reply before frame terminator"
+            frame = b""
+        self.send(frame)
         reply = self.receive(ident)
         if error is not None:
             assert reply["error"]["code"] == error
@@ -72,9 +79,10 @@ class Client:
         assert tool["name"] == "audit_search" and tool["annotations"]["readOnlyHint"] is True
         assert set(tool["inputSchema"]["required"]) == {"address", "limit"}
 
-    def search(self, address=m2.FIRST, *, denied=False, limit=10):
+    def search(self, address=m2.FIRST, *, denied=False, limit=10, before_lf=None):
         args = dict(address=address, limit=limit)
-        result = self.request("tools/call", dict(name="audit_search", arguments=args))
+        result = self.request("tools/call", dict(name="audit_search", arguments=args),
+                              before_lf=before_lf)
         assert set(result) == {"content", "isError"} and result["isError"] is denied
         item, = result["content"]
         assert set(item) == {"type", "text"} and item["type"] == "text"
@@ -259,6 +267,69 @@ def storage_outage(test, db, event):
         assert recovery.bindings(db) == source
 
 
+def pending_search(test, db, send, grant, event):
+    first, last = test.ips[0], test.ips[-1]
+    shared = (m2.FIRST, m2.V4_HOST)
+
+    def set_enabled(enabled):
+        update = db.execute("UPDATE local_operators SET enabled=? WHERE id='reader' AND role='viewer'",
+                            (enabled,))
+        assert update.rowcount == 1
+
+    def disable():
+        with db:
+            set_enabled(0)
+
+    with session(test) as reader, session(test, m3.ADMIN) as admin:
+        denial = admin.search(denied=True)
+        before = recovery.checkpoint(db)
+        with db:
+            set_enabled(0)
+            assert reader.search() == [event]
+            db.rollback()
+        assert recovery.checkpoint(db) == before
+        assert reader.search(denied=True, before_lf=disable) == denial
+        assert reader.search("198.51.100.1", denied=True) == denial
+        test.post(last, management.SEARCH, QUERY, token=m3.VIEWER, expected=403)
+        assert test.post(last, management.SEARCH, QUERY) == [dict(event, nas_id="lab")]
+        with db:
+            set_enabled(1)
+        assert reader.search() == [event]
+
+        other = m1.authenticate(test.root, db, first, "TLS1.3", cert="b", expected_vlan=20)
+        test.private.append(other)
+        current = diagnostics.event(db, other, "lab", event["family"], 20, "TLS1.3")
+        del current["nas_id"]
+        start = m2.request(m2.START, other, addresses=shared)
+
+        def replace():
+            # Fail the first Start after it has begun replacing A, then retry the same packet.
+            m2.fail_then_retry(db, send, start, "INSERT ON session_addresses")
+
+        protected = management.snapshot(db)
+        assert reader.search(m2.PREFIX, limit=1, before_lf=replace) == [current]
+        rows = [current, dict(event, closed=True)]
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            m2.acknowledge(send, m2.request(status, grant, addresses=(m2.ROTATED,)))
+            m2.owners(db, ("lab", other))
+            m2.addresses(db, grant, *shared, expired=True)
+            m2.addresses(db, other, *shared)
+        assert management.snapshot(db) == protected
+        before = recovery.checkpoint(db)
+        assert reader.search(m2.ROTATED) == []
+        for address in (*shared, m2.PREFIX):
+            assert reader.search(address) == rows
+            assert admin.search(address, denied=True) == denial
+            query = dict(address=address, limit=10)
+            assert test.post(last, management.SEARCH, query, token=m3.VIEWER) == [
+                dict(row, nas_id="lab") for row in rows]
+    with session(test) as restarted:
+        assert restarted.search() == rows
+        assert restarted.search(m2.V4_HOST, limit=1) == [current]
+    assert recovery.checkpoint(db) == before
+    print("Pending MCP searches rechecked viewer access and returned B after session reuse.", test.ips)
+
+
 def exercise(binary, root, ips):
     management.fixtures(root)
     m1.build_peer(root)
@@ -304,6 +375,7 @@ def exercise(binary, root, ips):
         with session(test) as reader:
             assert reader.search() == [event]
         m2.owners(db, ("lab", grant))
+        pending_search(test, db, send, grant, event)
     print("Read-only MCP, role changes, independent policy approval and outage recovery passed", ips)
 
 

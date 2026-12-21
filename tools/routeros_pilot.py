@@ -36,6 +36,10 @@ DEVICE = {
     "vlan": number(4094),
     "installed_vlan": number(4094),
     "reauthenticated": flag,
+    "initial_trace": number(65535),
+    "reauth_trace": number(65535),
+    "full_eap": flag,
+    "reauth_decision": lambda v: v in ("accept", "reject_revoked", "reject_other", "timeout"),
     **dict.fromkeys(FAMILIES, TRAFFIC),
 }
 SCHEMA = {
@@ -116,6 +120,7 @@ def assess(record):
     missing.update(key for key in context if record[key] is None)
     devices = record["devices"]
     identity, authorization, installed, reauth = set(), set(), set(), set()
+    traces = {}
     baseline = {family: set() for family in FAMILIES}
     traffic = {family: set() for family in FAMILIES}
     for name, vlan in DEVICES.items():
@@ -132,6 +137,22 @@ def assess(record):
         authorization |= check(prefix + "vlan", row["vlan"], vlan)
         installed |= check(prefix + "installed_vlan", row["installed_vlan"], vlan)
         reauth |= check(prefix + "reauthenticated", row["reauthenticated"], name == "B")
+        reauth |= check(prefix + "full_eap", row["full_eap"], True)
+        decision = row["reauth_decision"]
+        reauth |= check(prefix + "reauth_decision", None if decision == "timeout" else decision,
+                        "accept" if name == "B" else "reject_revoked")
+        # All four exchanges must have distinct observations, even across
+        # devices. A missing trace must not hide reuse of a different one.
+        for key in ("initial_trace", "reauth_trace"):
+            path = prefix + key
+            reauth.add(path)
+            alias = row[key]
+            if alias is None:
+                missing.add(path)
+            elif alias in traces:
+                failures.update((traces[alias], path))
+            else:
+                traces[alias] = path
         for family in FAMILIES:
             probe = row[family]
             path = prefix + family + "."
