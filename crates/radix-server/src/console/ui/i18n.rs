@@ -6,16 +6,16 @@ pub(super) fn chinese(message: &str) -> &str {
         "Access control" => "接入控制",
         "Operations" => "系统管理",
         "Overview" => "接入概览",
-        "Devices" => "终端设备",
+        "Devices" => "终端与人员",
         "Sessions" => "会话记录",
-        "Network" => "网络设备",
-        "Credentials" => "证书管理",
-        "Policies" => "接入策略",
-        "Enforcement" => "接入撤销",
+        "Network" => "交换机与 AP",
+        "Credentials" => "证书与接入",
+        "Policies" => "VLAN 策略",
+        "Enforcement" => "吊销与断网",
         "Diagnostics" => "接入诊断",
         "Audit" => "操作审计",
         "System" => "系统状态",
-        "Operators" => "账户管理",
+        "Operators" => "管理员账号",
         "Operator settings" => "操作员设置",
         "Account" => "个人账户",
         "Console pages" => "管理台页面",
@@ -771,6 +771,32 @@ pub(super) fn chinese(message: &str) -> &str {
         "Owner created" => "已创建所有者",
         "Owner enabled" => "已启用所有者",
         "Owner deactivated" => "已停用所有者",
+        "Step 1 — Generate an ECDSA P-256 key and CSR on the device" => {
+            "第 1 步 — 在终端本地生成 ECDSA P-256 密钥与 CSR"
+        }
+        "The private key stays on the device. Only ECDSA P-256 (prime256v1) CSRs are accepted." => {
+            "私钥始终留在终端本地；后端仅接受 ECDSA P-256 (prime256v1) 证书请求。"
+        }
+        "Step 2 — Paste the PEM CSR (or 64-hex DER SHA-256 digest)" => {
+            "第 2 步 — 直接粘贴 PEM CSR 内容（或 64 位 DER SHA-256 摘要）"
+        }
+        "PEM CSRs are verified automatically for ECDSA P-256 and hashed in canonical DER form." => {
+            "直接粘贴 PEM 即可，服务端会自动校验 ECDSA P-256 并按规范 DER 计算指纹，避免手算出错。"
+        }
+        "Warning: [enrollment].bind is loopback-only. External devices cannot reach /v1/enroll until bound to a reachable LAN or IPv6 address." => {
+            "提示：当前 [enrollment].bind 仅绑定本机回环地址，外部终端无法连接 /v1/enroll，请改为可达的局域网或 IPv6 地址并重启。"
+        }
+        "Download CA certificate (ca.pem)" => "下载 CA 根证书（ca.pem）",
+        "Step 3 — Run on the device to redeem certificate (DER -> PEM)" => {
+            "第 3 步 — 在终端执行一键领证命令（自动完成 DER 转 PEM）"
+        }
+        "Wired 802.1X wpa_supplicant.conf template" => "有线 802.1X wpa_supplicant.conf 配置模板",
+        "Issue enrollment certificate" => "立即签发接入证书 →",
+        "Start recovery re-enrollment" => "发起过期恢复重签 →",
+        "Host CLI commands for disconnect and evidence" => {
+            "宿主机断网与观测录入 CLI 命令（复制执行）"
+        }
+        "Invalid certificate request (CSR)" => "证书请求（CSR）无效",
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
         "Enforcement observation recorded" => "已记录执行观测证据",

@@ -225,12 +225,16 @@ def inspect_pages(fixture, db, client, ids, grants):
             assert ('value="synthetic-&lt;device&gt;"' in html) == (path != "policies")
     _, overview = client.request("/console/")
     assert "Recent access records" in overview and "lab" in overview
+    assert "Quick actions" in overview and "Enrollment is bound to loopback only." in overview
+    ca_headers, ca_body = client.request("/console/ca.pem")
+    assert ca_headers["Content-Type"].startswith("application/x-pem-file")
+    assert ca_body == (fixture.root / "ca.pem").read_text()
     _, escaped = client.request("/console/devices?device=synthetic-%3Cdevice%3E")
     assert "synthetic-&lt;device&gt;" in escaped and "synthetic-<device>" not in escaped
     client.request("/console/devices?device=missing", expect=404)
     device_list = f"/console/devices?q={m3.DEVICE}&limit=1"
     _, devices = client.request(device_list)
-    assert m3.DEVICE in devices
+    assert m3.DEVICE in devices and "Owner" in devices and '(<code class="rx-code">b</code>)' in devices
     detail_link = re.search(r'<a\b[^>]*href="([^"]+)">Unnamed device</a>', devices)
     assert detail_link
     detail_path = unescape(detail_link[1])
@@ -403,7 +407,16 @@ def issue_invitation(fixture, db, admin, ip):
                             csr_sha256=digest, ttl_secs=600)
     assert "Renewal unavailable" in warning
     assert db.execute("SELECT count(*) FROM enrollment_invitations").fetchone() == (0,)
-    review, page = admin.review("credentials", **fields)
+    rsa_pem = subprocess.check_output([
+        "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+        "-keyout", str(fixture.root / "rsa-reject.key"), "-subj", "/CN=rsa-reject",
+    ], timeout=10).decode()
+    _, rejected = admin.post("/console/credentials/review", expect=400, device=NEW_DEVICE,
+                             csr_sha256=rsa_pem, ttl_secs=600)
+    assert "ECDSA P-256" in rejected
+    assert db.execute("SELECT count(*) FROM enrollment_invitations").fetchone() == (0,)
+    csr_pem = ssl.DER_cert_to_PEM_cert(csr).replace("CERTIFICATE", "CERTIFICATE REQUEST")
+    review, page = admin.review("credentials", device=NEW_DEVICE, csr_sha256=csr_pem, ttl_secs=600)
     assert_review_target(page, NEW_DEVICE)
     assert digest in page and "Review enrollment invitation" in page
     with injected_failure(db, "INSERT ON audit_logs"):
@@ -439,6 +452,8 @@ def invitation_token(fixture, admin, review):
     _, result = admin.apply("credentials", review)
     match = re.search(r'>([a-f0-9]{64})</textarea>', result)
     assert match and "Invitation issued" in result
+    assert "/console/ca.pem" in result and "curl --cacert ca.pem" in result
+    assert "wpa_supplicant.conf" in result and "--data-binary @device.csr.der" in result
     token = match[1].encode()
     fixture.private.append(token)
     return token
@@ -491,8 +506,10 @@ def exercise(fixture):
             headers, _ = viewer.post("/console/logout", expect=303)
             assert headers["Location"] == "/console/login" and "Max-Age=0" in headers["Set-Cookie"]
             viewer.request("/console/", expect=303)
+            viewer.request("/console/ca.pem", expect=303)
             viewer.cookie = signed_in
             viewer.request("/console/", expect=303)
+            viewer.request("/console/ca.pem", expect=303)
 
         ip = fixture.ips[0]
         admin, second = Client(fixture.root, ip), Client(fixture.root, ip)

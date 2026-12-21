@@ -127,6 +127,8 @@ pub(super) struct Context<'a> {
     pub(super) filters: Filters<'a>,
     pub(super) notice: Option<Notice<'a>>,
     pub(super) configured_enrollment: bool,
+    pub(super) enrollment_url: Option<&'a str>,
+    pub(super) enrollment_loopback_only: bool,
     pub(super) preferences: Preferences,
     pub(super) managed_accounts: bool,
     pub(super) back: Option<&'a BackTarget>,
@@ -246,6 +248,9 @@ pub(super) struct ConsoleData {
     pub(super) tls_approval: Option<i64>,
     pub(super) requires_tls_approval: bool,
     pub(super) issuer_ids: Vec<String>,
+    pub(super) enrollment_ca_pem: Option<String>,
+    pub(super) enrollment_url: Option<String>,
+    pub(super) enrollment_loopback_only: bool,
     pub(super) version: &'static str,
 }
 
@@ -770,6 +775,8 @@ mod tests {
             filters: Filters::default(),
             notice: None,
             configured_enrollment: true,
+            enrollment_url: Some("https://127.0.0.1:8443/v1/enroll"),
+            enrollment_loopback_only: true,
             preferences: Preferences {
                 locale: Locale::Zh,
                 theme: super::super::ui::Theme::Light,
@@ -787,6 +794,8 @@ mod tests {
             PageData::Devices {
                 rows: vec![ConsoleDevice {
                     id: "Devices<&>".to_owned(),
+                    owner_id: "owner-1".to_owned(),
+                    owner_username: "alice".to_owned(),
                     display_name: None,
                     device_type: None,
                     profile_version: 0,
@@ -856,15 +865,15 @@ mod tests {
         for label in [
             "接入概览",
             "接入诊断",
-            "终端设备",
+            "终端与人员",
             "会话记录",
-            "网络设备",
-            "证书管理",
-            "接入策略",
-            "接入撤销",
+            "交换机与 AP",
+            "证书与接入",
+            "VLAN 策略",
+            "吊销与断网",
             "操作审计",
             "系统状态",
-            "账户管理",
+            "管理员账号",
         ] {
             let position = sidebar.find(&format!("<span>{label}</span>")).unwrap();
             assert!(position > previous);

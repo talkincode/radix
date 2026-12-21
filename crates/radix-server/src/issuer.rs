@@ -87,6 +87,104 @@ fn verify_csr(der: &[u8]) -> Result<SubjectPublicKeyInfoOwned, EnrollmentError> 
     Ok(csr.info.public_key)
 }
 
+/// Parse either a 64-character hex SHA-256 digest or a PEM-encoded PKCS#10 CSR.
+/// PEM CSRs are verified against the exact ECDSA P-256 + canonical DER rules
+/// enforced by `/v1/enroll`, returning friendly error text on mismatch.
+pub(crate) fn csr_sha256_from_pem_or_hex(raw: &str) -> Result<[u8; 32], &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a PEM CSR or a 64-character DER SHA-256 digest.");
+    }
+    if !trimmed.contains("-----BEGIN") {
+        return crate::config::hex32(trimmed.as_bytes()).ok_or(
+            "Expected either a PEM CSR (-----BEGIN CERTIFICATE REQUEST-----) or a 64-character hex SHA-256 digest of the DER CSR.",
+        );
+    }
+    let der = decode_csr_pem(trimmed)?;
+    let csr = CertReq::from_der(&der).map_err(|_| "The pasted CSR is not valid PKCS#10 DER.")?;
+    if csr.algorithm != algorithm() {
+        return Err(
+            "Only ECDSA P-256 (SHA-256) CSRs are supported. Regenerate using: openssl ecparam -name prime256v1.",
+        );
+    }
+    if csr.to_der().map_err(|_| "Invalid CSR encoding.")? != der {
+        return Err("The pasted CSR is not canonically DER-encoded.");
+    }
+    let key = &csr.info.public_key;
+    if key
+        .algorithm
+        .owned_to_ref()
+        .assert_oids(ID_EC_PUBLIC_KEY, SECP_256_R_1)
+        .is_err()
+    {
+        return Err(
+            "Only ECDSA P-256 (prime256v1) keys are accepted. RSA, P-384, and Ed25519 CSRs will be rejected at enrollment.",
+        );
+    }
+    verify_csr(&der).map_err(
+        |_| "The CSR signature verification failed. Check that the file was copied intact.",
+    )?;
+    Ok(Sha256::digest(&der).into())
+}
+
+fn decode_csr_pem(pem: &str) -> Result<Vec<u8>, &'static str> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE REQUEST-----";
+    const END: &str = "-----END CERTIFICATE REQUEST-----";
+    let Some(start) = pem.find(BEGIN) else {
+        return Err("Missing -----BEGIN CERTIFICATE REQUEST----- header.");
+    };
+    let rest = &pem[start + BEGIN.len()..];
+    let Some(end) = rest.find(END) else {
+        return Err("Missing -----END CERTIFICATE REQUEST----- footer.");
+    };
+    if !rest[end + END.len()..].trim().is_empty() {
+        return Err("Unexpected trailing data after -----END CERTIFICATE REQUEST-----.");
+    }
+    let body: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if body.is_empty() || body.len() > 16_384 || !body.len().is_multiple_of(4) {
+        return Err("The pasted PEM CSR body is invalid or too large.");
+    }
+    decode_base64(&body).ok_or("The pasted PEM CSR contains invalid base64.")
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let chunk_count = bytes.len() / 4;
+    let mut out = Vec::with_capacity(chunk_count * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == chunk_count;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            } else if !is_last {
+                return None;
+            }
+        } else if !is_last || chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 fn certificate_time(seconds: u64) -> Result<Time, EnrollmentError> {
     let date = DateTime::from_unix_duration(Duration::from_secs(seconds)).map_err(|_| Storage)?;
     if date.year() <= UtcTime::MAX_YEAR {

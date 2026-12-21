@@ -31,6 +31,7 @@ pub(super) fn devices(
         locale,
         &[
             "Device",
+            "Owner",
             "Current status",
             "Valid / total certificates",
             "Configured VLAN",
@@ -39,6 +40,12 @@ pub(super) fn devices(
         ],
         rows.iter().map(|device| {
             let href = context.drill_to(Page::Devices, Page::Devices, ("device", &device.id));
+            let owner_cell = format!(
+                r#"{} <span class="rx-muted">({})</span><br>{}"#,
+                escape(&device.owner_username),
+                code(&device.owner_id),
+                current::enabled(device.owner_active, locale),
+            );
             vec![
                 identity_link(
                     &href,
@@ -46,6 +53,7 @@ pub(super) fn devices(
                     device.device_type.as_deref(),
                     &device.id,
                 ),
+                owner_cell,
                 current::badge(device, locale),
                 current::valid_count(device),
                 vlan(device.vlan),
@@ -144,7 +152,7 @@ fn provisioning_panel(users: &[ConsoleUser], context: &Context<'_>) -> String {
         "No owners are registered.",
     );
     let inner = format!(
-        r#"<details><summary>{summary}</summary><div class="rx-stack">
+        r#"<details id="provision" open><summary>{summary}</summary><div class="rx-stack">
         <p class="rx-muted">{note}</p>
         <div class="rx-device-grid">{user_form}{device_form}</div>
         {owner_rows}</div></details>"#,
@@ -200,7 +208,12 @@ fn device_details(
         ("Device ID", code(&device.id)),
         (
             "Owner account",
-            current::enabled(device.owner_active, locale),
+            format!(
+                r#"{} <span class="rx-muted">({})</span> {}"#,
+                escape(&device.owner_username),
+                code(&device.owner_id),
+                current::enabled(device.owner_active, locale),
+            ),
         ),
         ("Open bindings", device.open_bindings.to_string()),
     ];
@@ -263,19 +276,36 @@ fn device_details(
     .map(|(page, label)| {
         link(
             &context.drill_to(Page::Devices, page, ("device", &device.id)),
-            locale.text(match locale {
-                Locale::En => label,
-                Locale::Zh => page.label(),
-            }),
+            locale.text(label),
             "rx-button",
         )
     })
     .collect::<String>();
+    let primary_action = if context.allows(OperatorCapability::IssueInvitation)
+        && context.configured_enrollment
+    {
+        use radix_store::ConsoleReadiness;
+        match device.readiness {
+            ConsoleReadiness::NoCertificate => format!(
+                r#"<div class="rx-actions"><a class="rx-button rx-primary" href="{}">{}</a></div>"#,
+                escape(&context.drill_to(Page::Devices, Page::Credentials, ("device", &device.id))),
+                locale.text("Issue enrollment certificate"),
+            ),
+            ConsoleReadiness::Expired => format!(
+                r#"<div class="rx-actions"><a class="rx-button rx-primary" href="{}">{}</a></div>"#,
+                escape(&context.drill_to(Page::Devices, Page::Credentials, ("device", &device.id))),
+                locale.text("Start recovery re-enrollment"),
+            ),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
     format!(
         r#"<nav class="rx-panel rx-device-tabs" aria-label="{}">
             <span class="rx-button" aria-current="page">{}</span>{related}
         </nav>
-        {current}<div class="rx-device-sections rx-stack"><div class="rx-device-grid">{identity}{policy}</div>{records}</div>"#,
+        {current}{primary_action}<div class="rx-device-sections rx-stack"><div class="rx-device-grid">{identity}{policy}</div>{records}</div>"#,
         locale.text("Device details"),
         locale.text("Device overview"),
     )

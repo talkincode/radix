@@ -100,6 +100,8 @@ fn device(row: &Row<'_>) -> rusqlite::Result<ConsoleDevice> {
     Ok(ConsoleDevice {
         id: row.get("id")?,
         active: row.get("active")?,
+        owner_id: row.get("owner_id")?,
+        owner_username: row.get("owner_username")?,
         owner_active: row.get("owner_active")?,
         vlan: row.get("vlan_id")?,
         policy_version: row.get("policy_version")?,
@@ -155,7 +157,7 @@ pub(super) fn devices(
         &format!(
             "WITH {CLOCK}, {CERTIFICATES},
              inventory AS (
-                SELECT d.id,d.status='active' AS active,u.status='active' AS owner_active,
+                SELECT d.id,d.status='active' AS active,u.id AS owner_id,u.username AS owner_username,u.status='active' AS owner_active,
                        p.vlan_id,p.policy_version,profile.display_name,profile.device_type,
                        coalesce(profile.profile_version,0) AS profile_version,
                        count(c.cert_rowid) AS total,
@@ -174,6 +176,8 @@ pub(super) fn devices(
                 LEFT JOIN records c ON c.device_id=d.id
                 WHERE (?1 IS NULL OR d.id=?1)
                   AND (?2 IS NULL OR instr(lower(d.id),lower(?2))>0
+                       OR instr(lower(u.username),lower(?2))>0
+                       OR instr(lower(u.id),lower(?2))>0
                        OR instr(lower(profile.display_name),lower(?2))>0
                        OR instr(lower(profile.device_type),lower(?2))>0)
                 GROUP BY d.id
