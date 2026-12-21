@@ -370,6 +370,21 @@ def test_login_recovery(fixture, db, ip, stale, old_csrf):
     assert headers["Location"] == "/console/" and missing.cookie != cookie
     console.login_state(missing, signed_in=True)
     check_recovery(missing, "authenticated")
+
+    # Nine pending pages share one client IP. Rechecking the first protects
+    # it from eviction, leaving the second as the oldest unused form.
+    oldest = Client(fixture, ip)
+    _, page = oldest.request("/console/login")
+    unused = dict(form, csrf=console.field(page, "csrf"))
+    for _ in range(6):
+        Client(fixture, ip).request("/console/login")
+    assert console.login_state(stale)["csrf"] == refreshed["csrf"]
+    Client(fixture, ip).request("/console/login")
+    headers, _ = oldest.request("/console/login", form=unused, expect=303)
+    assert headers["Location"] == "/console/login"
+    headers, _ = stale.request("/console/login", form=dict(form, csrf=refreshed["csrf"]), expect=303)
+    assert headers["Location"] == "/console/"
+    console.login_state(stale, signed_in=True)
     console.login_state(missing, signed_in=True)
     _, home = missing.request("/console/")
     missing.request("/console/logout", form={"csrf": console.field(home, "csrf")}, expect=303)
