@@ -398,6 +398,14 @@ target/debug/radix-server checkpoint --database data/radix.db --output backup/la
 # Verify against the externally retained freshness checkpoint before restoring to an empty path.
 target/debug/radix-server restore-check --backup backup/radix-snapshot.db \
   --checkpoint backup/latest.checkpoint.json --restore-to recovered/radix.db < data/admin.token
+
+# Record independent post-revocation observations without conflating protocol replies and traffic loss.
+target/debug/radix-server record-observation --database data/radix.db \
+  --device lab-a --cert cert-id --kind disconnect_reply --outcome ack \
+  --transport udp --source lab-nas-v4 < data/admin.token
+target/debug/radix-server record-observation --database data/radix.db \
+  --device lab-a --cert cert-id --kind endpoint_ipv4_probe --outcome blocked \
+  --source probe-v4 < data/admin.token
 ```
 
 ## Optional read-only MCP access

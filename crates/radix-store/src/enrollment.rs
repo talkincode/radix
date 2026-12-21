@@ -392,6 +392,7 @@ mod tests {
         crate::migrate_v9(&mut db)?;
         crate::migrate_v10(&mut db)?;
         crate::migrate_v11(&mut db)?;
+        crate::migrate_v12(&mut db)?;
         let store = Store(db);
         store.0.execute_batch(
             "INSERT INTO users VALUES ('u','user','active');

@@ -34,6 +34,7 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("user_disabled", "Owner deactivated"),
     ("device_created", "Device provisioned"),
     ("retention_pruned", "Storage retention pruned"),
+    ("enforcement_observed", "Enforcement observation recorded"),
 ];
 
 fn ip_search_form(address: &str, context: &Context<'_>) -> String {

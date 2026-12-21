@@ -1397,7 +1397,10 @@ impl Console {
                     }
                     PageView::paged(
                         db.console_enforcement_page(identity.auth(), device, window)?,
-                        |evidence| PageData::Enforcement { evidence, choices },
+                        |evidence| PageData::Enforcement {
+                            evidence: Box::new(evidence),
+                            choices,
+                        },
                     )
                 }
                 Page::Diagnostics => {

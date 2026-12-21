@@ -331,26 +331,69 @@ pub(super) fn enforcement(
         "Revocation durably denies new authentication for the exact device.",
         &format!("<div class=\"rx-stack\">{lookup}{summary}{review}</div>"),
     );
+    let observation_row =
+        |label: &str, missing: &str, obs: Option<&radix_store::ObservationRecord>| {
+            let (badge, source) = match obs {
+                Some(record) => {
+                    use radix_store::ObservationOutcome;
+                    let (text, tone) = match record.outcome {
+                        ObservationOutcome::Ack => ("Ack", Tone::Info),
+                        ObservationOutcome::Nak => ("Nak", Tone::Warn),
+                        ObservationOutcome::Timeout => ("Timeout", Tone::Warn),
+                        ObservationOutcome::Unavailable => ("Unavailable", Tone::Warn),
+                        ObservationOutcome::Removed => ("Removed", Tone::Good),
+                        ObservationOutcome::StillPresent => ("Still present", Tone::Bad),
+                        ObservationOutcome::Blocked => ("Blocked", Tone::Good),
+                        ObservationOutcome::Reachable => ("Reachable", Tone::Bad),
+                        ObservationOutcome::Unknown => ("Unknown", Tone::Neutral),
+                    };
+                    let src = match &record.transport {
+                        Some(transport) => format!(
+                            "{} ({}) · {}",
+                            escape(&record.source),
+                            escape(transport),
+                            record_time(record.observed_at, locale)
+                        ),
+                        None => format!(
+                            "{} · {}",
+                            escape(&record.source),
+                            record_time(record.observed_at, locale)
+                        ),
+                    };
+                    (locale.badge(text, tone), src)
+                }
+                None => (
+                    locale.badge("Unknown", Tone::Neutral),
+                    locale.text(missing).to_owned(),
+                ),
+            };
+            vec![locale.text(label).to_owned(), badge, source]
+        };
     let live_status = table(
         locale,
         &["Evidence", "Status", "Source"],
         [
-            ("Disconnect reply", "No verified reply in this console"),
-            (
+            observation_row(
+                "Disconnect reply",
+                "No verified reply in this console",
+                evidence.summary.disconnect_reply.as_ref(),
+            ),
+            observation_row(
                 "NAS session removal",
                 "Requires independent NAS observation",
+                evidence.summary.nas_session_removal.as_ref(),
             ),
-            ("IPv4 endpoint traffic", "Requires independent IPv4 probes"),
-            ("IPv6 endpoint traffic", "Requires independent IPv6 probes"),
-        ]
-        .into_iter()
-        .map(|(label, detail)| {
-            vec![
-                locale.text(label).to_owned(),
-                locale.badge("Unknown", Tone::Neutral),
-                locale.text(detail).to_owned(),
-            ]
-        }),
+            observation_row(
+                "IPv4 endpoint traffic",
+                "Requires independent IPv4 probes",
+                evidence.summary.endpoint_ipv4_probe.as_ref(),
+            ),
+            observation_row(
+                "IPv6 endpoint traffic",
+                "Requires independent IPv6 probes",
+                evidence.summary.endpoint_ipv6_probe.as_ref(),
+            ),
+        ],
         "",
     );
     let live = panel(

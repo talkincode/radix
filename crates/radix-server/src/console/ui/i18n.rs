@@ -773,6 +773,14 @@ pub(super) fn chinese(message: &str) -> &str {
         "Owner deactivated" => "已停用所有者",
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
+        "Enforcement observation recorded" => "已记录执行观测证据",
+        "Ack" => "已确认 (ACK)",
+        "Nak" => "已拒绝 (NAK)",
+        "Timeout" => "超时",
+        "Removed" => "已移除",
+        "Still present" => "仍在线",
+        "Blocked" => "已阻断",
+        "Reachable" => "仍可达",
         other => other,
     }
 }

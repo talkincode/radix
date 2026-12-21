@@ -32,6 +32,10 @@ mod accounting;
 pub use accounting::Accounting;
 mod enforcement;
 pub use enforcement::SessionClaim;
+mod enforcement_obs;
+pub use enforcement_obs::{
+    EnforcementSummary, ObservationInput, ObservationKind, ObservationOutcome, ObservationRecord,
+};
 mod revocation;
 pub use revocation::{Revocation, RevocationReason, RevokeError};
 mod eap;
@@ -57,7 +61,8 @@ const MIGRATION_009: &str = include_str!("../migrations/009_browser_operators.sq
 const MIGRATION_010: &str = include_str!("../migrations/010_operator_access.sql");
 const MIGRATION_011: &str = include_str!("../migrations/011_device_profiles.sql");
 const MIGRATION_012: &str = include_str!("../migrations/012_recovery_reenrollment.sql");
-const SCHEMA_VERSION: i64 = 12;
+const MIGRATION_013: &str = include_str!("../migrations/013_enforcement_observations.sql");
+const SCHEMA_VERSION: i64 = 13;
 
 pub struct Store(Connection);
 
@@ -215,6 +220,10 @@ fn migrate_v11(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_012)
 }
 
+fn migrate_v12(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_013)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -297,6 +306,9 @@ impl Store {
             if current_schema <= 11 {
                 tx.execute_batch(MIGRATION_012)?;
             }
+            if current_schema <= 12 {
+                tx.execute_batch(MIGRATION_013)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -361,6 +373,9 @@ impl Store {
         if version < 12 {
             migrate_v11(&mut db)?;
         }
+        if version < 13 {
+            migrate_v12(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -387,6 +402,9 @@ impl Store {
             "SELECT id,operator_id,label,material,created_at FROM operator_passkeys LIMIT 0",
         )?;
         db.prepare("SELECT device_id,display_name,device_type,profile_version FROM device_profiles LIMIT 0")?;
+        db.prepare(
+            "SELECT id,cert_id,device_id,nas_id,grant_id,kind,outcome,transport,source,detail,actor,observed_at,recorded_at FROM enforcement_observations LIMIT 0",
+        )?;
         Ok(Self(db))
     }
 
