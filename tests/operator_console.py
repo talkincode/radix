@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from html import unescape
+import hashlib
 import http.client
 import json
 import os
@@ -1003,7 +1004,7 @@ def test_console_provisioning_and_recovery(fixture, ip):
         admin = Client(fixture, ip)
         admin.login(OWNER, OWNER_RECOVERED)
         viewer = Client(fixture, ip)
-        viewer.login(VIEWER, VIEWER_RESET)
+        viewer.login(VIEWER, VIEWER_CHANGED)
 
         # Viewer cannot create owners, toggle status or provision devices.
         viewer.post("/console/devices/users/create", user_id="eve", username="Eve", expect=403)
