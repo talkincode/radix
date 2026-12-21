@@ -14,7 +14,7 @@ use crate::{
     config::{Config, hex32},
     https, tls,
 };
-use http::{Endpoint, Fields, PasskeyRoute};
+use http::{Endpoint, Fields, InventoryRoute, PasskeyRoute};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
     AuditError, ConsoleAccessFilter, ConsoleAuditTimeRange, ConsoleError, ConsolePage,
@@ -269,6 +269,22 @@ enum Action {
         digest: [u8; 32],
         ttl_secs: u32,
         renewal: bool,
+        recovery: bool,
+    },
+    CreateUser {
+        user_id: String,
+        username: String,
+    },
+    UserStatus {
+        user_id: String,
+        active: bool,
+    },
+    CreateDevice {
+        device_id: String,
+        user_id: String,
+        vlan: u16,
+        name: String,
+        kind: String,
     },
     Revoke {
         device: String,
@@ -279,7 +295,10 @@ enum Action {
 impl Action {
     fn page(&self) -> Page {
         match self {
-            Self::DeviceProfile { .. } => Page::Devices,
+            Self::DeviceProfile { .. }
+            | Self::CreateUser { .. }
+            | Self::UserStatus { .. }
+            | Self::CreateDevice { .. } => Page::Devices,
             Self::Policy { .. } => Page::Policies,
             Self::Invite { .. } => Page::Credentials,
             Self::Revoke { .. } => Page::Enforcement,
@@ -289,6 +308,9 @@ impl Action {
 
 enum Applied {
     DeviceProfile(String),
+    UserCreated,
+    UserStatus(bool),
+    DeviceCreated(String),
     Policy(String, bool),
     Invite {
         device: String,
@@ -375,26 +397,57 @@ impl Job {
                 digest,
                 ttl_secs,
                 renewal,
+                recovery,
             } => {
                 let records = db.console_devices(identity.auth(), None, Some(device), 1)?;
                 let record = records.first().ok_or(Error::Conflict)?;
-                if (record.credential_count > 0) != *renewal {
-                    return Err(Error::Conflict);
-                }
-                if !can_invite(record) {
+                if *recovery {
+                    if !can_invite_recovery(record) {
+                        return Err(Error::RenewalUnavailable);
+                    }
+                } else if (record.credential_count > 0) != *renewal || !can_invite(record) {
                     return Err(Error::RenewalUnavailable);
                 }
                 let invitation = secret().ok_or(Error::Storage)?;
-                db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
-                    .map_err(|error| match error {
-                        EnrollmentError::Forbidden => Error::Conflict,
-                        EnrollmentError::Storage => Error::Storage,
-                    })?;
+                let result = if *recovery {
+                    db.invite_recovery_as(identity.auth(), device, digest, &invitation, *ttl_secs)
+                } else {
+                    db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
+                };
+                result.map_err(|error| match error {
+                    EnrollmentError::Forbidden => Error::Conflict,
+                    EnrollmentError::Storage => Error::Storage,
+                })?;
                 Ok(Applied::Invite {
                     device: device.clone(),
                     token: invitation,
                     ttl_secs: *ttl_secs,
                 })
+            }
+            Action::CreateUser { user_id, username } => {
+                db.create_user_as(identity.auth(), user_id, username)?;
+                Ok(Applied::UserCreated)
+            }
+            Action::UserStatus { user_id, active } => {
+                db.set_user_status_as(identity.auth(), user_id, *active)?;
+                Ok(Applied::UserStatus(*active))
+            }
+            Action::CreateDevice {
+                device_id,
+                user_id,
+                vlan,
+                name,
+                kind,
+            } => {
+                db.create_device_as(
+                    identity.auth(),
+                    device_id,
+                    user_id,
+                    *vlan,
+                    Some(name.as_str()),
+                    Some(kind.as_str()),
+                )?;
+                Ok(Applied::DeviceCreated(device_id.clone()))
             }
             Action::Revoke { device, reason } => {
                 let revoked = db
@@ -859,27 +912,31 @@ impl Console {
                     ),
                 ))
             }
-            Endpoint::Apply(_) | Endpoint::DeviceProfile => {
+            Endpoint::Apply(_) | Endpoint::DeviceProfile | Endpoint::Inventory(_) => {
                 let page = match request.endpoint {
                     Endpoint::Apply(page) => page,
                     _ => Page::Devices,
                 };
                 page.require_change(identity.access)?;
                 let back = BackTarget::change_source(page, &form)?;
-                let action = if page == Page::Devices {
-                    device_profile_action(&form)?
-                } else {
-                    if !form.only(&["csrf", "confirmation", "back"]) {
-                        return Err(Error::Invalid);
+                let action = match request.endpoint {
+                    Endpoint::DeviceProfile => device_profile_action(&form)?,
+                    Endpoint::Inventory(route) => inventory_action(route, &form)?,
+                    Endpoint::Apply(_) => {
+                        if !form.only(&["csrf", "confirmation", "back"]) {
+                            return Err(Error::Invalid);
+                        }
+                        let confirmation = form
+                            .get("confirmation")
+                            .and_then(|value| hex32(value.as_bytes()))
+                            .ok_or(Error::Invalid)?;
+                        let Some(action) = self.sessions().consume(&proof, page, &confirmation)
+                        else {
+                            return Ok(Error::Conflict.response_to(preferences, back.as_ref()));
+                        };
+                        action
                     }
-                    let confirmation = form
-                        .get("confirmation")
-                        .and_then(|value| hex32(value.as_bytes()))
-                        .ok_or(Error::Invalid)?;
-                    let Some(action) = self.sessions().consume(&proof, page, &confirmation) else {
-                        return Ok(Error::Conflict.response_to(preferences, back.as_ref()));
-                    };
-                    action
+                    _ => return Err(Error::Invalid),
                 };
                 let (reply, result) = oneshot::channel();
                 if resources
@@ -908,6 +965,32 @@ impl Console {
                         device,
                         "Device name and type saved.",
                         back,
+                    )),
+                    Ok(Applied::UserCreated) => {
+                        self.sessions().set_notice(
+                            &proof,
+                            Page::Devices,
+                            String::new(),
+                            "Owner created.",
+                        );
+                        Ok(Response::redirect(Page::Devices.path().to_owned()))
+                    }
+                    Ok(Applied::UserStatus(active)) => {
+                        let message = if active {
+                            "Owner enabled."
+                        } else {
+                            "Owner disabled."
+                        };
+                        self.sessions()
+                            .set_notice(&proof, Page::Devices, String::new(), message);
+                        Ok(Response::redirect(Page::Devices.path().to_owned()))
+                    }
+                    Ok(Applied::DeviceCreated(device)) => Ok(self.redirect_after_change(
+                        &proof,
+                        Page::Devices,
+                        device,
+                        "Device provisioned.",
+                        None,
                     )),
                     Ok(Applied::Policy(device, rollback)) => {
                         let message = if rollback {
@@ -1197,8 +1280,23 @@ impl Console {
                     } else {
                         None
                     };
+                    let users =
+                        if selected.is_none() && identity.access.level() == OperatorLevel::Admin {
+                            db.console_users_page(
+                                identity.auth(),
+                                None,
+                                ConsolePage {
+                                    limit: 100,
+                                    offset: 0,
+                                },
+                            )?
+                            .data
+                        } else {
+                            Vec::new()
+                        };
                     PageView::paged(rows, |rows| PageData::Devices {
                         rows,
+                        users,
                         selected,
                         access,
                         latest_session,
@@ -1387,9 +1485,21 @@ impl Console {
             match page {
                 Page::Policies => review_policy(db, identity.auth(), device, &form),
                 Page::Credentials => {
-                    if !form.only(&["csrf", "device", "csr_sha256", "ttl_secs", "back"]) {
+                    if !form.only(&[
+                        "csrf",
+                        "device",
+                        "csr_sha256",
+                        "ttl_secs",
+                        "allow_expired",
+                        "back",
+                    ]) {
                         return Err(Error::Invalid);
                     }
+                    let allow_expired = match form.get("allow_expired") {
+                        None => false,
+                        Some("on") => true,
+                        Some(_) => return Err(Error::Invalid),
+                    };
                     let digest = form
                         .get("csr_sha256")
                         .and_then(|digest| hex32(digest.trim().as_bytes()))
@@ -1404,15 +1514,22 @@ impl Console {
                         .console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
-                    if !can_invite(&record) {
+                    let (renewal, recovery) = if can_invite(&record) {
+                        if allow_expired {
+                            return Err(Error::RenewalUnavailable);
+                        }
+                        (record.credential_count > 0, false)
+                    } else if allow_expired && can_invite_recovery(&record) {
+                        (false, true)
+                    } else {
                         return Err(Error::RenewalUnavailable);
-                    }
-                    let renewal = record.credential_count > 0;
+                    };
                     let review = Review::Invitation {
                         device: record,
                         csr_sha256: hex(&digest).to_string(),
                         ttl_secs: ttl_secs.into(),
                         renewal,
+                        recovery,
                     };
                     Ok((
                         Action::Invite {
@@ -1420,6 +1537,7 @@ impl Console {
                             digest,
                             ttl_secs,
                             renewal,
+                            recovery,
                         },
                         review,
                     ))
@@ -1461,6 +1579,22 @@ fn can_invite(device: &radix_store::ConsoleDevice) -> bool {
             || device
                 .usable_until
                 .is_some_and(|expiry| expiry > device.checked_at))
+}
+
+fn can_invite_recovery(device: &radix_store::ConsoleDevice) -> bool {
+    device.active
+        && device.owner_active
+        && device.policy_version.is_some()
+        && device.credential_count > 0
+        && device.usable_credentials == 0
+        && device.pending_credentials == 0
+        && device.unpinned_credentials == 0
+        && device.revoked_credentials == 0
+        && device.expired_credentials > 0
+}
+
+pub(super) fn can_prepare_invitation(device: &radix_store::ConsoleDevice) -> bool {
+    can_invite(device) || can_invite_recovery(device)
 }
 
 fn review_policy(
@@ -1541,6 +1675,75 @@ fn device_profile_action(form: &Fields) -> Result<Action> {
         name: form.get("name").ok_or(Error::Invalid)?.to_owned(),
         kind: form.get("kind").ok_or(Error::Invalid)?.to_owned(),
     })
+}
+
+fn inventory_action(route: InventoryRoute, form: &Fields) -> Result<Action> {
+    match route {
+        InventoryRoute::CreateUser => {
+            if !form.only(&["csrf", "user_id", "username"]) {
+                return Err(Error::Invalid);
+            }
+            let user_id = form
+                .get("user_id")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let username = form
+                .get("username")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            Ok(Action::CreateUser { user_id, username })
+        }
+        InventoryRoute::UserStatus => {
+            if !form.only(&["csrf", "user_id", "status"]) {
+                return Err(Error::Invalid);
+            }
+            let user_id = form
+                .get("user_id")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let active = match form.get("status") {
+                Some("active") => true,
+                Some("disabled") => false,
+                _ => return Err(Error::Invalid),
+            };
+            Ok(Action::UserStatus { user_id, active })
+        }
+        InventoryRoute::CreateDevice => {
+            if !form.only(&["csrf", "device", "user_id", "vlan", "name", "kind"]) {
+                return Err(Error::Invalid);
+            }
+            let device_id = form
+                .get("device")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let user_id = form
+                .get("user_id")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let vlan = form
+                .get("vlan")
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|vlan| (1..=4094).contains(vlan))
+                .ok_or(Error::Invalid)?;
+            Ok(Action::CreateDevice {
+                device_id,
+                user_id,
+                vlan,
+                name: form.get("name").unwrap_or("").to_owned(),
+                kind: form.get("kind").unwrap_or("").to_owned(),
+            })
+        }
+    }
 }
 
 struct BackTarget {
@@ -1967,5 +2170,52 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn expired_recovery_and_inventory_forms_enforce_boundaries() {
+        let mut device = radix_store::ConsoleDevice {
+            id: "dev-1".to_owned(),
+            display_name: None,
+            device_type: None,
+            profile_version: 0,
+            active: true,
+            owner_active: true,
+            vlan: Some(10),
+            policy_version: Some(1),
+            credential_count: 1,
+            revoked_credentials: 0,
+            expired_credentials: 1,
+            pending_credentials: 0,
+            unpinned_credentials: 0,
+            usable_credentials: 0,
+            last_expired_at: Some(100),
+            next_valid_at: None,
+            usable_until: None,
+            readiness: radix_store::ConsoleReadiness::Expired,
+            checked_at: 200,
+            disabled_reason: None,
+            disabled_at: None,
+            open_bindings: 0,
+        };
+        assert!(!can_invite(&device));
+        assert!(can_invite_recovery(&device));
+        assert!(can_prepare_invitation(&device));
+
+        // A revoked certificate prevents recovery re-enrollment even if another expired.
+        device.revoked_credentials = 1;
+        assert!(!can_invite_recovery(&device));
+        assert!(!can_prepare_invitation(&device));
+
+        let create_user = Fields::decode(b"user_id=u1&username=Alice").unwrap();
+        assert!(matches!(
+            inventory_action(InventoryRoute::CreateUser, &create_user),
+            Ok(Action::CreateUser { user_id, username }) if user_id == "u1" && username == "Alice"
+        ));
+        let bad_vlan = Fields::decode(b"device=d1&user_id=u1&vlan=0").unwrap();
+        assert!(matches!(
+            inventory_action(InventoryRoute::CreateDevice, &bad_vlan),
+            Err(Error::Invalid)
+        ));
     }
 }

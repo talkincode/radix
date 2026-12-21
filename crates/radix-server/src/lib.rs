@@ -7,6 +7,7 @@ mod eap;
 mod fragments;
 mod https;
 mod issuer;
+mod local_admin;
 mod management;
 mod operations;
 mod operator_admin;
@@ -61,6 +62,18 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     {
         return operator_admin::run(command == "operator-recover", &args.collect::<Vec<_>>());
     }
+    if let Some(
+        command @ ("local-operator-bootstrap"
+        | "local-operator-create"
+        | "local-operator-rotate"
+        | "local-operator-status"
+        | "provision-user"
+        | "user-status"
+        | "provision-device"),
+    ) = flag.as_deref().and_then(|value| value.to_str())
+    {
+        return local_admin::run(command, &args.collect::<Vec<_>>());
+    }
     if let Some(command @ ("tls-review" | "tls-approve")) = flag.as_deref().and_then(|v| v.to_str())
     {
         return admin::tls::run(command == "tls-approve", &args.collect::<Vec<_>>());
@@ -96,6 +109,16 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
                 "       {name} {}\n       {name} {}\nBrowser operator commands read a password from redirected stdin.",
                 operator_admin::BOOTSTRAP,
                 operator_admin::RECOVER
+            );
+            println!(
+                "       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nLocal provisioning commands read an administrator token from redirected stdin where required and redirect newly generated tokens to a private file.",
+                local_admin::BOOTSTRAP_LOCAL,
+                local_admin::CREATE_LOCAL,
+                local_admin::ROTATE_LOCAL,
+                local_admin::STATUS_LOCAL,
+                local_admin::PROVISION_USER,
+                local_admin::USER_STATUS,
+                local_admin::PROVISION_DEVICE
             );
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {

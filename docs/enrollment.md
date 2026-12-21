@@ -4,24 +4,15 @@
 
 ## Provision a test device
 
-Back up the database. Start the service once to migrate it, then stop it before direct provisioning. [Create a local operator](m3.md#provision-a-lab-operator). For an empty lab, use this one-time example to create an owner, a device and a VLAN policy without a credential. It aborts on duplicate IDs.
+Back up the database. Start the service once to initialize or upgrade it to schema v12. [Provision a local administrator](m3.md#provision-a-lab-operator) and run the host provisioning commands to create an owner and a device with its initial VLAN policy without manual SQL edits.
 
 ```sh
-python3 - <<'PY'
-from contextlib import closing
-from pathlib import Path
-import sqlite3
-
-path = Path("radix.db").resolve(strict=True)
-with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
-    db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("PRAGMA user_version").fetchone() != (11,):
-        raise SystemExit("Expected schema v11")
-    db.execute("INSERT INTO users VALUES ('lab-owner','lab-owner','active')")
-    db.execute("INSERT INTO devices VALUES ('lab-a','lab-owner','active')")
-    db.execute("INSERT INTO device_policies VALUES ('lab-a',10,1)")
-PY
+umask 077
+target/debug/radix-server provision-user --database radix.db --id lab-owner --username lab-owner < data/operator.token
+target/debug/radix-server provision-device --database radix.db --id lab-a --user lab-owner --vlan 10 < data/operator.token
 ```
+
+Alternatively, an enabled browser `admin` can create owners, toggle owner status and provision devices directly in the Console **Devices** page.
 
 Use a dedicated disposable issuing CA and a separate HTTPS server key. Restrict the configuration, private keys, tokens, database, WAL and backups to trusted accounts. Direct access to the database or signing key is privileged. Never load an offline root key into the service. The lab uses an online PEM key, without hardware-backed storage. Clients must trust the server certificate independently and verify its name.
 
@@ -29,7 +20,7 @@ Use a dedicated disposable issuing CA and a separate HTTPS server key. Restrict 
 
 1. On the endpoint, generate a fresh P-256 key and DER PKCS#10 request as shown in [deployment](deployment.md#enroll-and-renew-a-device). The private key stays on that device.
 2. Verify the owner, device and SHA-256 digest of the exact DER request through a trusted channel. Neither the subject nor the source address establishes ownership. Never approve a digest from an unverified request.
-3. Use [`invite-device`](../crates/radix-server/src/admin.rs) with an enabled local administrator token on redirected stdin. Redirect stdout to a private file. Success returns 64 lowercase hexadecimal digits and LF. Deliver this invitation only to the intended endpoint. It expires in 1–3600 seconds. A device with any prior certificate requires renewal.
+3. Use [`invite-device`](../crates/radix-server/src/admin.rs) with an enabled local administrator token on redirected stdin. Redirect stdout to a private file. Success returns 64 lowercase hexadecimal digits and LF. Deliver this invitation only to the intended endpoint. It expires in 1–3600 seconds. A device with any prior certificate normally requires mTLS renewal. When every prior certificate for an active, unrevoked device has strictly expired, an administrator can explicitly authorize recovery re-enrollment with `--allow-expired` (or in the Console **Credentials** page) and redeem it once over `/v1/enroll`.
 4. Redeem the invitation over HTTPS. Verify the returned leaf against the intended issuing CA and check that it matches the endpoint key before installing it. Exercise EAP-TLS before retiring any old trust.
 
 The [signer](../crates/radix-server/src/issuer.rs) accepts ECDSA P-256 with SHA-256. It verifies the CSR signature and uses only the public key. The profile sets `CN=Radix Device`, `CA:FALSE`, digital signature and client authentication. Validity ends after 30 days or when the issuing CA expires, whichever comes first. The CA must be current, have critical CA basic constraints and permit certificate signing. Its PEM key must match. Separate each service's private keys.

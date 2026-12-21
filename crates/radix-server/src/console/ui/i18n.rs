@@ -739,6 +739,39 @@ pub(super) fn chinese(message: &str) -> &str {
         "Expiry" => "到期时间",
         "Accounting report" => "会话上报",
         "Latest contact" => "最近通信",
+        "Recovery re-enrollment" => "过期恢复重签",
+        "Allow recovery re-enrollment when all prior certificates have expired" => {
+            "当设备旧证书已全部过期且未撤销时，允许恢复重签"
+        }
+        "Review recovery invitation" => "确认恢复重签邀请",
+        "All prior certificates for this unrevoked device have expired. Only the exact reviewed signing request can redeem this recovery invitation." => {
+            "该设备未撤销且全部旧证书已过期。仅经过核验的原始签名请求可兑换此恢复邀请。"
+        }
+        "Inventory provisioning" => "所有者与设备开通",
+        "Provision owners and devices" => "开通所有者与终端设备",
+        "Disabling an owner blocks future access without clearing existing revocations." => {
+            "停用所有者将阻断其名下设备后续接入，同时保留已有撤销记录。"
+        }
+        "Owner ID" => "所有者编号",
+        "Owner name" => "所有者名称",
+        "Create owner" => "创建所有者",
+        "Create an active owner before adding a device." => "请先创建有效所有者后再开通设备。",
+        "Owner" => "所有者",
+        "Initial VLAN" => "初始 VLAN",
+        "Provision device" => "开通设备",
+        "No owners are registered." => "暂无已登记的所有者。",
+        "Owner created." => "已创建所有者。",
+        "Owner enabled." => "已启用所有者。",
+        "Owner disabled." => "已停用所有者。",
+        "Device provisioned." => "已开通设备。",
+        "Local operator bootstrapped" => "已初始化本地操作员",
+        "Local operator created" => "已创建本地操作员",
+        "Local operator rotated" => "已轮换本地操作员令牌",
+        "Local operator updated" => "已更新本地操作员状态",
+        "Owner created" => "已创建所有者",
+        "Owner enabled" => "已启用所有者",
+        "Owner deactivated" => "已停用所有者",
+        "Device provisioned" => "已开通设备",
         other => other,
     }
 }

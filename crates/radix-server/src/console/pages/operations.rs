@@ -25,6 +25,14 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("operator_passkey_added", "Operator passkey added"),
     ("operator_passkey_removed", "Operator passkey removed"),
     ("operator_signed_in", "Operator signed in"),
+    ("local_operator_bootstrapped", "Local operator bootstrapped"),
+    ("local_operator_created", "Local operator created"),
+    ("local_operator_rotated", "Local operator rotated"),
+    ("local_operator_status", "Local operator updated"),
+    ("user_created", "Owner created"),
+    ("user_enabled", "Owner enabled"),
+    ("user_disabled", "Owner deactivated"),
+    ("device_created", "Device provisioned"),
 ];
 
 fn ip_search_form(address: &str, context: &Context<'_>) -> String {

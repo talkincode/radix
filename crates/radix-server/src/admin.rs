@@ -14,8 +14,7 @@ use zeroize::Zeroizing;
 
 pub const MCP: &str = "mcp-stdio --database PATH --token-file PATH";
 pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N";
-pub const INVITE: &str =
-    "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS";
+pub const INVITE: &str = "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS [--allow-expired]";
 pub const REVOKE: &str =
     "revoke-device --database PATH --device ID --reason lost|compromised|retired";
 
@@ -33,15 +32,30 @@ fn read_token(input: impl Read) -> Option<Zeroizing<[u8; 32]>> {
 
 enum Operation {
     Revoke(RevocationReason),
-    Invite { csr_hash: [u8; 32], ttl: u32 },
+    Invite {
+        csr_hash: [u8; 32],
+        ttl: u32,
+        allow_expired: bool,
+    },
 }
 
-fn operator_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
+pub(crate) fn operator_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         return Err("provide the operator token through redirected standard input");
     }
     read_token(stdin.lock()).ok_or("invalid operator token format")
+}
+
+pub(crate) fn write_hex_token(out: &mut impl Write, token: &[u8; 32]) -> Result<(), &'static str> {
+    let mut line = Zeroizing::new(Vec::with_capacity(65));
+    for byte in token.iter() {
+        write!(&mut *line, "{byte:02x}").expect("writing to memory");
+    }
+    line.push(b'\n');
+    out.write_all(&line)
+        .and_then(|_| out.flush())
+        .map_err(|_| "committed but token output failed")
 }
 
 #[cfg(unix)]
@@ -137,30 +151,35 @@ pub fn audit(args: &[OsString]) -> ExitCode {
 
 fn execute(database: &Path, device: &str, operation: Operation) -> Result<(), &'static str> {
     let token = operator_token()?;
+    if matches!(operation, Operation::Invite { .. }) && io::stdout().is_terminal() {
+        return Err("redirect the invitation to a private file");
+    }
     let mut store = Store::open_existing(database).map_err(|_| "current database unavailable")?;
     let reason = match operation {
-        Operation::Invite { csr_hash, ttl } => {
+        Operation::Invite {
+            csr_hash,
+            ttl,
+            allow_expired,
+        } => {
             let mut out = io::stdout().lock();
-            if out.is_terminal() {
-                return Err("redirect the invitation to a private file");
-            }
             let mut invite = Zeroizing::new([0u8; 32]);
             getrandom::fill(&mut *invite).map_err(|_| "entropy unavailable")?;
-            store
-                .invite(&token, device, &csr_hash, &invite, ttl)
-                .map_err(|error| match error {
-                    EnrollmentError::Forbidden => "permission denied",
-                    EnrollmentError::Storage => "cannot commit invitation",
-                })?;
-            let mut line = Zeroizing::new(Vec::with_capacity(65));
-            for byte in invite.iter() {
-                write!(&mut *line, "{byte:02x}").expect("writing to memory");
-            }
-            line.push(b'\n');
-            return out
-                .write_all(&line)
-                .and_then(|_| out.flush())
-                .map_err(|_| "invitation committed but output failed");
+            let result = if allow_expired {
+                store.invite_recovery_as(
+                    radix_store::OperatorAuth::Token(&token),
+                    device,
+                    &csr_hash,
+                    &invite,
+                    ttl,
+                )
+            } else {
+                store.invite(&token, device, &csr_hash, &invite, ttl)
+            };
+            result.map_err(|error| match error {
+                EnrollmentError::Forbidden => "permission denied",
+                EnrollmentError::Storage => "cannot commit invitation",
+            })?;
+            return write_hex_token(&mut out, &invite);
         }
         Operation::Revoke(reason) => reason,
     };
@@ -208,16 +227,25 @@ pub fn run(invite: bool, args: &[OsString]) -> ExitCode {
                 _ => return usage(),
             })
         }
-        [digest, value, seconds, ttl]
+        [digest, value, seconds, ttl, extra @ ..]
             if invite && digest == "--csr-sha256" && seconds == "--ttl-secs" =>
         {
+            let allow_expired = match extra {
+                [] => false,
+                [flag] if flag == "--allow-expired" => true,
+                _ => return usage(),
+            };
             let Some(csr_hash) = hex32(value.as_encoded_bytes()) else {
                 return usage();
             };
             let Some(ttl @ 1..=3600) = ttl.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 return usage();
             };
-            Operation::Invite { csr_hash, ttl }
+            Operation::Invite {
+                csr_hash,
+                ttl,
+                allow_expired,
+            }
         }
         _ => return usage(),
     };

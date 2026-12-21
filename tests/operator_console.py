@@ -994,7 +994,77 @@ def exercise(fixture):
         test_delegated_access(fixture, db, ip)
         test_record_pagination(fixture, db, ip, trace_ids)
     test_restored_access(fixture)
+    test_console_provisioning_and_recovery(fixture, ip)
     print("Managed console access, delegation, pagination and recovery passed", fixture.ips)
+
+
+def test_console_provisioning_and_recovery(fixture, ip):
+    with fixture.service() as db:
+        admin = Client(fixture, ip)
+        admin.login(OWNER, OWNER_RECOVERED)
+        viewer = Client(fixture, ip)
+        viewer.login(VIEWER, VIEWER_RESET)
+
+        # Viewer cannot create owners, toggle status or provision devices.
+        viewer.post("/console/devices/users/create", user_id="eve", username="Eve", expect=403)
+        viewer.post("/console/devices/create", device="eve-laptop", user_id="eve", vlan=10, expect=403)
+
+        # Admin provisions owner and device via console UI.
+        _, devices_page = admin.request("/console/devices")
+        assert "/console/devices/create" in devices_page
+        _, viewer_devices = viewer.request("/console/devices")
+        assert "/console/devices/create" not in viewer_devices
+
+        admin.post("/console/devices/users/create", user_id="eve", username="Eve")
+        headers, _ = admin.post(
+            "/console/devices/create",
+            device="eve-laptop",
+            user_id="eve",
+            vlan=15,
+            name="Eve laptop",
+            kind="Laptop",
+        )
+        assert headers["Location"] == "/console/devices?device=eve-laptop"
+
+        # Seed an expired, unrevoked certificate for eve-laptop and verify allow_expired flow.
+        ca_id = hashlib.sha256(ssl.PEM_cert_to_DER_cert((fixture.root / "ca.pem").read_text())).hexdigest()
+        exp_der = ssl.PEM_cert_to_DER_cert((fixture.root / "expired.pem").read_text())
+        exp_pin = hashlib.sha256(exp_der).digest()
+        with db:
+            db.execute(
+                "INSERT INTO certificates VALUES ('eve-exp',?,X'04','eve','eve-laptop',946684800,978307200)",
+                (ca_id,),
+            )
+            db.execute("INSERT INTO certificate_fingerprints VALUES ('eve-exp',?)", (exp_pin,))
+
+        digest = hashlib.sha256(b"console-recovery-csr").hexdigest()
+        # Without allow_expired=on, invitation review rejects expired-only device.
+        admin.post(
+            "/console/credentials/review",
+            device="eve-laptop",
+            csr_sha256=digest,
+            ttl_secs=600,
+            expect=409,
+        )
+        _, review = admin.post(
+            "/console/credentials/review",
+            device="eve-laptop",
+            csr_sha256=digest,
+            ttl_secs=600,
+            allow_expired="on",
+            expect=200,
+        )
+        confirmation = console.field(review, "confirmation")
+        _, issued = admin.post("/console/credentials/apply", confirmation=confirmation, expect=200)
+        assert "Invitation issued" in issued
+        _, creds = admin.request("/console/credentials?device=eve-laptop")
+        assert "Recovery re-enrollment" in creds
+
+        # Disabling owner blocks creating another device until re-enabled.
+        admin.post("/console/devices/users/status", user_id="eve", status="disabled")
+        admin.post("/console/devices/create", device="eve-phone", user_id="eve", vlan=15, expect=409)
+        admin.post("/console/devices/users/status", user_id="eve", status="active")
+        admin.post("/console/devices/create", device="eve-phone", user_id="eve", vlan=15)
 
 
 def browser_fixture(fixture):
