@@ -18,14 +18,14 @@ import m3
 
 def install(binary, prefix):
     prefix.mkdir()
-    cli = Path(shutil.copy(binary, prefix / "radix-server"))
+    cli = Path(shutil.copy(binary, prefix / binary.name))
 
     def check(flag):
         return subprocess.check_output([cli, flag], cwd=prefix, text=True, timeout=5).strip()
 
     version = check("--version")
     package = version.split()[1]
-    assert version == f"radix-server {package} (core {package})"
+    assert version == f"{binary.name} {package} (core {package})"
     assert check("--self-check").startswith("offline self-check passed")
     assert list(prefix.iterdir()) == [cli]
     print("Relocated binary passed offline checks:", version)

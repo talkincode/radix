@@ -252,9 +252,8 @@ impl Store {
         }
 
         let tx = self.0.unchecked_transaction()?;
-        if crate::operators::resolve_operator(&tx, auth.into())?.is_none() {
-            return Err(ConsoleError::Forbidden);
-        }
+        operator_with_capability(&tx, auth.into(), OperatorCapability::Audit)?
+            .ok_or(ConsoleError::Forbidden)?;
 
         let fetch = i64::from(cursor.limit) + 1;
         let mut stmt = tx.prepare(
@@ -506,6 +505,69 @@ mod tests {
             ),
             Err(ConsoleError::Forbidden)
         );
+
+        // Managed operator with Diagnostics only (no Audit bit) is denied evidence_snapshot,
+        // while a dedicated Audit-only operator is allowed.
+        use sha2::Digest;
+        store
+            .0
+            .execute(
+                "INSERT INTO local_operators(id,token_hash,role,enabled) VALUES('browser/diag-only',?1,'viewer',1)",
+                params![&sha2::Sha256::digest([0x51u8; 32])[..]],
+            )
+            .unwrap();
+        store
+            .0
+            .execute(
+                "INSERT INTO browser_operators(operator_id,username,password_hash,user_handle,revision,must_change_password,access_level,capabilities)
+                 VALUES('browser/diag-only','diag-only','$argon2id$v=19$m=1,t=1,p=1$dummy',?1,1,0,'viewer',?2)",
+                params![&[0x11u8; 16][..], OperatorCapability::Diagnostics as u8],
+            )
+            .unwrap();
+        store
+            .0
+            .execute(
+                "INSERT INTO local_operators(id,token_hash,role,enabled) VALUES('browser/auditor',?1,'viewer',1)",
+                params![&sha2::Sha256::digest([0x52u8; 32])[..]],
+            )
+            .unwrap();
+        store
+            .0
+            .execute(
+                "INSERT INTO browser_operators(operator_id,username,password_hash,user_handle,revision,must_change_password,access_level,capabilities)
+                 VALUES('browser/auditor','auditor','$argon2id$v=19$m=1,t=1,p=1$dummy',?1,1,0,'viewer',?2)",
+                params![&[0x22u8; 16][..], OperatorCapability::Audit as u8],
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.evidence_snapshot(
+                OperatorAuth::Browser {
+                    id: "browser/diag-only",
+                    revision: 1,
+                },
+                &EvidenceFilter::default(),
+                EvidenceCursor {
+                    after_id: 0,
+                    limit: 10,
+                },
+            ),
+            Err(ConsoleError::Forbidden)
+        );
+        let audit_page = store
+            .evidence_snapshot(
+                OperatorAuth::Browser {
+                    id: "browser/auditor",
+                    revision: 1,
+                },
+                &EvidenceFilter::default(),
+                EvidenceCursor {
+                    after_id: 0,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(audit_page.items.len(), 2);
 
         let _ = std::fs::remove_dir_all(dir);
     }
