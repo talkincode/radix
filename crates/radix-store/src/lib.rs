@@ -38,6 +38,8 @@ mod eap;
 pub use eap::{EapTrace, Identity, PolicySnapshot};
 mod enrollment;
 pub use enrollment::{EnrollmentError, IssuedCertificate};
+mod lifecycle;
+pub use lifecycle::ConsoleUser;
 
 pub const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_network.sql");
@@ -50,7 +52,8 @@ const MIGRATION_008: &str = include_str!("../migrations/008_tls_approvals.sql");
 const MIGRATION_009: &str = include_str!("../migrations/009_browser_operators.sql");
 const MIGRATION_010: &str = include_str!("../migrations/010_operator_access.sql");
 const MIGRATION_011: &str = include_str!("../migrations/011_device_profiles.sql");
-const SCHEMA_VERSION: i64 = 11;
+const MIGRATION_012: &str = include_str!("../migrations/012_recovery_reenrollment.sql");
+const SCHEMA_VERSION: i64 = 12;
 
 pub struct Store(Connection);
 
@@ -204,6 +207,10 @@ fn migrate_v10(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_011)
 }
 
+fn migrate_v11(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_012)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -283,6 +290,9 @@ impl Store {
             if current_schema <= 10 {
                 tx.execute_batch(MIGRATION_011)?;
             }
+            if current_schema <= 11 {
+                tx.execute_batch(MIGRATION_012)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -344,6 +354,9 @@ impl Store {
         if version < 11 {
             migrate_v10(&mut db)?;
         }
+        if version < 12 {
+            migrate_v11(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -361,7 +374,7 @@ impl Store {
         db.prepare("SELECT * FROM eap_enrollments LIMIT 0")?;
         db.prepare("SELECT * FROM accounting_bindings LIMIT 0")?;
         db.prepare("SELECT id,token_hash,role,enabled FROM local_operators LIMIT 0")?;
-        db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
+        db.prepare("SELECT token_hash,csr_hash,device_id,user_id,actor,renewal,recovery,created_at,expires_at FROM enrollment_invitations LIMIT 0")?;
         db.prepare("SELECT token_hash,csr_hash,cert_id,prior_cert_id,der,issued_at FROM certificate_issuances LIMIT 0")?;
         db.prepare("SELECT device_id,policy_version,vlan_id FROM policy_history LIMIT 0")?;
         db.prepare("SELECT version,digest,actor,approved_at,audit_id FROM tls_approvals LIMIT 0")?;

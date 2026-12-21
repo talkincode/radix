@@ -302,7 +302,8 @@ impl Sessions {
             .notice
             .as_ref()
             .is_some_and(|(target_page, target, _)| {
-                *target_page == page && Some(target.as_str()) == device
+                *target_page == page
+                    && ((target.is_empty() && device.is_none()) || Some(target.as_str()) == device)
             })
         {
             session.notice.take().map(|(_, _, message)| message)

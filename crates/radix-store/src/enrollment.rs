@@ -41,6 +41,26 @@ struct Invitation {
     user: String,
     actor: String,
     expires_at: i64,
+    recovery: bool,
+}
+
+fn all_certificates_expired_unrevoked(tx: &Transaction<'_>, device: &str) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM certificates WHERE device_id=?1)
+            AND NOT EXISTS (
+                SELECT 1 FROM certificates c
+                JOIN certificate_revocations r ON r.cert_id=c.id
+                WHERE c.device_id=?1
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM certificates c
+                LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id
+                WHERE c.device_id=?1 AND (f.cert_id IS NULL OR unixepoch()<=c.not_after)
+            )",
+        [device],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 impl Invitation {
@@ -51,13 +71,14 @@ impl Invitation {
         renewal: bool,
     ) -> Result<Self> {
         tx.query_row(
-            "SELECT i.device_id,i.user_id,i.actor,i.expires_at
+            "SELECT i.device_id,i.user_id,i.actor,i.expires_at,i.recovery
              FROM enrollment_invitations i
              JOIN local_operators a ON a.id=i.actor AND a.role='admin' AND a.enabled
              JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
              JOIN users u ON u.id=i.user_id AND u.status='active'
              JOIN device_policies p ON p.device_id=i.device_id
              WHERE i.token_hash=?1 AND i.csr_hash=?2 AND i.renewal=?3
+               AND (NOT ?3 OR i.recovery=0)
                AND i.created_at<=unixepoch() AND unixepoch()<i.expires_at
                AND NOT EXISTS (SELECT 1 FROM certificate_issuances
                                WHERE csr_hash=?2 AND token_hash<>?1)",
@@ -68,6 +89,7 @@ impl Invitation {
                     user: row.get(1)?,
                     actor: row.get(2)?,
                     expires_at: row.get(3)?,
+                    recovery: row.get(4)?,
                 })
             },
         )
@@ -176,6 +198,31 @@ impl Store {
         token: &[u8; 32],
         ttl_secs: u32,
     ) -> Result<()> {
+        self.invite_with_mode_as(auth, device, csr_hash, token, ttl_secs, false)
+    }
+
+    /// Authorize re-enrollment for an active device whose prior certificates
+    /// are all pinned, unrevoked and strictly expired.
+    pub fn invite_recovery_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device: &str,
+        csr_hash: &[u8; 32],
+        token: &[u8; 32],
+        ttl_secs: u32,
+    ) -> Result<()> {
+        self.invite_with_mode_as(auth, device, csr_hash, token, ttl_secs, true)
+    }
+
+    fn invite_with_mode_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device: &str,
+        csr_hash: &[u8; 32],
+        token: &[u8; 32],
+        ttl_secs: u32,
+        allow_expired_recovery: bool,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -184,7 +231,7 @@ impl Store {
         if !(1..=3600).contains(&ttl_secs) {
             return Err(Forbidden);
         }
-        let (user, renewal): (String, bool) = tx
+        let (user, has_cert): (String, bool) = tx
             .query_row(
                 "SELECT d.user_id, EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id)
                  FROM devices d
@@ -197,10 +244,18 @@ impl Store {
             )
             .optional()?
             .ok_or(Forbidden)?;
+        let (renewal, recovery) = if allow_expired_recovery {
+            if !all_certificates_expired_unrevoked(&tx, device)? {
+                return Err(Forbidden);
+            }
+            (false, true)
+        } else {
+            (has_cert, false)
+        };
         require_write(tx.execute(
             "INSERT INTO enrollment_invitations
-                (token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at)
-             VALUES (?1,?2,?3,?4,?5,?6,unixepoch(),unixepoch()+?7)",
+                (token_hash,csr_hash,device_id,user_id,actor,renewal,recovery,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch()+?8)",
             params![
                 &Sha256::digest(token)[..],
                 csr_hash,
@@ -208,13 +263,21 @@ impl Store {
                 user,
                 actor,
                 renewal,
+                recovery,
                 ttl_secs
             ],
         )?)?;
+        let reason = if recovery {
+            "recovery"
+        } else if renewal {
+            "renewal"
+        } else {
+            "initial"
+        };
         require_write(tx.execute(
             "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
              VALUES (?1,'invitation_created',?2,?3,unixepoch())",
-            params![actor, device, if renewal { "renewal" } else { "initial" }],
+            params![actor, device, reason],
         )?)?;
         tx.commit()?;
         Ok(())
@@ -240,12 +303,17 @@ impl Store {
         if let Some(der) = invite.replay(&tx, &token_hash, issuer_id, prior.as_deref())? {
             return Ok(der);
         }
-        if prior.is_none()
-            && tx
+        if prior.is_none() {
+            if invite.recovery {
+                if !all_certificates_expired_unrevoked(&tx, &invite.device)? {
+                    return Err(Forbidden);
+                }
+            } else if tx
                 .prepare("SELECT 1 FROM certificates WHERE device_id=?1")?
                 .exists([&invite.device])?
-        {
-            return Err(Forbidden);
+            {
+                return Err(Forbidden);
+            }
         }
 
         let leaf = sign()?;
@@ -285,10 +353,15 @@ impl Store {
         } else {
             "certificate_issued"
         };
+        let reason = if invite.recovery {
+            "recovery"
+        } else {
+            "invitation"
+        };
         require_write(tx.execute(
             "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
-             VALUES (?1,?2,?3,'invitation',?4)",
-            params![invite.actor, action, cert_id, now],
+             VALUES (?1,?2,?3,?4,?5)",
+            params![invite.actor, action, cert_id, reason, now],
         )?)?;
         tx.commit()?;
         Ok(leaf.der)
@@ -313,6 +386,12 @@ mod tests {
         crate::migrate_v3(&mut db)?;
         crate::migrate_v4(&mut db)?;
         crate::migrate_v5(&mut db)?;
+        crate::migrate_v6(&mut db)?;
+        crate::migrate_v7(&mut db)?;
+        crate::migrate_v8(&mut db)?;
+        crate::migrate_v9(&mut db)?;
+        crate::migrate_v10(&mut db)?;
+        crate::migrate_v11(&mut db)?;
         let store = Store(db);
         store.0.execute_batch(
             "INSERT INTO users VALUES ('u','user','active');
@@ -521,6 +600,79 @@ mod tests {
             Err(Forbidden)
         );
         assert!(store.check_identity(&new)?.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_only_recovery_reenrolls_without_weakening_renewal_or_revocation() -> Result<()> {
+        let mut store = fixture()?;
+        store.0.execute_batch(
+            "INSERT INTO certificates VALUES ('old-expired','old',x'01','u','a',1,2);
+             INSERT INTO certificate_fingerprints VALUES ('old-expired',randomblob(32));",
+        )?;
+        let recovery_csr = [11; 32];
+        let recovery_token = [12; 32];
+        // Normal invitation produces renewal=1, which cannot redeem without mTLS.
+        store.invite(&ADMIN, "a", &[13; 32], &[14; 32], 60)?;
+        assert_eq!(
+            store.issue(&[14; 32], &[13; 32], "new", None, unexpected),
+            Err(Forbidden)
+        );
+        // Recovery invitation is denied for devices with no certificates or revoked/valid certs.
+        assert_eq!(
+            store.invite_recovery_as(
+                OperatorAuth::Token(&ADMIN),
+                "b",
+                &recovery_csr,
+                &recovery_token,
+                60,
+            ),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            store.invite_recovery_as(
+                OperatorAuth::Token(&[5; 32]),
+                "a",
+                &recovery_csr,
+                &recovery_token,
+                60,
+            ),
+            Err(Forbidden)
+        );
+        store.invite_recovery_as(
+            OperatorAuth::Token(&ADMIN),
+            "a",
+            &recovery_csr,
+            &recovery_token,
+            60,
+        )?;
+        // Cannot redeem recovery invitation via mTLS renewal path.
+        let der = store.issue(&recovery_token, &recovery_csr, "new", None, || {
+            Ok(signed(2, 9))
+        })?;
+        assert_eq!(der, vec![9; 64]);
+        // Retry with the same recovery invitation replays the committed leaf without calling sign().
+        assert_eq!(
+            store.issue(&recovery_token, &recovery_csr, "new", None, unexpected)?,
+            der
+        );
+        // Once a valid cert exists, another recovery invitation is denied.
+        assert_eq!(
+            store.invite_recovery_as(OperatorAuth::Token(&ADMIN), "a", &[15; 32], &[16; 32], 60,),
+            Err(Forbidden)
+        );
+        // Revoked expired certificates also block recovery even if re-enabled directly.
+        store.0.execute_batch(
+            "INSERT INTO devices VALUES ('rev','u','active');
+             INSERT INTO device_policies VALUES ('rev',10,1);
+             INSERT INTO certificates VALUES ('rev-exp','old',x'02','u','rev',1,2);
+             INSERT INTO certificate_fingerprints VALUES ('rev-exp',randomblob(32));
+             INSERT INTO certificate_revocations VALUES ('rev-exp','admin','lost',3);",
+        )?;
+        assert_eq!(
+            store.invite_recovery_as(OperatorAuth::Token(&ADMIN), "rev", &[17; 32], &[18; 32], 60,),
+            Err(Forbidden)
+        );
         Ok(())
     }
 }

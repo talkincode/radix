@@ -1,4 +1,4 @@
-use super::{super::can_invite, *};
+use super::{super::can_prepare_invitation, *};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn credentials(
@@ -72,7 +72,9 @@ pub(super) fn credentials(
                     &invitation.device_id,
                 ),
                 locale
-                    .text(if invitation.renewal {
+                    .text(if invitation.recovery {
+                        "Recovery re-enrollment"
+                    } else if invitation.renewal {
                         "Renewal"
                     } else {
                         "First enrollment"
@@ -89,8 +91,11 @@ pub(super) fn credentials(
     let can_issue =
         context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment;
     let available = match context.filters.device {
-        Some(id) => choices.data.iter().any(|d| d.id == id && can_invite(d)),
-        None => choices.has_next || choices.data.iter().any(can_invite),
+        Some(id) => choices
+            .data
+            .iter()
+            .any(|d| d.id == id && can_prepare_invitation(d)),
+        None => choices.has_next || choices.data.iter().any(can_prepare_invitation),
     };
     let form = if can_issue && !available {
         format!(
@@ -107,11 +112,14 @@ pub(super) fn credentials(
             {device_field}
             <label class="rx-field"><span>{digest}</span><input class="rx-input rx-code" name="csr_sha256" minlength="64" maxlength="64" pattern="[0-9a-fA-F]{{64}}" spellcheck="false" autocomplete="off" required></label>
             <label class="rx-field"><span>{lifetime}</span><input class="rx-input" type="number" name="ttl_secs" min="1" max="3600" value="600" required></label>
+            <label class="rx-check"><input type="checkbox" name="allow_expired" value="on"><span>{recovery}</span></label>
             <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form>"#,
             context.review_fields(Page::Credentials),
             device_field = device_field(context, Page::Credentials, choices, false),
             digest = locale.text("Verified signing request digest (SHA-256)"),
             lifetime = locale.text("Lifetime (seconds)"),
+            recovery = locale
+                .text("Allow recovery re-enrollment when all prior certificates have expired"),
             submit = locale.text("Review invitation"),
         )
     } else if context.configured_enrollment {
@@ -510,7 +518,7 @@ fn device_field(
     for device in &choices.data {
         if (page == Page::Policies
             && !(device.active && device.owner_active && device.policy_version.is_some()))
-            || (invitation && !can_invite(device))
+            || (invitation && !can_prepare_invitation(device))
         {
             continue;
         }
@@ -639,9 +647,12 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             csr_sha256,
             ttl_secs,
             renewal,
+            recovery,
         } => (
             Page::Credentials,
-            if renewal {
+            if recovery {
+                "Review recovery invitation"
+            } else if renewal {
                 "Review renewal invitation"
             } else {
                 "Review enrollment invitation"
@@ -655,7 +666,9 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                     ("Lifetime (seconds)", ttl_secs.to_string()),
                 ],
             ),
-            if renewal {
+            if recovery {
+                "All prior certificates for this unrevoked device have expired. Only the exact reviewed signing request can redeem this recovery invitation."
+            } else if renewal {
                 "The device must present its current valid credential and the exact reviewed signing request."
             } else {
                 "Only the exact reviewed signing request can redeem the invitation."

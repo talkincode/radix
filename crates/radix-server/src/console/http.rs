@@ -48,11 +48,19 @@ pub(super) enum Endpoint {
     Review(Page),
     Apply(Page),
     DeviceProfile,
+    Inventory(InventoryRoute),
     Asset(Asset),
     Preferences,
     Operator(OperatorRoute),
     Passkey(PasskeyRoute),
     Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InventoryRoute {
+    CreateUser,
+    UserStatus,
+    CreateDevice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,6 +239,9 @@ impl Request {
                 "/console/logout" => Endpoint::Logout,
                 "/console/diagnostics" => Endpoint::Diagnostics,
                 "/console/devices/profile" => Endpoint::DeviceProfile,
+                "/console/devices/create" => Endpoint::Inventory(InventoryRoute::CreateDevice),
+                "/console/devices/users/create" => Endpoint::Inventory(InventoryRoute::CreateUser),
+                "/console/devices/users/status" => Endpoint::Inventory(InventoryRoute::UserStatus),
                 "/console/policies/review" => Endpoint::Review(Page::Policies),
                 "/console/credentials/review" => Endpoint::Review(Page::Credentials),
                 "/console/enforcement/review" => Endpoint::Review(Page::Enforcement),

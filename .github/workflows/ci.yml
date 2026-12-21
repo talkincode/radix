@@ -55,6 +55,8 @@ jobs:
         run: python3 tests/radsec_disconnect.py target/debug/radix-server
       - name: M3 HTTPS enrollment, renewal and EAP-TLS (IPv4, IPv6, dual stack)
         run: python3 tests/enrollment.py target/debug/radix-server
+      - name: M3 native provisioning and expired-certificate recovery (IPv4, IPv6, dual stack)
+        run: python3 tests/lifecycle.py target/debug/radix-server
       - name: M4 read-only diagnostics over accounting history
         run: python3 tests/diagnostics.py target/debug/radix-server
       - name: M4 HTTPS management and policy rollback (IPv4, IPv6, dual stack)

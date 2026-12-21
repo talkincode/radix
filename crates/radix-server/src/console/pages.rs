@@ -4,7 +4,7 @@ use super::{BackTarget, Page};
 use radix_store::{
     AuditEvent, ConsoleAccessEvent, ConsoleAccessSummary, ConsoleAudit, ConsoleDevice,
     ConsoleDeviceAccess, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas, ConsoleOverview,
-    ConsolePolicy, ConsoleSession, OperatorCapability, RevocationReason,
+    ConsolePolicy, ConsoleSession, ConsoleUser, OperatorCapability, RevocationReason,
 };
 use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
@@ -267,6 +267,7 @@ pub(super) enum PageData {
     },
     Devices {
         rows: Vec<ConsoleDevice>,
+        users: Vec<ConsoleUser>,
         selected: Option<ConsoleDevice>,
         access: Option<Box<ConsoleDeviceAccess>>,
         latest_session: Option<Box<ConsoleSession>>,
@@ -336,6 +337,7 @@ pub(super) enum Review {
         csr_sha256: String,
         ttl_secs: u64,
         renewal: bool,
+        recovery: bool,
     },
     Revocation {
         device: ConsoleDevice,
@@ -430,11 +432,13 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         } => operations::overview(overview, summary.as_ref(), &switches, context),
         PageData::Devices {
             rows,
+            users,
             selected,
             access,
             latest_session,
         } => inventory::devices(
             &rows,
+            &users,
             selected.as_ref(),
             access.as_deref(),
             latest_session.as_deref(),
@@ -805,6 +809,7 @@ mod tests {
                     usable_until: None,
                     next_valid_at: None,
                 }],
+                users: vec![],
                 selected: None,
                 access: None,
                 latest_session: None,
@@ -829,6 +834,7 @@ mod tests {
             Page::Devices,
             PageData::Devices {
                 rows: vec![],
+                users: vec![],
                 selected: None,
                 access: None,
                 latest_session: None,

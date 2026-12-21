@@ -4,6 +4,8 @@ Read the [roadmap](docs/roadmap.md) first. Keep the public workspace independent
 
 The core defines the public API. Document compatibility changes so downstream users can verify them privately. Keep the Rust toolchain and release tags in sync across editions. Public CI must never fetch private repositories.
 
+Do not depend on GitHub Actions workflows for development, verification, synchronization, or release readiness. Run builds, test suites, container builds, and acceptance checks locally (using local Linux containers or toolchains when host OS differences apply), and treat GitHub Actions as optional mirror CI rather than a merge or verification blocker.
+
 ## Language
 
 English is authoritative for specifications, architecture, roadmaps, acceptance evidence and developer guidance. Write code comments, API documentation, CLI output, logs, error messages, commits, issues and pull requests in English. Default future management interfaces to English and keep display strings localizable.
@@ -14,7 +16,7 @@ Maintain `README.zh-CN.md` and the onboarding and deployment guides in `docs/zh-
 
 - Keep `main` as the only long-lived branch. Start topic branches from the latest `origin/main` and keep each change small enough to review and merge independently.
 - Check for overlapping work before editing shared code. Sync with `origin/main` when resuming a branch and before merging. Resolve conflicts early and rerun the affected checks after resolving them.
-- Merge into `main` promptly once the change is ready and required checks and reviews pass. Record the blocker for any branch that must stay open and revisit it when the blocker clears.
+- Merge into `main` promptly once the change is ready and local verification passes (do not wait for or depend on GitHub Actions workflows). Record the blocker for any branch that must stay open and revisit it when the blocker clears.
 - Verify the change is present on `origin/main`, then delete the merged branch locally and remotely. Check linked worktrees before removing them and preserve any uncommitted work. After cleanup, verify that only `main` and branches for active work remain.
 
 ## Network requirements

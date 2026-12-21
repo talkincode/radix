@@ -236,6 +236,7 @@ pub struct ConsoleCertificate {
 pub struct ConsoleInvitation {
     pub device_id: String,
     pub renewal: bool,
+    pub recovery: bool,
     pub created_at: i64,
     pub expires_at: i64,
     pub issued_at: Option<i64>,
@@ -322,7 +323,7 @@ fn ip(row: &Row<'_>, family: usize, address: usize) -> rusqlite::Result<IpAddr> 
     }
 }
 
-fn profile_field(value: &str, limit: usize) -> Result<Option<&str>, ConsoleError> {
+pub(crate) fn profile_field(value: &str, limit: usize) -> Result<Option<&str>, ConsoleError> {
     let trimmed = value.trim();
     if value.chars().any(char::is_control) || trimmed.chars().count() > limit {
         return Err(ConsoleError::Invalid);
@@ -359,7 +360,9 @@ fn audit(
                     'certificate_issued','certificate_renewed','policy_set','policy_rolled_back','tls_approved',
                     'operator_bootstrapped','operator_recovered','operator_created','operator_access_changed',
                     'operator_password_reset','operator_password_changed','operator_passkey_added',
-                    'operator_passkey_removed','operator_signed_in','device_profile_updated')
+                    'operator_passkey_removed','operator_signed_in','device_profile_updated',
+                    'local_operator_bootstrapped','local_operator_created','local_operator_rotated',
+                    'local_operator_status','user_created','user_enabled','user_disabled','device_created')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -773,7 +776,7 @@ impl Store {
             let certificates = readiness::certificates(tx, device, limit, offset)?;
             let invitations = list(
                 tx,
-                "SELECT i.device_id,i.renewal,i.created_at,i.expires_at,s.issued_at
+                "SELECT i.device_id,i.renewal,i.recovery,i.created_at,i.expires_at,s.issued_at
                  FROM enrollment_invitations i
                  LEFT JOIN certificate_issuances s ON s.token_hash=i.token_hash
                  WHERE ?1 IS NULL OR i.device_id=?1
@@ -783,9 +786,10 @@ impl Store {
                     Ok(ConsoleInvitation {
                         device_id: row.get(0)?,
                         renewal: row.get(1)?,
-                        created_at: row.get(2)?,
-                        expires_at: row.get(3)?,
-                        issued_at: row.get(4)?,
+                        recovery: row.get(2)?,
+                        created_at: row.get(3)?,
+                        expires_at: row.get(4)?,
+                        issued_at: row.get(5)?,
                     })
                 },
             )?;
@@ -1026,6 +1030,7 @@ mod tests {
         crate::migrate_v8(&mut db)?;
         crate::migrate_v9(&mut db)?;
         crate::migrate_v10(&mut db)?;
+        crate::migrate_v11(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",
@@ -1047,8 +1052,8 @@ mod tests {
                  ('private-grant-b',4,x'c0000229',32,'accounting',51,51,NULL),
                  ('private-grant-b',6,x'20010db80000000000000000000000a1',128,'accounting',51,51,52),
                  ('private-grant-b',6,x'20010db80000000000000000000000a2',128,'accounting',53,53,NULL);
-             INSERT INTO enrollment_invitations VALUES
-                 (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
+             INSERT INTO enrollment_invitations(token_hash,csr_hash,device_id,user_id,actor,renewal,created_at,expires_at)
+             VALUES (zeroblob(32),randomblob(32),'lab-b','user','operator',1,60,120);",
         )?;
         Ok(Store(db))
     }

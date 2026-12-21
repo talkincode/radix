@@ -393,8 +393,12 @@ def issue_invitation(fixture, db, admin, ip):
         db.execute("INSERT INTO device_policies VALUES ('expired-only',30,1)")
         db.execute("""INSERT INTO certificates VALUES
                       ('past','fixture',x'01','b','expired-only',unixepoch()-120,unixepoch()-60)""")
+        db.execute("INSERT INTO devices VALUES ('disabled-only','b','disabled')")
+        db.execute("INSERT INTO device_policies VALUES ('disabled-only',30,1)")
     _, blocked = admin.request("/console/credentials?device=expired-only")
-    assert 'data-device-state="expired"' in blocked and 'action="/console/credentials/review"' not in blocked
+    assert 'data-device-state="expired"' in blocked and 'name="allow_expired"' in blocked
+    _, disabled = admin.request("/console/credentials?device=disabled-only")
+    assert 'data-device-state="disabled"' in disabled and 'action="/console/credentials/review"' not in disabled
     _, warning = admin.post("/console/credentials/review", expect=409, device="expired-only",
                             csr_sha256=digest, ttl_secs=600)
     assert "Renewal unavailable" in warning

@@ -1,8 +1,9 @@
 use super::*;
-use radix_store::{ConsoleDeviceAccess, ConsoleEndpoint, OperatorLevel};
+use radix_store::{ConsoleDeviceAccess, ConsoleEndpoint, ConsoleUser, OperatorLevel};
 
 pub(super) fn devices(
     rows: &[ConsoleDevice],
+    users: &[ConsoleUser],
     selected: Option<&ConsoleDevice>,
     access: Option<&ConsoleDeviceAccess>,
     latest_session: Option<&ConsoleSession>,
@@ -54,12 +55,104 @@ pub(super) fn devices(
         }),
         "No devices match this filter.",
     );
-    panel(
+    let inventory_panel = panel(
         locale,
         "Device inventory",
         "",
         &format!("{filter}{records}{}", context.pager()),
-    )
+    );
+    if context.actor.access.level() != OperatorLevel::Admin {
+        return inventory_panel;
+    }
+    let provisioning = provisioning_panel(users, context);
+    format!(r#"<div class="rx-stack">{inventory_panel}{provisioning}</div>"#)
+}
+
+fn provisioning_panel(users: &[ConsoleUser], context: &Context<'_>) -> String {
+    let locale = context.preferences.locale;
+    let csrf = context.csrf();
+    let user_form = format!(
+        r#"<form class="rx-stack" method="post" action="/console/devices/users/create" data-console-submit-once>{csrf}
+        <div class="rx-grid">
+          <label class="rx-field"><span>{id_label}</span><input class="rx-input rx-code" name="user_id" maxlength="64" autocomplete="off" spellcheck="false" required></label>
+          <label class="rx-field"><span>{name_label}</span><input class="rx-input" name="username" maxlength="128" autocomplete="off" spellcheck="false" required></label>
+        </div>
+        <div class="rx-actions"><button class="rx-button" type="submit">{submit}</button></div></form>"#,
+        id_label = locale.text("Owner ID"),
+        name_label = locale.text("Owner name"),
+        submit = locale.text("Create owner"),
+    );
+    let active_users: Vec<(&str, String)> = users
+        .iter()
+        .filter(|user| user.active)
+        .map(|user| (user.id.as_str(), format!("{} ({})", user.username, user.id)))
+        .collect();
+    let device_form = if active_users.is_empty() {
+        format!(
+            r#"<p class="rx-muted">{}</p>"#,
+            locale.text("Create an active owner before adding a device.")
+        )
+    } else {
+        let options: String = active_users
+            .iter()
+            .map(|(id, label)| {
+                format!(
+                    r#"<option value="{}">{}</option>"#,
+                    escape(id),
+                    escape(label)
+                )
+            })
+            .collect();
+        format!(
+            r#"<form class="rx-stack" method="post" action="/console/devices/create" data-console-submit-once>{csrf}
+            <div class="rx-grid">
+              <label class="rx-field"><span>{dev_id}</span><input class="rx-input rx-code" name="device" maxlength="64" autocomplete="off" spellcheck="false" required></label>
+              <label class="rx-field"><span>{owner}</span><select class="rx-input" name="user_id" required>{options}</select></label>
+              <label class="rx-field"><span>{vlan}</span><input class="rx-input" type="number" name="vlan" min="1" max="4094" value="10" required></label>
+            </div>
+            <div class="rx-grid">
+              <label class="rx-field"><span>{display}</span><input class="rx-input" name="name" maxlength="80" autocomplete="off"></label>
+              <label class="rx-field"><span>{kind}</span><input class="rx-input" name="kind" maxlength="40" autocomplete="off"></label>
+            </div>
+            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form>"#,
+            dev_id = locale.text("Device ID"),
+            owner = locale.text("Owner"),
+            vlan = locale.text("Initial VLAN"),
+            display = locale.text("Device name"),
+            kind = locale.text("Device type"),
+            submit = locale.text("Provision device"),
+        )
+    };
+    let owner_rows = table(
+        locale,
+        &["Owner ID", "Owner name", "Status", "Devices", "Action"],
+        users.iter().map(|user| {
+            let next = if user.active { "disabled" } else { "active" };
+            let button = locale.text(if user.active { "Disable" } else { "Enable" });
+            let action = format!(
+                r#"<form method="post" action="/console/devices/users/status" data-console-submit-once>{csrf}<input type="hidden" name="user_id" value="{}"><input type="hidden" name="status" value="{next}"><button class="rx-button rx-quiet" type="submit">{button}</button></form>"#,
+                escape(&user.id),
+            );
+            vec![
+                code(&user.id),
+                escape(&user.username),
+                current::enabled(user.active, locale),
+                user.device_count.to_string(),
+                action,
+            ]
+        }),
+        "No owners are registered.",
+    );
+    let inner = format!(
+        r#"<details><summary>{summary}</summary><div class="rx-stack">
+        <p class="rx-muted">{note}</p>
+        <div class="rx-device-grid">{user_form}{device_form}</div>
+        {owner_rows}</div></details>"#,
+        summary = locale.text("Provision owners and devices"),
+        note = locale
+            .text("Disabling an owner blocks future access without clearing existing revocations."),
+    );
+    panel(locale, "Inventory provisioning", "", &inner)
 }
 
 pub(super) fn identity_link(href: &str, name: &str, kind: Option<&str>, id: &str) -> String {
