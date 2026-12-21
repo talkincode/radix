@@ -1,6 +1,7 @@
 """A03, A04, A07, A08 and A10. Rehearse an isolated upgrade and restore."""
 import argparse
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import shutil
@@ -377,7 +378,167 @@ def exercise(binary, root):
             assert bindings(db) == preserved
         print("Restart denied both A credentials and authorized B on VLAN 20", ips)
     reuse_after_restore(driver, cli, recovered, grant, retired)
+    exercise_native_retention_and_backup_cli(driver, cli, root, recovered, grant)
     print("Endpoint access, isolation and live enforcement remain unknown")
+
+
+def run_cli(cli, args, token, expected=0):
+    reply = subprocess.run(
+        [cli, *args],
+        input=token.hex().encode() + b"\n",
+        capture_output=True,
+        timeout=10,
+    )
+    assert reply.returncode == expected, (args, reply.returncode, reply.stderr, reply.stdout)
+    return reply
+
+
+def exercise_native_retention_and_backup_cli(driver, cli, root, recovered, closed_grant):
+    db_path = recovered / "test.db"
+    native_root = root / "native-recovery"
+    native_root.mkdir(mode=0o700)
+    pre_prune = native_root / "pre-prune.db"
+    post_prune = native_root / "post-prune.db"
+    post_prune_cp = native_root / "post-prune.standalone.json"
+    restored_dir = native_root / "restored-host"
+    restored_dir.mkdir(mode=0o700)
+    restored_db = restored_dir / "test.db"
+
+    with lab.server(driver, recovered, [lab.V4, lab.V6], fragment_size=300) as db:
+        seq_before = trace_sequence(db)
+        old_ts = int(db.execute("SELECT unixepoch() - 7200").fetchone()[0])
+        with db:
+            # Seed one old unreferenced trace, one old closed-session address, and
+            # one expired unredeemed invitation while keeping active/bound evidence.
+            db.execute("""
+                INSERT INTO auth_traces(created_at,nas_id,family,identifier,decision,eap,framed_count)
+                VALUES (?,'lab',6,99,'reject_unsupported',0,0)
+            """, (old_ts,))
+            db.execute("""
+                INSERT INTO session_addresses
+                VALUES (?,6,X'20010db8000000000000000000000099',128,'acct',?,?,?)
+            """, (closed_grant.decode(), old_ts - 60, old_ts - 30, old_ts))
+            (b_user,) = db.execute("SELECT user_id FROM devices WHERE id='b'").fetchone()
+            (admin_actor,) = db.execute("SELECT id FROM local_operators WHERE role='admin' AND enabled=1 LIMIT 1").fetchone()
+            db.execute("""
+                INSERT INTO enrollment_invitations
+                (token_hash,csr_hash,device_id,user_id,actor,renewal,recovery,created_at,expires_at)
+                VALUES (X'1111111111111111111111111111111111111111111111111111111111111111',
+                        X'2222222222222222222222222222222222222222222222222222222222222222',
+                        'b',?,?,0,0,?,?)
+            """, (b_user, admin_actor, old_ts - 100, old_ts))
+        expected_trace_floor = trace_sequence(db)[0][1]
+        assert expected_trace_floor > seq_before[0][1]
+
+        # Online backup requires admin while the WAL server stays running.
+        run_cli(cli, ["backup", "--database", str(db_path), "--output", str(pre_prune)], m3.VIEWER, expected=1)
+        assert not pre_prune.exists()
+        run_cli(cli, ["backup", "--database", str(db_path), "--output", str(pre_prune)], m3.ADMIN)
+        assert (pre_prune.stat().st_mode & 0o077) == 0
+
+        # Retention pruning dry-run & role checks.
+        run_cli(
+            cli,
+            ["prune-retention", "--database", str(db_path), "--trace-max-age-secs", "3600"],
+            m3.VIEWER,
+            expected=1,
+        )
+        dry = json.loads(run_cli(
+            cli,
+            [
+                "prune-retention", "--database", str(db_path),
+                "--trace-max-age-secs", "3600",
+                "--address-max-age-secs", "3600",
+                "--invitation-max-age-secs", "3600",
+                "--dry-run",
+            ],
+            m3.ADMIN,
+        ).stdout)
+        assert dry["dry_run"] is True and dry["audit_id"] is None
+        assert dry["traces_pruned"] == 1
+        assert dry["session_addresses_pruned"] == 1
+        assert dry["invitations_pruned"] == 1
+
+        # Injected audit failure rolls back all pruning atomically.
+        with db:
+            db.execute("""
+                CREATE TRIGGER fail_retention_audit BEFORE INSERT ON audit_logs
+                WHEN NEW.action='retention_pruned'
+                BEGIN SELECT RAISE(ABORT, 'injected failure'); END
+            """)
+        run_cli(
+            cli,
+            [
+                "prune-retention", "--database", str(db_path),
+                "--trace-max-age-secs", "3600",
+                "--address-max-age-secs", "3600",
+                "--invitation-max-age-secs", "3600",
+            ],
+            m3.ADMIN,
+            expected=1,
+        )
+        assert db.execute("SELECT count(*) FROM auth_traces WHERE identifier=99 AND decision='reject_unsupported'").fetchone() == (1,)
+        with db:
+            db.execute("DROP TRIGGER fail_retention_audit")
+
+        pruned = json.loads(run_cli(
+            cli,
+            [
+                "prune-retention", "--database", str(db_path),
+                "--trace-max-age-secs", "3600",
+                "--address-max-age-secs", "3600",
+                "--invitation-max-age-secs", "3600",
+            ],
+            m3.ADMIN,
+        ).stdout)
+        assert pruned["dry_run"] is False and pruned["audit_id"] is not None
+        assert (pruned["traces_pruned"], pruned["session_addresses_pruned"], pruned["invitations_pruned"]) == (1, 1, 1)
+        assert trace_sequence(db) == [("integer", expected_trace_floor)]
+        assert db.execute("SELECT count(*) FROM revocation_outbox").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM audit_logs WHERE action='retention_pruned'").fetchone() == (1,)
+
+        run_cli(cli, ["checkpoint", "--database", str(db_path), "--output", str(post_prune_cp)], m3.ADMIN)
+        run_cli(cli, ["backup", "--database", str(db_path), "--output", str(post_prune)], m3.ADMIN)
+
+    # Stale pre-prune backup is rejected against post-prune checkpoint; viewer denied restore.
+    run_cli(
+        cli,
+        ["restore-check", "--backup", str(pre_prune), "--checkpoint", str(post_prune_cp), "--restore-to", str(restored_db)],
+        m3.ADMIN,
+        expected=1,
+    )
+    assert not restored_db.exists()
+    run_cli(
+        cli,
+        ["restore-check", "--backup", str(post_prune), "--checkpoint", str(post_prune_cp), "--restore-to", str(restored_db)],
+        m3.VIEWER,
+        expected=1,
+    )
+    assert not restored_db.exists()
+    run_cli(
+        cli,
+        [
+            "restore-check",
+            "--backup", str(post_prune),
+            "--checkpoint", str(native_root / "post-prune.db.checkpoint.json"),
+            "--restore-to", str(restored_db),
+        ],
+        m3.ADMIN,
+    )
+    assert (restored_db.stat().st_mode & 0o077) == 0
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not os.path.lexists(restored_db.with_name(restored_db.name + suffix))
+
+    # Boot restored DB on a clean host directory and verify IPv4 & IPv6 decisions.
+    for filename in ("radix.toml", "server.key", "server.pem", "ca.pem", "peer",
+                     "a.pem", "a.key", "renewed.pem", "renewed.key", "b.pem", "b.key"):
+        shutil.copy(recovered / filename, restored_dir)
+    with lab.server(driver, restored_dir, [lab.V4, lab.V6], fragment_size=300) as db:
+        for ip in (lab.V4, lab.V6):
+            for cert in ("a", "renewed"):
+                m1.authenticate(restored_dir, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
+            m1.authenticate(restored_dir, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+    print("Native retention pruning, online WAL backup and checkpoint restore passed.")
 
 
 if __name__ == "__main__":

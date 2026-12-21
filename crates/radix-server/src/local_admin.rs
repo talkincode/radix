@@ -40,7 +40,7 @@ fn random_token() -> Result<Zeroizing<[u8; 32]>, &'static str> {
     Ok(token)
 }
 
-fn parse_pair_args<'a>(
+pub(crate) fn parse_pair_args<'a>(
     args: &'a [OsString],
     allowed: &[&str],
 ) -> std::result::Result<Vec<(&'a str, &'a OsString)>, ()> {
@@ -61,7 +61,7 @@ fn parse_pair_args<'a>(
     Ok(out)
 }
 
-fn get<'a>(pairs: &[(&str, &'a OsString)], key: &str) -> Option<&'a OsString> {
+pub(crate) fn get<'a>(pairs: &[(&str, &'a OsString)], key: &str) -> Option<&'a OsString> {
     pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
@@ -316,7 +316,7 @@ fn run_provision_device(args: &[OsString]) -> ExitCode {
     finish_result("device provisioning", result)
 }
 
-fn finish_result(name: &str, result: Result<(), &'static str>) -> ExitCode {
+pub(crate) fn finish_result(name: &str, result: Result<(), &'static str>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {

@@ -12,4 +12,4 @@ workspace = true
 [dependencies]
 sha2 = "0.10"
 radix-policy = { path = "../radix-policy" }
-rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint", "backup"] }

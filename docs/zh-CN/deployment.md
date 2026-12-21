@@ -379,6 +379,27 @@ python3 tests/container.py "target/$TARGET/release/radix-server"
 
 即使吊销记录齐全，旧备份也可能接受已停用的只读令牌。启动 MCP 前，使用单独保管的最新记录核对读取账号的凭据摘要。演练脚本在创建目标数据库前拒绝过期副本。服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
 
+### 原生留存清理与校验清单备份
+
+请将 `backup`、`checkpoint` 与 `--restore-to` 的输出放入私有空目录（`umask 077`），避免预先存在同名目标文件或 SQLite 伴随文件（`-wal`、`-shm`、`-journal`）。通过重定向标准输入传入处于启用状态的本地管理员令牌；只读 `viewer` 令牌将被拒绝且不会修改任何状态。
+
+```sh
+umask 077
+# 演练并执行受控留存裁剪：仅清理过期且无关联的旧记录，完整保留有效绑定、吊销、outbox 与审计链。
+target/debug/radix-server prune-retention --database data/radix.db \
+  --trace-max-age-secs 2592000 --address-max-age-secs 2592000 --invitation-max-age-secs 86400 --dry-run < data/admin.token
+target/debug/radix-server prune-retention --database data/radix.db \
+  --trace-max-age-secs 2592000 --address-max-age-secs 2592000 --invitation-max-age-secs 86400 < data/admin.token
+
+# 生成在线 WAL 热备与配套校验清单，或单独导出最新独立新鲜度清单。
+target/debug/radix-server backup --database data/radix.db --output backup/radix-snapshot.db < data/admin.token
+target/debug/radix-server checkpoint --database data/radix.db --output backup/latest.checkpoint.json < data/admin.token
+
+# 在恢复到空目标路径前，先对照外部独立保存的最新校验清单核验快照新鲜度与完整性。
+target/debug/radix-server restore-check --backup backup/radix-snapshot.db \
+  --checkpoint backup/latest.checkpoint.json --restore-to recovered/radix.db < data/admin.token
+```
+
 ## 可选的只读 MCP 接口
 
 默认关闭。在可信 Unix 主机上[单独创建 viewer 令牌](../m6.md#provision-a-dedicated-viewer)，使用权限为 `0400` 或 `0600` 的普通文件，禁止使用符号链接。让可信启动器从实验工作目录运行以下命令，仅向客户端提供标准输入输出。

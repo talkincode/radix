@@ -33,7 +33,7 @@ fn valid_local_operator_id(id: &str) -> Result<&str, ConsoleError> {
     Ok(id)
 }
 
-fn audit(
+pub(crate) fn audit(
     tx: &Transaction<'_>,
     actor: &str,
     action: &str,

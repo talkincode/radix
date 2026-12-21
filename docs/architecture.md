@@ -8,8 +8,8 @@ The first complete workflow starts with a new device requesting credentials and 
 | --- | --- | --- |
 | [radix-radius](../crates/radix-radius/src/lib.rs) | Codec, request integrity, EAP attributes, signed challenges, key delivery and responses | Additional NAS dictionaries |
 | [radix-policy](../crates/radix-policy/src/lib.rs) | Maps a verified credential and enrollment snapshot to a VLAN or denial reason | Policy publication |
-| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, read-only session rechecks, invitations, issuance receipts, read-only diagnostics and policy history | Background jobs and retention |
-| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI, management HTTPS and browser console, optional read-only MCP process | — |
+| [radix-store](../crates/radix-store/src/lib.rs) | SQLite upgrades, registrations, enrollment checks, atomic grants, traces, accounting bindings, address observations, audited device revocation, read-only session rechecks, invitations, issuance receipts, read-only diagnostics, policy history, storage retention pruning and online backup checkpoints | Scheduled background jobs |
+| [radix-server](../crates/radix-server/src/lib.rs) | CLI, dual-stack UDP and RadSec, NAS snapshot, retransmissions, EAP-TLS state, client validation, HTTPS certificate issuance, local administration CLI, retention pruning and backup/checkpoint verification CLI, management HTTPS and browser console, optional read-only MCP process | — |
 
 ## Address families and identity
 
