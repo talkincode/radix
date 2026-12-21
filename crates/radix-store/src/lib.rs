@@ -36,6 +36,11 @@ mod enforcement_obs;
 pub use enforcement_obs::{
     EnforcementSummary, ObservationInput, ObservationKind, ObservationOutcome, ObservationRecord,
 };
+mod extensions;
+pub use extensions::{
+    EvidenceCursor, EvidenceFilter, EvidenceSnapshotItem, EvidenceSnapshotPage, ExternalEventInput,
+    ExternalEventKind, ExternalEventOutcome,
+};
 mod revocation;
 pub use revocation::{Revocation, RevocationReason, RevokeError};
 mod eap;
@@ -62,7 +67,8 @@ const MIGRATION_010: &str = include_str!("../migrations/010_operator_access.sql"
 const MIGRATION_011: &str = include_str!("../migrations/011_device_profiles.sql");
 const MIGRATION_012: &str = include_str!("../migrations/012_recovery_reenrollment.sql");
 const MIGRATION_013: &str = include_str!("../migrations/013_enforcement_observations.sql");
-const SCHEMA_VERSION: i64 = 13;
+const MIGRATION_014: &str = include_str!("../migrations/014_external_events.sql");
+const SCHEMA_VERSION: i64 = 14;
 
 pub struct Store(Connection);
 
@@ -224,6 +230,10 @@ fn migrate_v12(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_013)
 }
 
+fn migrate_v13(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_014)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -309,6 +319,9 @@ impl Store {
             if current_schema <= 12 {
                 tx.execute_batch(MIGRATION_013)?;
             }
+            if current_schema <= 13 {
+                tx.execute_batch(MIGRATION_014)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -376,6 +389,9 @@ impl Store {
         if version < 13 {
             migrate_v12(&mut db)?;
         }
+        if version < 14 {
+            migrate_v13(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -404,6 +420,9 @@ impl Store {
         db.prepare("SELECT device_id,display_name,device_type,profile_version FROM device_profiles LIMIT 0")?;
         db.prepare(
             "SELECT id,cert_id,device_id,nas_id,grant_id,kind,outcome,transport,source,detail,actor,observed_at,recorded_at FROM enforcement_observations LIMIT 0",
+        )?;
+        db.prepare(
+            "SELECT source,event_id,sequence,action,target_id,actor,reason,revoked_certs,applied_at FROM external_events LIMIT 0",
         )?;
         Ok(Self(db))
     }

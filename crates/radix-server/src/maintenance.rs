@@ -64,6 +64,8 @@ struct CheckpointDocument {
     trace_max_id: Option<i64>,
     observations_count: u64,
     observations_digest: String,
+    external_events_count: u64,
+    external_events_digest: String,
     backup_sha256: Option<String>,
 }
 
@@ -113,6 +115,8 @@ impl CheckpointDocument {
             trace_max_id: cp.trace_max_id,
             observations_count: cp.observations_count,
             observations_digest: encode_hex(&cp.observations_digest),
+            external_events_count: cp.external_events_count,
+            external_events_digest: encode_hex(&cp.external_events_digest),
             backup_sha256,
         }
     }
@@ -161,6 +165,8 @@ impl CheckpointDocument {
                 trace_max_id: self.trace_max_id,
                 observations_count: self.observations_count,
                 observations_digest: decode_hex32(&self.observations_digest).ok_or(err)?,
+                external_events_count: self.external_events_count,
+                external_events_digest: decode_hex32(&self.external_events_digest).ok_or(err)?,
             },
             backup_sha256,
         ))
