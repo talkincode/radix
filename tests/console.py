@@ -46,6 +46,25 @@ def field(page, name):
     return match[1]
 
 
+def login_state(client, *, signed_in=False):
+    """Check the shared login-page contract for either HTTPS listener."""
+    cookie = client.cookie
+    headers, body = client.request("/console/login/state")
+    assert headers["Content-Type"].startswith("application/json")
+    assert headers["Cache-Control"] == "no-store"
+    state = json.loads(body)
+    assert state["signed_in"] is signed_in
+    if signed_in:
+        assert set(state) == {"signed_in"}
+        assert cookie and client.cookie == cookie and "Set-Cookie" not in headers
+    else:
+        assert set(state) == {"signed_in", "csrf", "expires_in_ms"}
+        assert re.fullmatch(r"[0-9a-f]{64}", state["csrf"])
+        assert type(state["expires_in_ms"]) is int and state["expires_in_ms"] > 0
+        assert client.cookie
+    return state
+
+
 def back_link(page):
     match = re.search(r'<a class="rx-button rx-quiet rx-back" href="([^"]+)">', page)
     assert match, "Expected a visible back link"
@@ -260,7 +279,9 @@ def guards(fixture, ip, viewer):
     assert reply["Location"] == "/console/login"
     for cert in (None, "a"):
         Client(root, ip, cert).request("/console/login", expect=None)
+        Client(root, ip, cert).request("/console/login/state", expect=None)
     Client(root, ip).request("/console/login", expect=403, host="other.test:19443")
+    Client(root, ip).request("/console/login/state", expect=403, host="other.test:19443")
     Client(root, ip).login(m3.DISABLED, expect=403)
     old_cookie = viewer.cookie
     alternate = Client(root, ip, "second")
@@ -489,8 +510,37 @@ def exercise(fixture):
             "vlan": 20, "policy_version": 1,
         }
 
+        # Keep an unsubmitted token form open across the service restart.
+        pending = Client(fixture.root, ip)
+        _, login = pending.request("/console/login")
+        old_form = {"csrf": field(login, "csrf"), "token": m3.ADMIN.hex()}
     with fixture.service() as db:
         admin.request("/console/", expect=303)
+        version = db.execute("PRAGMA data_version").fetchone()
+        pending.request("/console/login", old_form, origin=None, expect=403)
+        response, _ = pending.request("/console/login", old_form, expect=303)
+        assert response["Location"] == "/console/login"
+        # Follow the redirect as a browser without JavaScript would.
+        _, login = pending.request(response["Location"])
+        csrf = field(login, "csrf")
+        assert csrf != old_form["csrf"]
+        cookie = pending.cookie
+        assert login_state(pending)["csrf"] == csrf and pending.cookie == cookie
+        _, retry = pending.request("/console/login", old_form, expect=403)
+        assert field(retry, "csrf") == csrf and 'name="token"' in retry
+        assert db.execute("PRAGMA data_version").fetchone() == version
+        response, _ = pending.request("/console/login", {"csrf": csrf, "token": m3.VIEWER.hex()},
+                                      expect=303)
+        assert response["Location"] == "/console/" and pending.cookie != cookie
+        login_state(pending, signed_in=True)
+        # A second tab posting an old admin form cannot replace this viewer.
+        signed_in = pending.cookie
+        response, _ = pending.request("/console/login", old_form, expect=303)
+        assert response["Location"] == "/console/" and "Set-Cookie" not in response
+        assert pending.cookie == signed_in
+        _, home = pending.request("/console/")
+        pending.csrf = field(home, "csrf")
+        pending.post("/console/policies/review", device="b", expected_version=1, vlan=99, expect=403)
         admin.login(m3.ADMIN)
         _, page = admin.request(f"/console/enforcement?device={m3.DEVICE}")
         assert "Unknown" in page and db.execute("SELECT count(*) FROM revocation_outbox").fetchone() == (2,)

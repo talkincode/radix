@@ -448,6 +448,10 @@ pub(super) fn chinese(message: &str) -> &str {
             "通行密钥需要兼容的浏览器和安全连接。"
         }
         "Waiting for your passkey…" => "正在等待通行密钥…",
+        "Could not refresh the sign-in page. Check your connection and try again." => {
+            "登录页刷新失败，请检查网络后重试。"
+        }
+        "Sign-in page refreshed. Use your passkey again." => "登录页已刷新，请再次使用通行密钥。",
         "Passkey verification failed. Try again." => "通行密钥验证失败，请重试。",
         "The passkey request was canceled or timed out." => "通行密钥请求已取消或超时。",
         "Role" => "角色",
@@ -592,6 +596,7 @@ pub(super) fn chinese(message: &str) -> &str {
         "Too many attempts" => "尝试次数过多",
         "Wait a minute and try again." => "请等待一分钟后重试。",
         "That username or credential could not sign in." => "无法使用该用户名或凭据登录。",
+        "This sign-in form changed. Please sign in again." => "登录页已更新，请重新登录。",
         "Enter a valid IPv4 or IPv6 address or a network-aligned prefix." => {
             "请输入有效的 IPv4、IPv6 地址或主机位全零的网络前缀。"
         }

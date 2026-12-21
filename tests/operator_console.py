@@ -306,6 +306,75 @@ def test_passkey_discovery(fixture, ip):
     )
 
 
+def test_login_recovery(fixture, db, ip, stale, old_csrf):
+    """A pending page can recover, but cannot authorize a login or another action."""
+    form = {"csrf": old_csrf, "username": OWNER, "password": OWNER_RECOVERED}
+    # Structurally valid test input, never a real assertion. Login state must
+    # be checked before attempting to finish an authentication ceremony.
+    passkey = {
+        "begin": {"csrf": old_csrf, "username": OWNER},
+        "finish": {"csrf": old_csrf, "challenge_id": "0" * 64, "credential": {
+            "id": "AA", "rawId": "AA", "type": "public-key",
+            "response": {"authenticatorData": "AA", "clientDataJSON": "AA", "signature": "AA"},
+        }},
+    }
+
+    def check_recovery(client, status):
+        cookie = client.cookie
+        version = db.execute("PRAGMA data_version").fetchone()
+        for origin in (None, "https://outside.example"):
+            client.request("/console/login", origin=origin, form=form, expect=403)
+        for step, payload in passkey.items():
+            path = f"/console/passkeys/login/{step}"
+            client.request(path, json_body=payload, origin="https://outside.example", expect=403)
+            headers, body = client.request(path, json_body=payload, expect=409)
+            assert headers["Content-Type"].startswith("application/json")
+            assert json.loads(body) == {"login": status}
+            assert "Set-Cookie" not in headers
+        for fields in (form, dict(form, username="unknown-operator", password="invalid")):
+            headers, _ = client.request("/console/login", form=fields, expect=303)
+            if status == "authenticated":
+                assert headers["Location"] == "/console/" and "Set-Cookie" not in headers
+                assert client.cookie == cookie
+            else:
+                assert headers["Location"] == "/console/login"
+        # The recovery response is restricted to sign-in routes.
+        client.request("/console/logout", form={"csrf": old_csrf}, expect=403)
+        client.request("/console/passkeys/register/begin", expect=403, json_body={
+            "csrf": old_csrf, "password": OWNER_RECOVERED, "label": "Unused fixture",
+        })
+        assert db.execute("PRAGMA data_version").fetchone() == version
+
+    check_recovery(stale, "expired")
+    stale_cookie = stale.cookie
+    refreshed = console.login_state(stale)
+    assert stale.cookie != stale_cookie and refreshed["csrf"] != old_csrf
+    missing = Client(fixture, ip)
+    check_recovery(missing, "expired")
+    # A state fetch bootstraps a missing page. Rechecks preserve the pending
+    # cookie and match the CSRF in the ordinary form.
+    first = console.login_state(missing)
+    cookie = missing.cookie
+    again = console.login_state(missing)
+    assert missing.cookie == cookie and first["csrf"] == again["csrf"] != old_csrf
+    assert again["expires_in_ms"] <= first["expires_in_ms"]
+    _, page = missing.request("/console/login")
+    assert console.field(page, "csrf") == first["csrf"] and missing.cookie == cookie
+    version = db.execute("PRAGMA data_version").fetchone()
+    _, retry = missing.request("/console/login", form=form, expect=403)
+    assert console.field(retry, "csrf") == first["csrf"] and 'name="username"' in retry
+    for step, payload in passkey.items():
+        missing.request(f"/console/passkeys/login/{step}", json_body=payload, expect=403)
+    assert db.execute("PRAGMA data_version").fetchone() == version
+    headers, _ = missing.request("/console/login", form=dict(form, csrf=first["csrf"]), expect=303)
+    assert headers["Location"] == "/console/" and missing.cookie != cookie
+    console.login_state(missing, signed_in=True)
+    check_recovery(missing, "authenticated")
+    console.login_state(missing, signed_in=True)
+    _, home = missing.request("/console/")
+    missing.request("/console/logout", form={"csrf": console.field(home, "csrf")}, expect=303)
+
+
 def test_preferences(fixture, ip):
     visitor = Client(fixture, ip)
     _, page = visitor.request("/console/login", headers={"Accept-Language": "zh-CN, en;q=0.8"})
@@ -880,12 +949,16 @@ def exercise(fixture):
         viewer = Client(fixture, ip)
         viewer.login(VIEWER, VIEWER_CHANGED, expect=403)
         viewer.login(VIEWER, VIEWER_RESET)
+        stale = Client(fixture, ip)
+        _, login_page = stale.request("/console/login")
+        old_csrf = console.field(login_page, "csrf")
 
     # Trusted host recovery stays durable across a restart. Browser sessions
     # expire along with their serving process.
     fixture.operator_command("operator-recover", VIEWER, OWNER_RECOVERED, expected=1)
     fixture.operator_command("operator-recover", OWNER, OWNER_RECOVERED)
     with fixture.service() as db:
+        test_login_recovery(fixture, db, ip, stale, old_csrf)
         admin.request("/console/", expect=303)
         admin.login(OWNER, OWNER_PASSWORD, expect=403)
         admin.login(OWNER, OWNER_RECOVERED)
