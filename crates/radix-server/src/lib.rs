@@ -75,8 +75,10 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
     {
         return local_admin::run(command, &args.collect::<Vec<_>>());
     }
-    if let Some(command @ ("prune-retention" | "checkpoint" | "backup" | "restore-check")) =
-        flag.as_deref().and_then(|value| value.to_str())
+    if let Some(
+        command @ ("prune-retention" | "checkpoint" | "backup" | "restore-check"
+        | "record-observation"),
+    ) = flag.as_deref().and_then(|value| value.to_str())
     {
         return maintenance::run(command, &args.collect::<Vec<_>>());
     }
@@ -127,11 +129,12 @@ pub fn run_cli(name: &str, package_version: &str) -> ExitCode {
                 local_admin::PROVISION_DEVICE
             );
             println!(
-                "       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nStorage maintenance commands read an administrator token from redirected stdin and never overwrite existing backup or checkpoint targets.",
+                "       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nStorage maintenance commands read an administrator token from redirected stdin and never overwrite existing backup or checkpoint targets.",
                 maintenance::PRUNE_RETENTION,
                 maintenance::CHECKPOINT,
                 maintenance::BACKUP,
-                maintenance::RESTORE_CHECK
+                maintenance::RESTORE_CHECK,
+                maintenance::RECORD_OBSERVATION
             );
         }
         (Some("--config"), Some(path)) if args.next().is_none() => {

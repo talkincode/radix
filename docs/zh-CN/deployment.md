@@ -398,6 +398,14 @@ target/debug/radix-server checkpoint --database data/radix.db --output backup/la
 # 在恢复到空目标路径前，先对照外部独立保存的最新校验清单核验快照新鲜度与完整性。
 target/debug/radix-server restore-check --backup backup/radix-snapshot.db \
   --checkpoint backup/latest.checkpoint.json --restore-to recovered/radix.db < data/admin.token
+
+# 独立记录撤权后的执行观测证据，不将协议回复等同于真实断网。
+target/debug/radix-server record-observation --database data/radix.db \
+  --device lab-a --cert cert-id --kind disconnect_reply --outcome ack \
+  --transport udp --source lab-nas-v4 < data/admin.token
+target/debug/radix-server record-observation --database data/radix.db \
+  --device lab-a --cert cert-id --kind endpoint_ipv4_probe --outcome blocked \
+  --source probe-v4 < data/admin.token
 ```
 
 ## 可选的只读 MCP 接口

@@ -5,7 +5,8 @@ use crate::{
     local_admin::{finish_result, get, parse_pair_args},
 };
 use radix_store::{
-    ConsoleError, RecoveryCheckpoint, RecoveryError, RetentionPolicy, Store, TraceSequence,
+    ConsoleError, ObservationInput, ObservationKind, ObservationOutcome, OperatorAuth,
+    RecoveryCheckpoint, RecoveryError, RetentionPolicy, Store, TraceSequence,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +24,7 @@ pub const PRUNE_RETENTION: &str = "prune-retention --database PATH [--trace-max-
 pub const CHECKPOINT: &str = "checkpoint --database PATH --output FILE";
 pub const BACKUP: &str = "backup --database PATH --output FILE [--checkpoint FILE]";
 pub const RESTORE_CHECK: &str = "restore-check --backup PATH --checkpoint FILE [--restore-to PATH]";
+pub const RECORD_OBSERVATION: &str = "record-observation --database PATH --device ID --cert CERT_ID --kind disconnect_reply|nas_session_removal|endpoint_ipv4_probe|endpoint_ipv6_probe --outcome OUTCOME --source SOURCE [--transport udp|radsec] [--nas NAS_ID] [--grant GRANT_ID] [--detail TEXT] [--observed-at UNIX_SECS]";
 
 const CHECKPOINT_FORMAT_VERSION: u32 = 1;
 
@@ -60,6 +62,8 @@ struct CheckpointDocument {
     audit_digest: String,
     trace_count: u64,
     trace_max_id: Option<i64>,
+    observations_count: u64,
+    observations_digest: String,
     backup_sha256: Option<String>,
 }
 
@@ -107,6 +111,8 @@ impl CheckpointDocument {
             audit_digest: encode_hex(&cp.audit_digest),
             trace_count: cp.trace_count,
             trace_max_id: cp.trace_max_id,
+            observations_count: cp.observations_count,
+            observations_digest: encode_hex(&cp.observations_digest),
             backup_sha256,
         }
     }
@@ -153,6 +159,8 @@ impl CheckpointDocument {
                 audit_digest: decode_hex32(&self.audit_digest).ok_or(err)?,
                 trace_count: self.trace_count,
                 trace_max_id: self.trace_max_id,
+                observations_count: self.observations_count,
+                observations_digest: decode_hex32(&self.observations_digest).ok_or(err)?,
             },
             backup_sha256,
         ))
@@ -218,6 +226,7 @@ pub fn run(command: &str, args: &[OsString]) -> ExitCode {
         "checkpoint" => run_checkpoint(args),
         "backup" => run_backup(args),
         "restore-check" => run_restore_check(args),
+        "record-observation" => run_record_observation(args),
         _ => ExitCode::from(2),
     }
 }
@@ -478,4 +487,130 @@ fn run_restore_check(args: &[OsString]) -> ExitCode {
         Ok(())
     })();
     finish_result("restore verification", result)
+}
+
+fn run_record_observation(args: &[OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("Usage: {RECORD_OBSERVATION}");
+        ExitCode::from(2)
+    };
+    let Ok(pairs) = parse_pair_args(
+        args,
+        &[
+            "--database",
+            "--device",
+            "--cert",
+            "--kind",
+            "--outcome",
+            "--source",
+            "--transport",
+            "--nas",
+            "--grant",
+            "--detail",
+            "--observed-at",
+        ],
+    ) else {
+        return usage();
+    };
+    let (
+        Some(db_path),
+        Some(device_id),
+        Some(cert_id),
+        Some(kind_raw),
+        Some(outcome_raw),
+        Some(source),
+    ) = (
+        get(&pairs, "--database").filter(|p| !p.is_empty()),
+        get(&pairs, "--device").and_then(|v| v.to_str()),
+        get(&pairs, "--cert").and_then(|v| v.to_str()),
+        get(&pairs, "--kind").and_then(|v| v.to_str()),
+        get(&pairs, "--outcome").and_then(|v| v.to_str()),
+        get(&pairs, "--source").and_then(|v| v.to_str()),
+    )
+    else {
+        return usage();
+    };
+    let (Some(kind), Some(outcome)) = (
+        ObservationKind::parse(kind_raw),
+        ObservationOutcome::parse(outcome_raw),
+    ) else {
+        return usage();
+    };
+    let transport = match get(&pairs, "--transport") {
+        Some(v) => match v.to_str() {
+            Some(t @ ("udp" | "radsec")) => Some(t),
+            _ => return usage(),
+        },
+        None => None,
+    };
+    let nas_id = match get(&pairs, "--nas") {
+        Some(v) => match v.to_str() {
+            Some(s) => Some(s),
+            None => return usage(),
+        },
+        None => None,
+    };
+    let grant_id = match get(&pairs, "--grant") {
+        Some(v) => match v.to_str() {
+            Some(s) => Some(s),
+            None => return usage(),
+        },
+        None => None,
+    };
+    let detail = match get(&pairs, "--detail") {
+        Some(v) => match v.to_str() {
+            Some(s) => Some(s),
+            None => return usage(),
+        },
+        None => None,
+    };
+    let observed_at = match get(&pairs, "--observed-at") {
+        Some(v) => match v.to_str().and_then(|s| s.parse::<i64>().ok()) {
+            Some(ts) => Some(ts),
+            None => return usage(),
+        },
+        None => None,
+    };
+
+    let input = ObservationInput {
+        cert_id,
+        device_id,
+        nas_id,
+        grant_id,
+        kind,
+        outcome,
+        transport,
+        source,
+        detail,
+        observed_at,
+    };
+    let result = (|| -> Result<(), &'static str> {
+        let token = operator_token()?;
+        let mut store =
+            Store::open_existing(Path::new(db_path)).map_err(|_| "current database unavailable")?;
+        let record = store
+            .record_enforcement_observation_as(OperatorAuth::Token(&token), &input)
+            .map_err(|err| match err {
+                ConsoleError::Forbidden => "permission denied",
+                ConsoleError::Invalid => "invalid observation parameters",
+                ConsoleError::Conflict => "target not revoked, mismatched or stale timestamp",
+                ConsoleError::Storage => "cannot record observation",
+            })?;
+        println!(
+            "{}",
+            json!({
+                "id": record.id,
+                "device_id": record.device_id,
+                "cert_id": record.cert_id,
+                "kind": record.kind.as_str(),
+                "outcome": record.outcome.as_str(),
+                "transport": record.transport,
+                "source": record.source,
+                "observed_at": record.observed_at,
+                "recorded_at": record.recorded_at,
+            })
+        );
+        Ok(())
+    })();
+    finish_result("record observation", result)
 }

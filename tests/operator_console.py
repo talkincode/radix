@@ -1067,6 +1067,42 @@ def test_console_provisioning_and_recovery(fixture, ip):
         admin.post("/console/devices/users/status", user_id="eve", status="active")
         admin.post("/console/devices/create", device="eve-phone", user_id="eve", vlan=15)
 
+        # Revoke eve-laptop and verify independent enforcement observations render in Console.
+        revoke_review = admin.review("enforcement", device="eve-laptop", reason="lost")
+        admin.apply("enforcement", revoke_review, expect=303)
+        obs_base = [
+            fixture.binary, "record-observation",
+            "--database", str(fixture.path),
+            "--device", "eve-laptop",
+            "--cert", "eve-exp",
+        ]
+        # Viewer token denied.
+        denied = subprocess.run(
+            [*obs_base, "--kind", "disconnect_reply", "--outcome", "ack", "--transport", "udp", "--source", "lab-nas-v4"],
+            input=m3.VIEWER.hex().encode() + b"\n",
+            capture_output=True,
+            timeout=10,
+        )
+        assert denied.returncode == 1, denied.stderr
+        for extra in (
+            ["--kind", "disconnect_reply", "--outcome", "ack", "--transport", "udp", "--source", "lab-nas-v4"],
+            ["--kind", "endpoint_ipv4_probe", "--outcome", "blocked", "--source", "probe-v4"],
+        ):
+            ok = subprocess.run(
+                [*obs_base, *extra],
+                input=m3.ADMIN.hex().encode() + b"\n",
+                capture_output=True,
+                timeout=10,
+            )
+            assert ok.returncode == 0, ok.stderr
+        for reader in (admin, viewer):
+            _, enf = reader.request("/console/enforcement?device=eve-laptop")
+            assert "Ack" in enf and "lab-nas-v4" in enf
+            assert "Blocked" in enf and "probe-v4" in enf
+            # Unrecorded dimensions stay strictly Unknown.
+            assert "Requires independent NAS observation" in enf
+            assert "Requires independent IPv6 probes" in enf
+
 
 def browser_fixture(fixture):
     fixture.initialize()

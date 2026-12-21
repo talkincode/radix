@@ -290,7 +290,7 @@ pub(super) enum PageData {
         choices: DeviceChoices,
     },
     Enforcement {
-        evidence: ConsoleEnforcement,
+        evidence: Box<ConsoleEnforcement>,
         choices: DeviceChoices,
     },
     Diagnostics {

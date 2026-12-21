@@ -731,3 +731,177 @@ fn retention_backup_checkpoint_and_restore_check_cli_contract() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn record_observation_cli_contract() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = std::env::temp_dir().join(format!("radix-cli-obs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let db_path = root.join("live.db");
+    drop(radix_store::Store::open(&db_path).unwrap());
+
+    let run = |args: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_radix-server"));
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(data) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    let help = String::from_utf8(run(&["--help"], None).stdout).unwrap();
+    assert!(help.contains("record-observation"));
+
+    let db = db_path.to_str().unwrap();
+    let admin_token = String::from_utf8(
+        run(
+            &["local-operator-bootstrap", "--database", db, "--id", "adm"],
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let viewer_token = String::from_utf8(
+        run(
+            &[
+                "local-operator-create",
+                "--database",
+                db,
+                "--id",
+                "vw",
+                "--role",
+                "viewer",
+            ],
+            Some(&admin_token),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(
+        run(
+            &[
+                "provision-user",
+                "--database",
+                db,
+                "--id",
+                "alice",
+                "--username",
+                "Alice",
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &[
+                "provision-device",
+                "--database",
+                db,
+                "--id",
+                "dev-a",
+                "--user",
+                "alice",
+                "--vlan",
+                "10",
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .success()
+    );
+
+    // Invalid kind/outcome rejected before touching DB.
+    assert_eq!(
+        run(
+            &[
+                "record-observation",
+                "--database",
+                db,
+                "--device",
+                "dev-a",
+                "--cert",
+                "missing",
+                "--kind",
+                "endpoint_ipv4_probe",
+                "--outcome",
+                "ack",
+                "--source",
+                "lab",
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    // Viewer denied.
+    assert_eq!(
+        run(
+            &[
+                "record-observation",
+                "--database",
+                db,
+                "--device",
+                "dev-a",
+                "--cert",
+                "missing",
+                "--kind",
+                "disconnect_reply",
+                "--outcome",
+                "ack",
+                "--transport",
+                "udp",
+                "--source",
+                "lab",
+            ],
+            Some(&viewer_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    // Unrevoked/missing certificate rejected with conflict.
+    assert_eq!(
+        run(
+            &[
+                "record-observation",
+                "--database",
+                db,
+                "--device",
+                "dev-a",
+                "--cert",
+                "missing",
+                "--kind",
+                "disconnect_reply",
+                "--outcome",
+                "ack",
+                "--transport",
+                "udp",
+                "--source",
+                "lab",
+            ],
+            Some(&admin_token),
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -254,6 +254,7 @@ pub struct ConsoleEnforcement {
     /// Device disable commits, including for devices without credentials.
     pub devices: Vec<ConsoleAudit>,
     pub revocations: Vec<ConsoleRevocation>,
+    pub summary: crate::EnforcementSummary,
 }
 
 #[derive(Debug)]
@@ -363,7 +364,7 @@ fn audit(
                     'operator_passkey_removed','operator_signed_in','device_profile_updated',
                     'local_operator_bootstrapped','local_operator_created','local_operator_rotated',
                     'local_operator_status','user_created','user_enabled','user_disabled','device_created',
-                    'retention_pruned')
+                    'retention_pruned','enforcement_observed')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -913,12 +914,17 @@ impl Store {
                     entry.reason.clear();
                 }
             }
+            let summary = match device {
+                Some(id) => crate::enforcement_obs::latest_for_device(tx, id)?,
+                None => crate::EnforcementSummary::default(),
+            };
             let revocations = window.finish(revocations);
             Ok(Paged {
                 has_next: devices.has_next || revocations.has_next,
                 data: ConsoleEnforcement {
                     devices: devices.data,
                     revocations: revocations.data,
+                    summary,
                 },
             })
         })
@@ -1032,6 +1038,7 @@ mod tests {
         crate::migrate_v9(&mut db)?;
         crate::migrate_v10(&mut db)?;
         crate::migrate_v11(&mut db)?;
+        crate::migrate_v12(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",

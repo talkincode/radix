@@ -575,6 +575,9 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
          DROP TABLE device_profiles;
          DROP TABLE operator_passkeys;
          DROP TABLE browser_operators;
+         DROP TRIGGER keep_enforcement_observation;
+         DROP TRIGGER fixed_enforcement_observation;
+         DROP TABLE enforcement_observations;
          DROP TRIGGER fixed_invitation_recovery;
          ALTER TABLE enrollment_invitations DROP COLUMN recovery;
          PRAGMA user_version=8;",
@@ -598,7 +601,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        12
+        13
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -683,6 +686,9 @@ fn v10_device_profile_migration_is_atomic_and_preserves_credentials() -> Result<
          DROP TABLE device_profiles;
          DROP INDEX trace_access_time;
          CREATE INDEX trace_access_time ON auth_traces(id);
+         DROP TRIGGER keep_enforcement_observation;
+         DROP TRIGGER fixed_enforcement_observation;
+         DROP TABLE enforcement_observations;
          DROP TRIGGER fixed_invitation_recovery;
          ALTER TABLE enrollment_invitations DROP COLUMN recovery;
          PRAGMA user_version=10;",
@@ -752,6 +758,9 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
             FOREIGN KEY (device_id,user_id) REFERENCES devices(id,user_id),
             UNIQUE (token_hash,csr_hash)
          ) STRICT;
+         DROP TRIGGER keep_enforcement_observation;
+         DROP TRIGGER fixed_enforcement_observation;
+         DROP TABLE enforcement_observations;
          DROP TRIGGER fixed_invitation_recovery;
          DROP TABLE enrollment_invitations;
          ALTER TABLE old_invitations RENAME TO enrollment_invitations;
@@ -765,7 +774,47 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        12
+        13
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!("radix-obs-migration-{}.db", std::process::id()));
+    let mut store = Store::open(&path)?;
+    let token = [1; 32];
+    let digest = [2; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('local-admin',?1,'admin',1)",
+        [&Sha256::digest(token)[..]],
+    )?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u','lab-owner','active');
+         INSERT INTO devices VALUES ('d','u','active');
+         INSERT INTO device_policies VALUES ('d',10,1);
+         INSERT INTO policy_history VALUES ('d',1,10);",
+    )?;
+    let approval = store.approve_tls(&token, 0, &digest).unwrap();
+    store.0.execute_batch(
+        "DROP TRIGGER keep_enforcement_observation;
+         DROP TRIGGER fixed_enforcement_observation;
+         DROP TABLE enforcement_observations;
+         PRAGMA user_version=12;",
+    )?;
+    drop(store);
+
+    let store = Store::open_for_tls_service(&path, &digest)?;
+    assert_eq!(store.approved_tls()?, Some(approval));
+    assert_eq!(
+        store
+            .0
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        13
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
