@@ -239,6 +239,7 @@ pub struct ConsoleInvitation {
     pub device_id: String,
     pub renewal: bool,
     pub recovery: bool,
+    pub self_service: bool,
     pub created_at: i64,
     pub expires_at: i64,
     pub issued_at: Option<i64>,
@@ -366,7 +367,7 @@ fn audit(
                     'operator_passkey_removed','operator_signed_in','device_profile_updated',
                     'local_operator_bootstrapped','local_operator_created','local_operator_rotated',
                     'local_operator_status','user_created','user_enabled','user_disabled','device_created',
-                    'retention_pruned','enforcement_observed','external_event_applied')
+                    'device_reassigned','retention_pruned','enforcement_observed','external_event_applied')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
          WHERE (?3 IS NULL OR instr(lower(target),lower(?3))>0)
@@ -454,6 +455,7 @@ impl Store {
                 access,
                 None,
                 None,
+                None,
                 ConsolePage::first(limit.min(5)),
                 true,
             )?;
@@ -505,7 +507,19 @@ impl Store {
         window: ConsolePage,
     ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
         self.console_read(auth, |tx, access| {
-            Ok(readiness::devices(tx, access, query, exact, window, false)?.0)
+            Ok(readiness::devices(tx, access, query, exact, None, window, false)?.0)
+        })
+    }
+
+    /// List devices currently assigned to a specific owner ID.
+    pub fn console_owner_devices_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        owner: &str,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
+        self.console_read(auth, |tx, access| {
+            Ok(readiness::devices(tx, access, None, None, Some(owner), window, false)?.0)
         })
     }
 
@@ -517,7 +531,7 @@ impl Store {
         window: ConsolePage,
     ) -> Result<Paged<Vec<ConsoleDevice>>, ConsoleError> {
         self.console_read(auth, |tx, access| {
-            Ok(readiness::devices(tx, access, query, None, window, true)?.0)
+            Ok(readiness::devices(tx, access, query, None, None, window, true)?.0)
         })
     }
 
@@ -780,7 +794,7 @@ impl Store {
             let certificates = readiness::certificates(tx, device, limit, offset)?;
             let invitations = list(
                 tx,
-                "SELECT i.device_id,i.renewal,i.recovery,i.created_at,i.expires_at,s.issued_at
+                "SELECT i.device_id,i.renewal,i.recovery,i.csr_hash IS NULL,i.created_at,i.expires_at,s.issued_at
                  FROM enrollment_invitations i
                  LEFT JOIN certificate_issuances s ON s.token_hash=i.token_hash
                  WHERE ?1 IS NULL OR i.device_id=?1
@@ -791,9 +805,10 @@ impl Store {
                         device_id: row.get(0)?,
                         renewal: row.get(1)?,
                         recovery: row.get(2)?,
-                        created_at: row.get(3)?,
-                        expires_at: row.get(4)?,
-                        issued_at: row.get(5)?,
+                        self_service: row.get(3)?,
+                        created_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                        issued_at: row.get(6)?,
                     })
                 },
             )?;
@@ -1042,6 +1057,7 @@ mod tests {
         crate::migrate_v11(&mut db)?;
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
+        crate::migrate_v14(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",

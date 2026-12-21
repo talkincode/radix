@@ -28,6 +28,10 @@ pub(super) fn asset(kind: Asset) -> (&'static str, &'static [u8]) {
             "text/javascript; charset=utf-8",
             include_bytes!("../../assets/console/passkeys.js"),
         ),
+        Asset::EnrollScript => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../assets/console/enroll.js"),
+        ),
         Asset::LogoSvg => (
             "image/svg+xml; charset=utf-8",
             include_bytes!("../../assets/console/logo.svg"),
@@ -147,6 +151,7 @@ pub(super) struct Chrome {
 const WORKSPACE: &[Page] = &[
     Page::Overview,
     Page::Diagnostics,
+    Page::Owners,
     Page::Devices,
     Page::Sessions,
     Page::Network,
@@ -166,6 +171,11 @@ fn nav_icon(page: Page) -> &'static str {
         Page::Overview => concat!(
             r#"<svg class="rx-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
             r#"<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>"#,
+            "</svg>"
+        ),
+        Page::Owners => concat!(
+            r#"<svg class="rx-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9.5" r="2.5"/><path d="M16.5 19.5h5a4.5 4.5 0 0 0-3.8-4.4"/>"#,
             "</svg>"
         ),
         Page::Devices => concat!(
@@ -671,6 +681,135 @@ pub(super) fn managed_login(
         ),
         preferences,
         passkeys,
+    )
+}
+
+pub(super) fn enroll_page(preferences: Preferences) -> String {
+    let locale = preferences.locale;
+    let t = |en, zh| match locale {
+        Locale::En => en,
+        Locale::Zh => zh,
+    };
+    standalone(
+        t("Get network certificate", "自助领取网络证书"),
+        &format!(
+            r#"<div id="radix-enroll-app" class="rx-stack">
+<p class="rx-muted">{intro}</p>
+<div class="rx-stack">
+  <label class="rx-field"><span>{code_label}</span>
+    <input id="enroll-token" class="rx-input rx-code" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="{code_ph}">
+  </label>
+  <div class="rx-actions">
+    <button id="enroll-check" class="rx-button" type="button">{check_btn}</button>
+  </div>
+</div>
+<p id="enroll-status" class="rx-notice" hidden></p>
+<section id="enroll-device-card" class="rx-panel rx-stack" hidden>
+  <h2>{confirm_title}</h2>
+  <dl id="enroll-device-facts" class="rx-facts"></dl>
+  <p class="rx-muted">{local_key_note}</p>
+  <div class="rx-actions">
+    <button id="enroll-issue" class="rx-button rx-primary" type="button">{issue_btn}</button>
+  </div>
+</section>
+<section id="enroll-result-card" class="rx-panel rx-stack" hidden>
+  <h2>{done_title}</h2>
+  <p class="rx-muted">{done_note}</p>
+  <label class="rx-field"><span>{pwd_label}</span>
+    <div class="rx-actions">
+      <input id="enroll-p12-password" class="rx-input rx-code" type="text" readonly spellcheck="false">
+      <button id="enroll-copy-pwd" class="rx-button" type="button">{copy_pwd}</button>
+    </div>
+  </label>
+  <div class="rx-stack">
+    <strong>{apple_title}</strong>
+    <p class="rx-muted">{apple_note}</p>
+    <div class="rx-actions">
+      <button id="dl-mobileconfig" class="rx-button" type="button">{dl_apple}</button>
+    </div>
+  </div>
+  <div class="rx-stack">
+    <strong>{win_title}</strong>
+    <p class="rx-muted">{win_note}</p>
+    <div class="rx-actions">
+      <button id="dl-p12" class="rx-button" type="button">{dl_p12}</button>
+    </div>
+  </div>
+  <details>
+    <summary>{linux_title}</summary>
+    <div class="rx-actions">
+      <button id="dl-pem" class="rx-button rx-quiet" type="button">device.pem</button>
+      <button id="dl-key" class="rx-button rx-quiet" type="button">device.key</button>
+      <button id="dl-ca" class="rx-button rx-quiet" type="button">ca.pem</button>
+      <button id="dl-wpa" class="rx-button rx-quiet" type="button">wpa_supplicant.conf</button>
+    </div>
+  </details>
+</section>
+<script src="/console/assets/enroll.js" defer></script>
+</div>"#,
+            intro = t(
+                "Generate your device key locally in this browser and download an installable network certificate package.",
+                "无需命令行。直接在当前浏览器本机生成设备私钥，一键领取并下载可双击安装的网络证书包。"
+            ),
+            code_label = t(
+                "One-time enrollment code",
+                "一次性领证码（通过管理员链接打开时自动填入）"
+            ),
+            code_ph = t(
+                "64-character code from your administrator",
+                "粘贴管理员提供的 64 位领证码"
+            ),
+            check_btn = t("Verify enrollment link", "校验领证链接"),
+            confirm_title = t("Confirm your device", "确认待领证终端"),
+            local_key_note = t(
+                "Your private key is generated inside this browser and never sent to the server.",
+                "安全说明：设备私钥仅在你的本机浏览器中生成，服务器绝不接触私钥。"
+            ),
+            issue_btn = t(
+                "Generate & download network certificate",
+                "一键生成并领取网络证书"
+            ),
+            done_title = t("Certificate ready to install", "证书已生成，请下载安装"),
+            done_note = t(
+                "Save your installer now. This page cannot be reloaded to recover the private key.",
+                "请立即保存下方安装包。关闭或刷新本页后无法再次找回本机私钥。"
+            ),
+            pwd_label = t(
+                "One-time certificate bundle password (for .p12 import)",
+                "证书包导入密码（导入 .p12 时使用，.mobileconfig 已自动内置）"
+            ),
+            copy_pwd = t("Copy password", "复制密码"),
+            apple_title = t(
+                "macOS / iOS / iPadOS (Recommended for Apple)",
+                "macOS / iOS / iPadOS（苹果设备推荐）"
+            ),
+            apple_note = t(
+                "Double-click the downloaded .mobileconfig file to install the CA certificate, your device certificate, and 802.1X settings in one step.",
+                "下载后双击 .mobileconfig 描述文件（macOS 打开“系统设置 → 描述文件”安装），一步完成 CA 信任、客户端证书与有线 802.1X 配置。"
+            ),
+            dl_apple = t(
+                "Download Apple profile (.mobileconfig)",
+                "下载苹果一键描述文件 (.mobileconfig)"
+            ),
+            win_title = t(
+                "Windows / Android / Linux Desktop",
+                "Windows / Android / 通用系统"
+            ),
+            win_note = t(
+                "Double-click the .p12 file and enter the password above to import your certificate and CA chain into the system store.",
+                "下载后双击 .p12 文件，输入上方密码即可一键导入系统证书库。"
+            ),
+            dl_p12 = t(
+                "Download certificate bundle (.p12)",
+                "下载通用证书包 (.p12)"
+            ),
+            linux_title = t(
+                "Linux / Advanced: download individual PEM files",
+                "Linux / 高级用户：分别下载 PEM 证书、私钥与 wpa_supplicant.conf"
+            ),
+        ),
+        preferences,
+        false,
     )
 }
 

@@ -17,6 +17,7 @@ mod operators;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Filters<'a> {
+    pub(super) owner: Option<&'a str>,
     pub(super) device: Option<&'a str>,
     pub(super) session: Option<i64>,
     pub(super) nas: Option<&'a str>,
@@ -42,6 +43,7 @@ impl Filters<'_> {
         let number = self.page.map(|number| number.to_string());
         let snapshot = self.snapshot.map(|snapshot| snapshot.to_string());
         let fields = [
+            ("owner", self.owner),
             ("device", self.device),
             ("session", session.as_deref()),
             ("nas", self.nas),
@@ -208,6 +210,7 @@ impl Context<'_> {
         }
         let mut filters = self.filters;
         let target = match page {
+            Page::Owners if filters.owner.take().is_some() => page,
             Page::Devices | Page::Credentials | Page::Policies | Page::Enforcement
                 if filters.device.take().is_some() =>
             {
@@ -270,6 +273,11 @@ pub(super) enum PageData {
         summary: Option<ConsoleAccessSummary>,
         switches: Vec<String>,
     },
+    Owners {
+        rows: Vec<ConsoleUser>,
+        selected: Option<ConsoleUser>,
+        devices: Vec<ConsoleDevice>,
+    },
     Devices {
         rows: Vec<ConsoleDevice>,
         users: Vec<ConsoleUser>,
@@ -326,6 +334,8 @@ pub(super) enum PageData {
         device: String,
         token: Zeroizing<String>,
         ttl_secs: u64,
+        self_service: bool,
+        console_origin: String,
     },
 }
 
@@ -339,7 +349,7 @@ pub(super) enum Review {
     },
     Invitation {
         device: ConsoleDevice,
-        csr_sha256: String,
+        csr_sha256: Option<String>,
         ttl_secs: u64,
         renewal: bool,
         recovery: bool,
@@ -354,6 +364,10 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     let locale = context.preferences.locale;
     let (title, description) = match page {
         Page::Overview => ("Access overview", ""),
+        Page::Owners => (
+            "Owners",
+            "Manage device owners, inspect their assigned devices, and control account status.",
+        ),
         Page::Devices => (
             "Devices",
             "Find devices and check their last sign-in, certificates and assigned network.",
@@ -396,6 +410,10 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
     };
 
     let device_heading = match &data {
+        PageData::Owners {
+            selected: Some(owner),
+            ..
+        } => Some((owner.username.clone(), owner.id.clone())),
         PageData::Devices {
             selected: Some(device),
             ..
@@ -435,6 +453,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             summary,
             switches,
         } => operations::overview(overview, summary.as_ref(), &switches, context),
+        PageData::Owners {
+            rows,
+            selected,
+            devices,
+        } => inventory::owners(&rows, selected.as_ref(), &devices, context),
         PageData::Devices {
             rows,
             users,
@@ -490,7 +513,16 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             device,
             token,
             ttl_secs,
-        } => changes::invitation(&device, &token, ttl_secs, context),
+            self_service,
+            console_origin,
+        } => changes::invitation(
+            &device,
+            &token,
+            ttl_secs,
+            self_service,
+            &console_origin,
+            context,
+        ),
     });
     body.push_str("</div>");
     let (title, description, badges) = match &device_heading {
@@ -615,6 +647,7 @@ fn link(href: &str, label: &str, class: &str) -> String {
 pub(super) fn back_link(page: Page, href: &str, locale: Locale) -> String {
     let label = locale.text(match page {
         Page::Overview => "Back to overview",
+        Page::Owners => "Back to owners",
         Page::Devices => "Back to devices",
         Page::Sessions => "Back to sessions",
         Page::Network => "Back to network",
@@ -865,10 +898,11 @@ mod tests {
         for label in [
             "接入概览",
             "接入诊断",
-            "终端与人员",
+            "持有人",
+            "终端设备",
             "会话记录",
             "交换机与 AP",
-            "证书与接入",
+            "证书签发",
             "VLAN 策略",
             "吊销与断网",
             "操作审计",

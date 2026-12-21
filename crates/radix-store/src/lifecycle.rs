@@ -350,6 +350,110 @@ impl Store {
         Ok(())
     }
 
+    /// Reassign an existing device to a different active owner.
+    /// Atomically revokes all unrevoked certificates on the device, removes unredeemed
+    /// invitations for the device, preserves historical certificate bindings for audit,
+    /// and updates the current owner in `devices`.
+    pub fn reassign_device_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device_id: &str,
+        new_user_id: &str,
+    ) -> Result<u64, ConsoleError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
+        let device_id = valid_id(device_id, 64)?;
+        let new_user_id = valid_id(new_user_id, 64)?;
+        let current_user_id: String = tx
+            .query_row(
+                "SELECT user_id FROM devices WHERE id=?1",
+                [device_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ConsoleError::Conflict)?;
+        if current_user_id == new_user_id {
+            return Err(ConsoleError::Conflict);
+        }
+        let target_active: bool = tx
+            .query_row(
+                "SELECT status='active' FROM users WHERE id=?1",
+                [new_user_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ConsoleError::Conflict)?;
+        if !target_active {
+            return Err(ConsoleError::Conflict);
+        }
+        let revoked = tx.execute(
+            "INSERT INTO certificate_revocations(cert_id,actor,reason,revoked_at)
+             SELECT c.id,?2,'reassigned',unixepoch()
+             FROM certificates c
+             WHERE c.device_id=?1
+               AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)",
+            params![device_id, &actor],
+        )? as u64;
+        tx.execute(
+            "DELETE FROM enrollment_invitations
+             WHERE device_id=?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM certificate_issuances ci
+                   WHERE ci.token_hash=enrollment_invitations.token_hash
+               )",
+            [device_id],
+        )?;
+        if tx.execute(
+            "UPDATE devices SET user_id=?2 WHERE id=?1",
+            params![device_id, new_user_id],
+        )? != 1
+        {
+            return Err(ConsoleError::Storage);
+        }
+        audit(
+            &tx,
+            &actor,
+            "device_reassigned",
+            device_id,
+            &format!("from={current_user_id} to={new_user_id}"),
+        )?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Fetch one owner record by exact ID.
+    pub fn console_user_detail<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        user_id: &str,
+    ) -> Result<Option<ConsoleUser>, ConsoleError> {
+        let tx = self.0.unchecked_transaction()?;
+        let _operator =
+            crate::operators::resolve_operator(&tx, auth.into())?.ok_or(ConsoleError::Forbidden)?;
+        check_text(Some(user_id))?;
+        let row = tx
+            .query_row(
+                "SELECT u.id,u.username,u.status='active',count(d.id)
+                 FROM users u LEFT JOIN devices d ON d.user_id=u.id
+                 WHERE u.id=?1
+                 GROUP BY u.id",
+                [user_id],
+                |row| {
+                    Ok(ConsoleUser {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                        active: row.get(2)?,
+                        device_count: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(row)
+    }
+
     /// Page registered device owners for inventory management.
     pub fn console_users_page<'a>(
         &self,
@@ -411,6 +515,7 @@ mod tests {
         crate::migrate_v11(&mut db)?;
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
+        crate::migrate_v14(&mut db)?;
         Ok(Store(db))
     }
 

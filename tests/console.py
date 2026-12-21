@@ -28,6 +28,7 @@ COOKIE = f"__Host-radix-console-{management.PORT}"
 NEW_DEVICE = "enrollment-lab"
 PAGES = {
     "": "Access overview",
+    "owners": "Owners",
     "devices": "Devices",
     "sessions": "Sessions",
     "network": "Network",

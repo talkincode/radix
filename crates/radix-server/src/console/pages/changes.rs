@@ -73,9 +73,15 @@ pub(super) fn credentials(
                 ),
                 locale
                     .text(if invitation.recovery {
-                        "Recovery re-enrollment"
+                        if invitation.self_service {
+                            "Recovery link"
+                        } else {
+                            "Recovery re-enrollment"
+                        }
                     } else if invitation.renewal {
                         "Renewal"
+                    } else if invitation.self_service {
+                        "Self-service link"
                     } else {
                         "First enrollment"
                     })
@@ -107,31 +113,57 @@ pub(super) fn credentials(
             })
         )
     } else if can_issue {
+        let ticket_form = format!(
+            r#"<form class="rx-stack" method="post" action="/console/credentials/review">{}
+            <input type="hidden" name="mode" value="ticket">
+            {device_field}
+            <label class="rx-field"><span>{lifetime}</span>
+              <select class="rx-input" name="ttl_secs">
+                <option value="900" selected>{ttl15}</option>
+                <option value="1800">{ttl30}</option>
+                <option value="3600">{ttl60}</option>
+              </select>
+            </label>
+            <label class="rx-check"><input type="checkbox" name="allow_expired" value="on"><span>{recovery}</span></label>
+            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit_link}</button></div></form>"#,
+            context.review_fields(Page::Credentials),
+            device_field = device_field(context, Page::Credentials, choices, false),
+            lifetime = locale.text("Link validity"),
+            ttl15 = locale.text("15 minutes (recommended)"),
+            ttl30 = locale.text("30 minutes"),
+            ttl60 = locale.text("1 hour"),
+            recovery = locale
+                .text("Allow recovery re-enrollment when all prior certificates have expired"),
+            submit_link = locale.text("Create one-click enrollment link"),
+        );
         let gen_cmd = "openssl ecparam -name prime256v1 -genkey -noout -out device.key && openssl req -new -key device.key -subj \"/CN=device\" -out device.csr && cat device.csr";
-        format!(
-            r#"<div class="rx-stack">
+        let advanced_csr_form = format!(
+            r#"<details><summary>{adv_title}</summary><div class="rx-stack">
+            <p class="rx-muted">{adv_note}</p>
             <div class="rx-field">
               <span>{step1}</span>
               <textarea class="rx-input rx-code" rows="2" readonly spellcheck="false">{gen_cmd}</textarea>
-              <small class="rx-muted">{step1_hint}</small>
             </div>
             <form class="rx-stack" method="post" action="/console/credentials/review">{}
-            {device_field}
+            <input type="hidden" name="mode" value="csr">
+            {device_field_adv}
             <label class="rx-field"><span>{digest}</span><textarea class="rx-input rx-code" name="csr_sha256" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE REQUEST-----&#10;...&#10;-----END CERTIFICATE REQUEST-----" required></textarea><small class="rx-muted">{digest_hint}</small></label>
-            <label class="rx-field"><span>{lifetime}</span><input class="rx-input" type="number" name="ttl_secs" min="1" max="3600" value="600" required></label>
+            <label class="rx-field"><span>{lifetime_sec}</span><input class="rx-input" type="number" name="ttl_secs" min="1" max="3600" value="600" required></label>
             <label class="rx-check"><input type="checkbox" name="allow_expired" value="on"><span>{recovery}</span></label>
-            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form></div>"#,
+            <div class="rx-actions"><button class="rx-button" type="submit">{submit_csr}</button></div></form></div></details>"#,
             context.review_fields(Page::Credentials),
+            adv_title = locale.text("Advanced: Pre-approve CSR digest (CLI / mTLS renewal)"),
+            adv_note = locale.text("For mTLS certificate renewal or strict out-of-band CSR digest approval."),
             step1 = locale.text("Step 1 — Generate an ECDSA P-256 key and CSR on the device"),
-            step1_hint = locale.text("The private key stays on the device. Only ECDSA P-256 (prime256v1) CSRs are accepted."),
-            device_field = device_field(context, Page::Credentials, choices, false),
+            device_field_adv = device_field(context, Page::Credentials, choices, false),
             digest = locale.text("Step 2 — Paste the PEM CSR (or 64-hex DER SHA-256 digest)"),
             digest_hint = locale.text("PEM CSRs are verified automatically for ECDSA P-256 and hashed in canonical DER form."),
-            lifetime = locale.text("Lifetime (seconds)"),
+            lifetime_sec = locale.text("Lifetime (seconds)"),
             recovery = locale
                 .text("Allow recovery re-enrollment when all prior certificates have expired"),
-            submit = locale.text("Review invitation"),
-        )
+            submit_csr = locale.text("Review invitation"),
+        );
+        format!(r#"<div class="rx-stack">{ticket_form}{advanced_csr_form}</div>"#)
     } else if context.configured_enrollment {
         format!(
             "<p>{}</p>",
@@ -154,10 +186,10 @@ pub(super) fn credentials(
             String::new()
         };
         format!(
-            r#"<details open><summary>{title}</summary><div class="rx-stack">
-            {loopback_warn}<p class="rx-muted">{note}</p>{form}</div></details>"#,
-            title = locale.text("Prepare an invitation"),
-            note = locale.text("Verify the owner, exact device ID and signing request digest through a trusted channel."),
+            r#"<div class="rx-stack"><h3>{title}</h3>
+            {loopback_warn}<p class="rx-muted">{note}</p>{form}</div>"#,
+            title = locale.text("Issue a device certificate"),
+            note = locale.text("Send a one-time link to the device owner. Their browser generates the private key locally and downloads an installable .mobileconfig or .p12 package — no command line needed."),
         )
     } else {
         format!(r#"<div class="rx-muted">{form}</div>"#)
@@ -726,35 +758,46 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             ttl_secs,
             renewal,
             recovery,
-        } => (
-            Page::Credentials,
-            if recovery {
-                "Review recovery invitation"
-            } else if renewal {
-                "Review renewal invitation"
+        } => {
+            let mut details = Vec::new();
+            if let Some(ref digest) = csr_sha256 {
+                details.push(("Verified signing request digest", code(digest)));
             } else {
-                "Review enrollment invitation"
-            },
-            device_facts(
-                locale,
-                &device.id,
-                Some(&device),
-                &[
-                    ("Verified signing request digest", code(&csr_sha256)),
-                    ("Lifetime (seconds)", ttl_secs.to_string()),
-                ],
-            ),
-            if recovery {
+                details.push((
+                    "Enrollment mode",
+                    escape(locale.text("One-time self-service link (key generated on device)")),
+                ));
+            }
+            details.push(("Lifetime (seconds)", ttl_secs.to_string()));
+            let effect = if csr_sha256.is_none() {
+                if recovery {
+                    "All prior certificates for this device have expired. The one-time link lets the owner generate a fresh P-256 key in their browser and download an installer once."
+                } else {
+                    "The one-time link lets the owner open a web page, generate a private key locally in their browser, and download an installable .mobileconfig or .p12 certificate package."
+                }
+            } else if recovery {
                 "All prior certificates for this unrevoked device have expired. Only the exact reviewed signing request can redeem this recovery invitation."
             } else if renewal {
                 "The device must present its current valid credential and the exact reviewed signing request."
             } else {
                 "Only the exact reviewed signing request can redeem the invitation."
-            },
-            "Issue invitation",
-            false,
-            device,
-        ),
+            };
+            (
+                Page::Credentials,
+                if recovery {
+                    "Review recovery invitation"
+                } else if renewal {
+                    "Review renewal invitation"
+                } else {
+                    "Review enrollment invitation"
+                },
+                device_facts(locale, &device.id, Some(&device), &details),
+                effect,
+                "Issue invitation",
+                false,
+                device,
+            )
+        }
         Review::Revocation { device, reason } => (
             Page::Enforcement,
             "Review local revocation",
@@ -806,6 +849,8 @@ pub(super) fn invitation(
     device: &str,
     token: &str,
     ttl_secs: u64,
+    self_service: bool,
+    console_origin: &str,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
@@ -823,10 +868,53 @@ pub(super) fn invitation(
     let enroll_url = context
         .enrollment_url
         .unwrap_or("https://<SERVER>:<PORT>/v1/enroll");
+    let wpa_conf = "ctrl_interface=/run/wpa_supplicant\nap_scan=0\nnetwork={\n  key_mgmt=IEEE8021X\n  eap=TLS\n  identity=\"anonymous@radix.local\"\n  ca_cert=\"/etc/radix/ca.pem\"\n  client_cert=\"/etc/radix/device.pem\"\n  private_key=\"/etc/radix/device.key\"\n  eapol_flags=0\n}";
+    if self_service {
+        let share_url = format!("{console_origin}/enroll#{token}");
+        let qr_markup = super::super::qr::svg(&share_url).unwrap_or_default();
+        let headless_cmd = format!(
+            "openssl ecparam -name prime256v1 -genkey -noout -out device.key && \\\nopenssl req -new -key device.key -subj \"/CN={device}\" -outform DER -out device.csr.der && \\\ncurl --cacert ca.pem -X POST {enroll_url} -H \"Authorization: Bearer {token}\" -H \"Content-Type: application/pkcs10\" --data-binary @device.csr.der -o device.der && \\\nopenssl x509 -inform DER -in device.der -out device.pem"
+        );
+        return panel(
+            locale,
+            "Enrollment link ready",
+            "Send this one-time link or QR code to the device owner. It is shown only once and expires automatically.",
+            &format!(
+                r#"<div class="rx-stack">{status}
+                <div class="rx-field">
+                  <span>{link_label}</span>
+                  <textarea id="rx-share-link" class="rx-input rx-code" rows="2" readonly spellcheck="false" autocomplete="off">{share_url}</textarea>
+                  <div class="rx-actions">
+                    <button class="rx-button rx-primary" type="button" data-copy-target="rx-share-link" data-copied="{copied}">{copy_btn}</button>
+                    <a class="rx-button" href="/console/ca.pem" download="radix-ca.pem">{ca_dl}</a>
+                  </div>
+                </div>
+                <div class="rx-field"><span>{qr_label}</span><div>{qr_markup}</div></div>
+                <details><summary>{headless_title}</summary><div class="rx-stack">
+                  <p class="rx-muted">{headless_note}</p>
+                  <textarea id="rx-headless-cmd" class="rx-input rx-code" rows="5" readonly spellcheck="false">{headless_cmd}</textarea>
+                  <div class="rx-actions"><button class="rx-button rx-quiet" type="button" data-copy-target="rx-headless-cmd" data-copied="{copied}">{copy_cmd}</button></div>
+                  <label class="rx-field"><span>{wpa_label}</span><textarea class="rx-input rx-code" rows="9" readonly spellcheck="false">{wpa_conf}</textarea></label>
+                </div></details>
+                <div class="rx-actions">{close}</div></div>"#,
+                share_url = escape(&share_url),
+                headless_cmd = escape(&headless_cmd),
+                wpa_conf = escape(wpa_conf),
+                link_label = locale.text("One-click self-enrollment link (send to device owner)"),
+                copy_btn = locale.text("Copy enrollment link"),
+                copied = escape(locale.text("Copied!")),
+                ca_dl = locale.text("Download CA certificate (ca.pem)"),
+                qr_label = locale.text("Or scan with phone / tablet / laptop camera"),
+                headless_title = locale.text("Headless Linux / Raspberry Pi: single-command enrollment"),
+                headless_note = locale.text("Copy ca.pem to the device first, then run this single command — no CSR copy-paste needed."),
+                copy_cmd = locale.text("Copy command"),
+                wpa_label = locale.text("Wired 802.1X wpa_supplicant.conf template"),
+            ),
+        );
+    }
     let curl_cmd = format!(
         "openssl req -in device.csr -outform DER -out device.csr.der && \\\ncurl --cacert ca.pem -X POST {enroll_url} \\\n  -H \"Authorization: Bearer {token}\" \\\n  -H \"Content-Type: application/pkcs10\" \\\n  --data-binary @device.csr.der \\\n  -o device.der && openssl x509 -inform DER -in device.der -out device.pem"
     );
-    let wpa_conf = "ctrl_interface=/run/wpa_supplicant\nap_scan=0\nnetwork={\n  key_mgmt=IEEE8021X\n  eap=TLS\n  identity=\"anonymous@radix.local\"\n  ca_cert=\"/etc/radix/ca.pem\"\n  client_cert=\"/etc/radix/device.pem\"\n  private_key=\"/etc/radix/device.key\"\n  eapol_flags=0\n}";
     panel(
         locale,
         "Invitation issued",

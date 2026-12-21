@@ -1,6 +1,7 @@
 """Managed identities, delegated permissions and record lists over browser HTTPS."""
 
 import argparse
+import base64
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from html import unescape
@@ -22,6 +23,7 @@ from urllib.parse import parse_qs, urldefrag, urlencode, urlsplit
 from urllib.request import urlopen
 
 import console
+import enrollment
 import m1
 import m2
 import m3
@@ -1066,6 +1068,102 @@ def test_console_provisioning_and_recovery(fixture, ip):
         admin.post("/console/devices/create", device="eve-phone", user_id="eve", vlan=15, expect=409)
         admin.post("/console/devices/users/status", user_id="eve", status="active")
         admin.post("/console/devices/create", device="eve-phone", user_id="eve", vlan=15)
+
+        # Verify separate Owners menu and detail page, device reassignment, and one-click self-enrollment.
+        _, owners_page = admin.request("/console/owners")
+        assert "Eve" in owners_page and "/console/owners/create" in owners_page
+        _, eve_detail = admin.request("/console/owners?owner=eve")
+        assert "eve-laptop" in eve_detail and "eve-phone" in eve_detail
+
+        # Create second owner Frank and test one-click web self-enrollment for eve-phone (no CSR upfront).
+        admin.post("/console/owners/create", user_id="frank", username="Frank")
+        _, ticket_review = admin.post(
+            "/console/credentials/review",
+            device="eve-phone",
+            mode="ticket",
+            ttl_secs=900,
+            expect=200,
+        )
+        assert "One-time self-service link" in ticket_review
+        ticket_conf = console.field(ticket_review, "confirmation")
+        _, ticket_issued = admin.post("/console/credentials/apply", confirmation=ticket_conf, expect=200)
+        assert "Enrollment link ready" in ticket_issued and 'class="rx-qr"' in ticket_issued
+        link_match = re.search(r"/enroll#([a-f0-9]{64})", ticket_issued)
+        assert link_match, "Expected one-click enrollment URL"
+        self_token = link_match[1]
+
+        # Unauthenticated device browser opens /enroll, inspects metadata, and redeems a client P-256 CSR.
+        anon = Client(fixture, ip)
+        _, enroll_html = anon.request("/enroll")
+        assert "/console/assets/enroll.js" in enroll_html
+        _, enroll_js = anon.request("/console/assets/enroll.js")
+        assert "buildPkcs12" in enroll_js and "buildMobileconfig" in enroll_js
+        _, info_raw = anon.request("/enroll/info", json_body={"token": self_token})
+        info_json = json.loads(info_raw)
+        assert info_json["device_id"] == "eve-phone"
+        assert info_json["owner_username"] == "Eve"
+        assert info_json["vlan"] == 15
+
+        self_csr = enrollment.csr(fixture.root, "self-eve-phone")
+        _, redeem_raw = anon.request(
+            "/enroll/redeem",
+            json_body={"token": self_token, "csr_der_b64": base64.b64encode(self_csr).decode()},
+        )
+        redeem_json = json.loads(redeem_raw)
+        assert redeem_json["device_id"] == "eve-phone" and "BEGIN CERTIFICATE" in redeem_json["cert_pem"]
+        cert_der = base64.b64decode(redeem_json["cert_der_b64"])
+        installed_self = enrollment.install(fixture.root, "self-eve-phone", cert_der, "ca")
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=installed_self, expected_vlan=15)
+
+        # Spent self-enrollment link cannot be reused or looked up again.
+        anon.request("/enroll/info", json_body={"token": self_token}, expect=403)
+        other_csr = enrollment.csr(fixture.root, "self-eve-phone-replay")
+        anon.request(
+            "/enroll/redeem",
+            json_body={"token": self_token, "csr_der_b64": base64.b64encode(other_csr).decode()},
+            expect=403,
+        )
+
+        # Reassign eve-phone from Eve to Frank: viewer denied, admin succeeds, Eve's cert auto-revoked,
+        # historical ownership retained, and Frank can self-enroll cleanly.
+        viewer.post("/console/devices/reassign", device="eve-phone", user_id="frank", expect=403)
+        admin.post("/console/devices/reassign", device="eve-phone", user_id="frank")
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=installed_self, expected="reject_unregistered")
+        assert db.execute(
+            "SELECT reason FROM certificate_revocations WHERE cert_id=?",
+            (installed_self,),
+        ).fetchone() == ("reassigned",)
+        assert db.execute("SELECT user_id FROM devices WHERE id='eve-phone'").fetchone() == ("frank",)
+        assert db.execute("SELECT user_id FROM certificates WHERE device_id='eve-phone'").fetchone() == ("eve",)
+        _, frank_detail = admin.request("/console/owners?owner=frank")
+        assert "eve-phone" in frank_detail
+
+        # Frank receives a fresh one-click self-enrollment link for eve-phone and authenticates on VLAN 15.
+        _, frank_review = admin.post(
+            "/console/credentials/review",
+            device="eve-phone",
+            mode="ticket",
+            ttl_secs=900,
+            expect=200,
+        )
+        _, frank_issued = admin.post(
+            "/console/credentials/apply",
+            confirmation=console.field(frank_review, "confirmation"),
+            expect=200,
+        )
+        frank_token = re.search(r"/enroll#([a-f0-9]{64})", frank_issued)[1]
+        frank_csr = enrollment.csr(fixture.root, "self-frank-phone")
+        _, frank_redeem_raw = anon.request(
+            "/enroll/redeem",
+            json_body={"token": frank_token, "csr_der_b64": base64.b64encode(frank_csr).decode()},
+        )
+        frank_cert = enrollment.install(
+            fixture.root,
+            "self-frank-phone",
+            base64.b64decode(json.loads(frank_redeem_raw)["cert_der_b64"]),
+            "ca",
+        )
+        m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert, expected_vlan=15)
 
         # Revoke eve-laptop and verify independent enforcement observations render in Console.
         revoke_review = admin.review("enforcement", device="eve-laptop", reason="lost")

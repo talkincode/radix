@@ -6,10 +6,11 @@ pub(super) fn chinese(message: &str) -> &str {
         "Access control" => "接入控制",
         "Operations" => "系统管理",
         "Overview" => "接入概览",
-        "Devices" => "终端与人员",
+        "Owners" => "持有人",
+        "Devices" => "终端设备",
         "Sessions" => "会话记录",
         "Network" => "交换机与 AP",
-        "Credentials" => "证书与接入",
+        "Credentials" => "证书签发",
         "Policies" => "VLAN 策略",
         "Enforcement" => "吊销与断网",
         "Diagnostics" => "接入诊断",
@@ -797,6 +798,86 @@ pub(super) fn chinese(message: &str) -> &str {
             "宿主机断网与观测录入 CLI 命令（复制执行）"
         }
         "Invalid certificate request (CSR)" => "证书请求（CSR）无效",
+        "Back to owners" => "返回持有人列表",
+        "Manage device owners, inspect their assigned devices, and control account status." => {
+            "独立管理设备持有人、查看名下终端并控制账号启用状态。"
+        }
+        "Owner name or ID" => "持有人姓名或编号",
+        "Registered owners" => "持有人列表",
+        "One owner can hold multiple devices. Disabling an owner blocks future access for all of their devices." => {
+            "一位持有人可名下挂多台终端设备；停用持有人将阻止其名下所有终端继续认证。"
+        }
+        "No owners match this filter." => "没有匹配的持有人。",
+        "Add an owner" => "添加新持有人",
+        "Create a person or account before assigning devices to them." => {
+            "先创建持有人，即可在持有人详情或终端设备页为其分配终端。"
+        }
+        "Owner details" => "持有人详情",
+        "Assigned devices" => "名下终端设备",
+        "Disable owner" => "停用持有人",
+        "Enable owner" => "启用持有人",
+        "No devices are currently assigned to this owner." => "该持有人名下暂无终端设备。",
+        "Add device for this owner" => "为该持有人登记新终端",
+        "Manage owners" => "前往管理持有人",
+        "Register a new device" => "登记新终端设备",
+        "Assign the device to an active owner and choose its initial VLAN. Owners are managed separately under Owners." => {
+            "为新终端选择当前持有人与初始 VLAN；如需新增或管理持有人请前往“持有人”菜单。"
+        }
+        "Reassign device to another owner" => "变更持有人（终端调拨）",
+        "Reassigning automatically revokes the current owner's active certificates on this device and cancels unused enrollment links. Historical certificate ownership is preserved for audit." => {
+            "调拨后系统会自动吊销原持有人在此终端上的全部有效证书，并作废未使用的领证链接；原证书历史归属完整保留用于审计。"
+        }
+        "New owner" => "新持有人",
+        "Confirm reassignment" => "确认变更持有人",
+        "Device reassigned. Previous owner's active certificates were revoked." => {
+            "终端持有人已变更，原持有人的有效证书已自动吊销。"
+        }
+        "Device reassigned to the new owner." => "终端持有人已变更。",
+        "Device reassigned" => "已变更终端持有人",
+        "Self-service link" => "自助领证链接",
+        "Recovery link" => "恢复领证链接",
+        "Link validity" => "领证链接有效期",
+        "15 minutes (recommended)" => "15 分钟（推荐）",
+        "30 minutes" => "30 分钟",
+        "1 hour" => "1 小时",
+        "Create one-click enrollment link" => "一键生成领证链接",
+        "Advanced: Pre-approve CSR digest (CLI / mTLS renewal)" => {
+            "高级模式：预审 CSR 指纹（命令行 / mTLS 续签）"
+        }
+        "For mTLS certificate renewal or strict out-of-band CSR digest approval." => {
+            "仅在 mTLS 续签或需要带外严格核验 CSR 指纹时使用；普通员工接入请直接用上方一键链接。"
+        }
+        "Issue a device certificate" => "为终端签发接入证书",
+        "Send a one-time link to the device owner. Their browser generates the private key locally and downloads an installable .mobileconfig or .p12 package — no command line needed." => {
+            "生成一次性领证链接发给持有人，对方在浏览器点一下即可本机生成私钥并下载双击可装的 .mobileconfig / .p12 证书包，无需任何命令行操作。"
+        }
+        "Enrollment mode" => "签发方式",
+        "One-time self-service link (key generated on device)" => {
+            "一次性自助领证链接（终端浏览器本地生成私钥）"
+        }
+        "All prior certificates for this device have expired. The one-time link lets the owner generate a fresh P-256 key in their browser and download an installer once." => {
+            "该终端旧证书已全部过期。通过此一次性链接，持有人可在浏览器本地重新生成密钥并下载新证书包。"
+        }
+        "The one-time link lets the owner open a web page, generate a private key locally in their browser, and download an installable .mobileconfig or .p12 certificate package." => {
+            "持有人打开此一次性链接后，浏览器会在本机生成私钥并自动完成领证，直接下载 .mobileconfig（macOS/iOS）或 .p12（Windows/Android）安装包。"
+        }
+        "Enrollment link ready" => "领证链接已生成",
+        "Send this one-time link or QR code to the device owner. It is shown only once and expires automatically." => {
+            "请将下方一次性链接或二维码发给设备持有人；该链接仅展示一次，过期或使用后自动失效。"
+        }
+        "One-click self-enrollment link (send to device owner)" => {
+            "一次性自助领证链接（直接发给持有人）"
+        }
+        "Copy enrollment link" => "复制领证链接",
+        "Copied!" => "已复制！",
+        "Or scan with phone / tablet / laptop camera" => "或使用手机 / 平板扫码直接领证",
+        "Headless Linux / Raspberry Pi: single-command enrollment" => {
+            "无桌面 Linux / 树莓派终端：单条一键领证命令"
+        }
+        "Copy ca.pem to the device first, then run this single command — no CSR copy-paste needed." => {
+            "先将 ca.pem 放到终端，再执行这一条命令即可自动本地生密钥并领证，无需来回复制 CSR。"
+        }
+        "Copy command" => "复制命令",
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
         "Enforcement observation recorded" => "已记录执行观测证据",

@@ -26,6 +26,7 @@ pub(super) enum Asset {
     Styles,
     Script,
     PasskeyScript,
+    EnrollScript,
     LogoSvg,
     FaviconSvg,
     FaviconIco,
@@ -51,6 +52,9 @@ pub(super) enum Endpoint {
     Inventory(InventoryRoute),
     Asset(Asset),
     EnrollmentCa,
+    EnrollPage,
+    EnrollInfo,
+    EnrollRedeem,
     Preferences,
     Operator(OperatorRoute),
     Passkey(PasskeyRoute),
@@ -62,6 +66,7 @@ pub(super) enum InventoryRoute {
     CreateUser,
     UserStatus,
     CreateDevice,
+    ReassignDevice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,6 +215,8 @@ pub(crate) fn is_console(raw: &[u8]) -> bool {
         path == b"/"
             || path == b"/console"
             || path.starts_with(b"/console/")
+            || path == b"/enroll"
+            || path.starts_with(b"/enroll/")
             || path == b"/favicon.ico"
             || path == b"/apple-touch-icon.png"
     })
@@ -241,8 +248,15 @@ impl Request {
                 "/console/diagnostics" => Endpoint::Diagnostics,
                 "/console/devices/profile" => Endpoint::DeviceProfile,
                 "/console/devices/create" => Endpoint::Inventory(InventoryRoute::CreateDevice),
-                "/console/devices/users/create" => Endpoint::Inventory(InventoryRoute::CreateUser),
-                "/console/devices/users/status" => Endpoint::Inventory(InventoryRoute::UserStatus),
+                "/console/devices/reassign" => Endpoint::Inventory(InventoryRoute::ReassignDevice),
+                "/console/devices/users/create" | "/console/owners/create" => {
+                    Endpoint::Inventory(InventoryRoute::CreateUser)
+                }
+                "/console/devices/users/status" | "/console/owners/status" => {
+                    Endpoint::Inventory(InventoryRoute::UserStatus)
+                }
+                "/enroll/info" => Endpoint::EnrollInfo,
+                "/enroll/redeem" => Endpoint::EnrollRedeem,
                 "/console/policies/review" => Endpoint::Review(Page::Policies),
                 "/console/credentials/review" => Endpoint::Review(Page::Credentials),
                 "/console/enforcement/review" => Endpoint::Review(Page::Enforcement),
@@ -274,6 +288,7 @@ impl Request {
                 "/console/assets/console.css" => Endpoint::Asset(Asset::Styles),
                 "/console/assets/console.js" => Endpoint::Asset(Asset::Script),
                 "/console/assets/passkeys.js" => Endpoint::Asset(Asset::PasskeyScript),
+                "/console/assets/enroll.js" => Endpoint::Asset(Asset::EnrollScript),
                 "/console/assets/logo.svg" => Endpoint::Asset(Asset::LogoSvg),
                 "/console/assets/favicon.svg" => Endpoint::Asset(Asset::FaviconSvg),
                 "/console/assets/favicon.ico" | "/favicon.ico" => {
@@ -289,6 +304,7 @@ impl Request {
                 "/console/assets/site.webmanifest" => Endpoint::Asset(Asset::Manifest),
                 "/console/preferences" => Endpoint::Preferences,
                 "/console/ca.pem" => Endpoint::EnrollmentCa,
+                "/enroll" => Endpoint::EnrollPage,
                 path => Page::from_path(path).map_or(Endpoint::Missing, Endpoint::Page),
             }
         };
@@ -302,7 +318,10 @@ impl Request {
         let mut length = None;
         let mut accept_language = None;
         let mut form = false;
-        let media = if matches!(endpoint, Endpoint::Passkey(_)) {
+        let media = if matches!(
+            endpoint,
+            Endpoint::Passkey(_) | Endpoint::EnrollInfo | Endpoint::EnrollRedeem
+        ) {
             JSON
         } else {
             FORM

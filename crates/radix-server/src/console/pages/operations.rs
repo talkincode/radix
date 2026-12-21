@@ -33,6 +33,7 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("user_enabled", "Owner enabled"),
     ("user_disabled", "Owner deactivated"),
     ("device_created", "Device provisioned"),
+    ("device_reassigned", "Device reassigned"),
     ("retention_pruned", "Storage retention pruned"),
     ("enforcement_observed", "Enforcement observation recorded"),
     ("external_event_applied", "External identity event applied"),
