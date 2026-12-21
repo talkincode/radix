@@ -53,6 +53,24 @@ struct Invitation {
     actor: String,
     expires_at: i64,
     recovery: bool,
+    self_service: bool,
+}
+
+fn no_usable_certificates(tx: &Transaction<'_>, device: &str, user: &str) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM certificates WHERE device_id=?1 AND user_id=?2)
+            AND NOT EXISTS (
+                SELECT 1 FROM certificates c
+                LEFT JOIN certificate_revocations r ON r.cert_id=c.id
+                LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id
+                WHERE c.device_id=?1 AND c.user_id=?2
+                  AND r.cert_id IS NULL
+                  AND (f.cert_id IS NULL OR unixepoch()<=c.not_after)
+            )",
+        params![device, user],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 fn all_certificates_expired_unrevoked(
@@ -86,7 +104,7 @@ impl Invitation {
         renewal: bool,
     ) -> Result<Self> {
         tx.query_row(
-            "SELECT i.device_id,i.user_id,i.actor,i.expires_at,i.recovery
+            "SELECT i.device_id,i.user_id,i.actor,i.expires_at,i.recovery,i.csr_hash IS NULL
              FROM enrollment_invitations i
              JOIN local_operators a ON a.id=i.actor AND a.role='admin' AND a.enabled
              JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
@@ -105,6 +123,7 @@ impl Invitation {
                     actor: row.get(2)?,
                     expires_at: row.get(3)?,
                     recovery: row.get(4)?,
+                    self_service: row.get(5)?,
                 })
             },
         )
@@ -245,6 +264,82 @@ impl Store {
         self.invite_with_mode_as(auth, device, None, token, ttl_secs, allow_expired_recovery)
     }
 
+    /// Atomically revoke all unrevoked certificates for an active device's current owner,
+    /// cancel unredeemed invitations, keep the device active, and issue a fresh one-time
+    /// self-service replacement enrollment link.
+    /// Requires both `IssueInvitation` and `RevokeDevice` capabilities.
+    pub fn replace_credentials_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device: &str,
+        token: &[u8; 32],
+        ttl_secs: u32,
+    ) -> Result<u64> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(actor_issue) =
+            operator_with_capability(&tx, auth, OperatorCapability::IssueInvitation)?
+        else {
+            return Err(Forbidden);
+        };
+        if operator_with_capability(&tx, auth, OperatorCapability::RevokeDevice)?.is_none() {
+            return Err(Forbidden);
+        }
+        if !(1..=3600).contains(&ttl_secs) {
+            return Err(Forbidden);
+        }
+        let user: String = tx
+            .query_row(
+                "SELECT d.user_id
+                 FROM devices d
+                 JOIN users u ON u.id=d.user_id AND u.status='active'
+                 JOIN device_policies p ON p.device_id=d.id
+                 WHERE d.id=?1 AND d.status='active'
+                   AND EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id AND user_id=d.user_id)",
+                [device],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Forbidden)?;
+        let revoked = tx.execute(
+            "INSERT INTO certificate_revocations(cert_id,actor,reason,revoked_at)
+             SELECT c.id,?3,'lost',unixepoch()
+             FROM certificates c
+             WHERE c.device_id=?1 AND c.user_id=?2
+               AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)",
+            params![device, &user, &actor_issue],
+        )? as u64;
+        tx.execute(
+            "DELETE FROM enrollment_invitations
+             WHERE device_id=?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM certificate_issuances ci
+                   WHERE ci.token_hash=enrollment_invitations.token_hash
+               )",
+            [device],
+        )?;
+        require_write(tx.execute(
+            "INSERT INTO enrollment_invitations
+                (token_hash,csr_hash,device_id,user_id,actor,renewal,recovery,created_at,expires_at)
+             VALUES (?1,NULL,?2,?3,?4,0,1,unixepoch(),unixepoch()+?5)",
+            params![
+                &Sha256::digest(token)[..],
+                device,
+                &user,
+                &actor_issue,
+                ttl_secs
+            ],
+        )?)?;
+        require_write(tx.execute(
+            "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+             VALUES (?1,'credential_replaced',?2,?3,unixepoch())",
+            params![&actor_issue, device, format!("revoked={revoked}")],
+        )?)?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
     /// Look up non-secret metadata for an active, unspent one-time self-enrollment ticket.
     pub fn lookup_self_enrollment(&self, token: &[u8; 32]) -> Result<SelfEnrollmentInfo> {
         let tx = self.0.unchecked_transaction()?;
@@ -381,7 +476,12 @@ impl Store {
         }
         if prior.is_none() {
             if invite.recovery {
-                if !all_certificates_expired_unrevoked(&tx, &invite.device, &invite.user)? {
+                let eligible = if invite.self_service {
+                    no_usable_certificates(&tx, &invite.device, &invite.user)?
+                } else {
+                    all_certificates_expired_unrevoked(&tx, &invite.device, &invite.user)?
+                };
+                if !eligible {
                     return Err(Forbidden);
                 }
             } else if tx
@@ -750,6 +850,86 @@ mod tests {
         )?;
         assert_eq!(
             store.invite_recovery_as(OperatorAuth::Token(&ADMIN), "rev", &[17; 32], &[18; 32], 60,),
+            Err(Forbidden)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replace_credentials_revokes_lost_certs_preserves_active_device_and_rolls_back() -> Result<()>
+    {
+        let mut store = fixture()?;
+        let t1 = [0x31u8; 32];
+        let csr1 = [0x41u8; 32];
+        // Cannot replace when device has no certificates yet.
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&ADMIN), "a", &t1, 900),
+            Err(Forbidden)
+        );
+        store.invite_ticket_as(OperatorAuth::Token(&ADMIN), "a", &t1, 600, false)?;
+        let leaf1 = store.issue(&t1, &csr1, "ca", None, || Ok(signed(1, 1)))?;
+        let id1 = Identity {
+            issuer_id: "ca",
+            serial: &[1],
+            fingerprint: &Sha256::digest(&leaf1),
+        };
+        assert!(store.check_identity(&id1)?.is_ok());
+
+        // Viewer is denied.
+        let t2 = [0x32u8; 32];
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&[5; 32]), "a", &t2, 900),
+            Err(Forbidden)
+        );
+
+        // Audit failure rolls back both revocation and invitation atomically.
+        store.0.execute_batch(
+            "CREATE TEMP TRIGGER skip_replace_audit BEFORE INSERT ON audit_logs
+             WHEN NEW.action='credential_replaced'
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )?;
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&ADMIN), "a", &t2, 900),
+            Err(Storage)
+        );
+        store.0.execute_batch("DROP TRIGGER skip_replace_audit")?;
+        assert!(store.check_identity(&id1)?.is_ok());
+
+        // Authorized replacement revokes old cert, keeps device active, and issues new ticket.
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&ADMIN), "a", &t2, 900)?,
+            1
+        );
+        assert!(store.check_identity(&id1)?.is_err());
+        let info = store.lookup_self_enrollment(&t2)?;
+        assert_eq!(info.device_id, "a");
+
+        // If replacement link expires or is superseded before redemption, re-issuing works with 0 new revocations.
+        let t3 = [0x33u8; 32];
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&ADMIN), "a", &t3, 900)?,
+            0
+        );
+        assert_eq!(store.lookup_self_enrollment(&t2), Err(Forbidden));
+
+        // Redeem replacement ticket with a fresh CSR and verify new credential authenticates.
+        let csr2 = [0x42u8; 32];
+        let leaf2 = store.issue(&t3, &csr2, "ca", None, || Ok(signed(2, 2)))?;
+        let id2 = Identity {
+            issuer_id: "ca",
+            serial: &[2],
+            fingerprint: &Sha256::digest(&leaf2),
+        };
+        assert!(store.check_identity(&id2)?.is_ok());
+        assert!(store.check_identity(&id1)?.is_err());
+
+        // Permanently revoked (disabled) device cannot use replace_credentials_as.
+        store
+            .revoke_device(&ADMIN, "a", crate::RevocationReason::Lost)
+            .unwrap();
+        let t4 = [0x34u8; 32];
+        assert_eq!(
+            store.replace_credentials_as(OperatorAuth::Token(&ADMIN), "a", &t4, 900),
             Err(Forbidden)
         );
         Ok(())

@@ -878,6 +878,23 @@ pub(super) fn chinese(message: &str) -> &str {
             "先将 ca.pem 放到终端，再执行这一条命令即可自动本地生密钥并领证，无需来回复制 CSR。"
         }
         "Copy command" => "复制命令",
+        "Reissue replacement enrollment link" => "重新补发领证链接 →",
+        "Lost certificate? Revoke & reissue" => "证书遗失？作废旧证并补发 →",
+        "Lost certificate or wiped device? Revoke old certificate & reissue" => {
+            "证书遗失 / 重装系统？作废旧证书并补发新链接"
+        }
+        "Use this when the physical device is still with its owner, but the certificate file was lost or the OS was reinstalled. Old certificates are revoked immediately while keeping the device active, and a fresh one-time enrollment link is generated. If the physical device itself was stolen or lost, use Enforcement to disable it permanently." => {
+            "适用于物理设备仍在持有人手中，但证书文件误删/未保存或系统重装的情况：立即吊销旧证书并保持设备启用，同时生成新的领证链接。若物理设备本身丢失或被盗，请前往“吊销与断网”永久停用设备。"
+        }
+        "Review revocation & replacement link" => "复核作废旧证并生成新链接",
+        "Review certificate replacement" => "复核：作废旧证书并补发新链接",
+        "Current usable certificates to revoke" => "本次将立即吊销的有效证书数",
+        "All active certificates for this owner on this device will be revoked immediately (reason: lost) and queued for disconnect, while keeping the device active so the owner can enroll a new certificate using the one-time link. If the physical device was stolen or lost, cancel and revoke the device permanently under Enforcement instead." => {
+            "确认后将立即永久吊销当前持有人在这台终端上的全部有效证书（原因：lost）并进入断网队列，同时保持终端启用，生成新的一次性自助领证链接。若物理设备本身遗失或被盗，请取消并改去“吊销与断网”永久停用设备。"
+        }
+        "Revoke old certificates & issue new link" => "确认作废旧证并生成新链接",
+        "Previous certificates revoked" => "已自动吊销的旧证书数",
+        "Credential replaced after loss" => "已作废旧证并补发领证链接",
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
         "Enforcement observation recorded" => "已记录执行观测证据",

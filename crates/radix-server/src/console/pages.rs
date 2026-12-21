@@ -335,6 +335,7 @@ pub(super) enum PageData {
         token: Zeroizing<String>,
         ttl_secs: u64,
         self_service: bool,
+        replaced_revoked: Option<u64>,
         console_origin: String,
     },
 }
@@ -353,6 +354,10 @@ pub(super) enum Review {
         ttl_secs: u64,
         renewal: bool,
         recovery: bool,
+    },
+    ReplaceCredential {
+        device: ConsoleDevice,
+        ttl_secs: u64,
     },
     Revocation {
         device: ConsoleDevice,
@@ -514,12 +519,14 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             token,
             ttl_secs,
             self_service,
+            replaced_revoked,
             console_origin,
         } => changes::invitation(
             &device,
             &token,
             ttl_secs,
             self_service,
+            replaced_revoked,
             &console_origin,
             context,
         ),
