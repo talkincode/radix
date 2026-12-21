@@ -163,6 +163,7 @@ enum LoginView {
 #[derive(Clone, Copy)]
 enum Error {
     Invalid,
+    CsrInvalid(&'static str),
     AuditTime,
     RenewalUnavailable,
     Password,
@@ -181,6 +182,7 @@ impl Error {
     fn response_to(self, preferences: Preferences, back: Option<&BackTarget>) -> Response {
         let (status, title, message) = match self {
             Self::Invalid => (400, "Invalid request", "Check the input and try again."),
+            Self::CsrInvalid(reason) => (400, "Invalid certificate request (CSR)", reason),
             Self::AuditTime => (
                 400,
                 "Invalid request",
@@ -547,6 +549,32 @@ impl Console {
                 Some(&service.post_quantum),
             );
         }
+        let (enrollment_ca_pem, enrollment_url, enrollment_loopback_only) =
+            if let Some(service) = &config.enrollment {
+                let ca_pem = std::fs::read_to_string(&service.issuer_file).ok();
+                let first_bind = service.bind.first().copied();
+                let loopback_only = !service.bind.is_empty()
+                    && service.bind.iter().all(|addr| addr.ip().is_loopback());
+                let origin_host = origins.first().and_then(|origin| {
+                    let without_scheme = origin.strip_prefix("https://")?;
+                    Some(
+                        without_scheme
+                            .rsplit_once(':')
+                            .map_or(without_scheme, |(h, _)| h)
+                            .to_owned(),
+                    )
+                });
+                let enroll_url = first_bind.map(|addr| {
+                    let host = origin_host.unwrap_or_else(|| match addr.ip() {
+                        IpAddr::V6(ip) => format!("[{ip}]"),
+                        IpAddr::V4(ip) => ip.to_string(),
+                    });
+                    format!("https://{host}:{}/v1/enroll", addr.port())
+                });
+                (ca_pem, enroll_url, loopback_only)
+            } else {
+                (None, None, false)
+            };
         Ok(Arc::new(Self {
             origins,
             managed,
@@ -557,6 +585,9 @@ impl Console {
                 tls_approval: None,
                 requires_tls_approval: config.require_tls_approval,
                 issuer_ids: active_issuer.into_iter().map(str::to_owned).collect(),
+                enrollment_ca_pem,
+                enrollment_url,
+                enrollment_loopback_only,
                 version: env!("CARGO_PKG_VERSION"),
             },
         }))
@@ -786,12 +817,22 @@ impl Console {
             filters,
             notice,
             configured_enrollment: !self.system.issuer_ids.is_empty(),
+            enrollment_url: self.system.enrollment_url.as_deref(),
+            enrollment_loopback_only: self.system.enrollment_loopback_only,
             preferences,
             managed_accounts: identity.managed(),
             back,
             pagination,
         };
         match request.endpoint {
+            Endpoint::EnrollmentCa => {
+                let pem = self
+                    .system
+                    .enrollment_ca_pem
+                    .clone()
+                    .ok_or(Error::Missing)?;
+                Ok(Response::pem(pem))
+            }
             Endpoint::Page(page) => {
                 if !page.allows(identity.access) {
                     return Err(Error::Forbidden);
@@ -1503,10 +1544,10 @@ impl Console {
                         Some("on") => true,
                         Some(_) => return Err(Error::Invalid),
                     };
-                    let digest = form
-                        .get("csr_sha256")
-                        .and_then(|digest| hex32(digest.trim().as_bytes()))
-                        .ok_or(Error::Invalid)?;
+                    let digest = crate::issuer::csr_sha256_from_pem_or_hex(
+                        form.get("csr_sha256").unwrap_or(""),
+                    )
+                    .map_err(Error::CsrInvalid)?;
                     let ttl_secs: u32 = form
                         .get("ttl_secs")
                         .and_then(|value| value.parse().ok())
@@ -2183,6 +2224,8 @@ mod tests {
             device_type: None,
             profile_version: 0,
             active: true,
+            owner_id: "u1".to_owned(),
+            owner_username: "Alice".to_owned(),
             owner_active: true,
             vlan: Some(10),
             policy_version: Some(1),

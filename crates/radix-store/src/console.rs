@@ -118,6 +118,8 @@ pub struct ConsoleDevice {
     pub device_type: Option<String>,
     pub profile_version: i64,
     pub active: bool,
+    pub owner_id: String,
+    pub owner_username: String,
     pub owner_active: bool,
     /// Configured value, including on disabled devices.
     pub vlan: Option<u16>,

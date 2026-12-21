@@ -50,6 +50,7 @@ pub(super) enum Endpoint {
     DeviceProfile,
     Inventory(InventoryRoute),
     Asset(Asset),
+    EnrollmentCa,
     Preferences,
     Operator(OperatorRoute),
     Passkey(PasskeyRoute),
@@ -287,6 +288,7 @@ impl Request {
                 "/console/assets/icon-maskable-512.png" => Endpoint::Asset(Asset::IconMaskable512),
                 "/console/assets/site.webmanifest" => Endpoint::Asset(Asset::Manifest),
                 "/console/preferences" => Endpoint::Preferences,
+                "/console/ca.pem" => Endpoint::EnrollmentCa,
                 path => Page::from_path(path).map_or(Endpoint::Missing, Endpoint::Page),
             }
         };
@@ -404,6 +406,14 @@ impl Response {
         Self {
             mime,
             asset,
+            ..Self::html(200, String::new())
+        }
+    }
+
+    pub(super) fn pem(body: String) -> Self {
+        Self {
+            mime: "application/x-pem-file; charset=utf-8",
+            html: body.into(),
             ..Self::html(200, String::new())
         }
     }

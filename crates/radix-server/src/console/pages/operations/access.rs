@@ -98,7 +98,73 @@ pub(in crate::console::pages) fn overview(
         String::new()
     };
     let attention = current::attention(&overview, locale);
-    format!(r#"<div class="rx-metrics">{metrics}</div>{search}{attention}{recent}{activity}"#)
+    let enroll_notice = if context.enrollment_loopback_only {
+        format!(
+            r#"<div class="rx-panel rx-notice"><strong>{}</strong> {}</div>"#,
+            words(
+                locale,
+                "Enrollment is bound to loopback only.",
+                "证书签发服务当前仅监听本机回环（127.0.0.1 / ::1）。"
+            ),
+            words(
+                locale,
+                "Remote devices cannot reach /v1/enroll until [enrollment].bind uses a reachable LAN/IPv6 address.",
+                "如需让外部真实终端领取证书，请将 radix.toml 中 [enrollment].bind 改为可达的局域网或 IPv6 地址并重启。"
+            )
+        )
+    } else if !context.configured_enrollment {
+        format!(
+            r#"<div class="rx-panel rx-notice"><strong>{}</strong> {}</div>"#,
+            words(locale, "Enrollment is disabled.", "证书签发服务未启用。"),
+            words(
+                locale,
+                "Configure [enrollment] in radix.toml to onboard devices with one-time invitations.",
+                "请在 radix.toml 中配置 [enrollment] 以支持终端自助领证。"
+            )
+        )
+    } else {
+        String::new()
+    };
+    let mut actions = Vec::new();
+    if context.actor.access.level() == radix_store::OperatorLevel::Admin {
+        actions.push(format!(
+            r#"<a class="rx-button rx-primary" href="/console/devices#provision">{}</a>"#,
+            words(locale, "Onboard a device", "+ 接入新终端 / 添加人员")
+        ));
+    }
+    if context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment {
+        actions.push(format!(
+            r#"<a class="rx-button" href="/console/credentials">{}</a>"#,
+            words(locale, "Issue certificate", "签发接入证书")
+        ));
+    }
+    if can_diagnose {
+        actions.push(format!(
+            r#"<a class="rx-button" href="/console/diagnostics">{}</a>"#,
+            words(locale, "Diagnose access", "排查接入失败")
+        ));
+    }
+    if context.allows(OperatorCapability::RevokeDevice) {
+        actions.push(format!(
+            r#"<a class="rx-button" href="/console/enforcement">{}</a>"#,
+            words(locale, "Revoke & disconnect", "吊销与断网对账")
+        ));
+    }
+    let quick_actions = if actions.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<section class="rx-panel rx-access-panel">
+                <div class="rx-panel-head"><h2>{}</h2></div>
+                <div class="rx-actions">{}</div>
+            </section>"#,
+            words(locale, "Quick actions", "常用操作"),
+            actions.join("")
+        )
+    };
+    format!(
+        r#"{enroll_notice}<div class="rx-metrics">{metrics}</div>{quick_actions}{attention}{search}{recent}{activity}"#
+    )
 }
 
 fn section(title: &str, tools: &str, content: &str) -> String {

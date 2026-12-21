@@ -107,16 +107,26 @@ pub(super) fn credentials(
             })
         )
     } else if can_issue {
+        let gen_cmd = "openssl ecparam -name prime256v1 -genkey -noout -out device.key && openssl req -new -key device.key -subj \"/CN=device\" -out device.csr && cat device.csr";
         format!(
-            r#"<form class="rx-stack" method="post" action="/console/credentials/review">{}
+            r#"<div class="rx-stack">
+            <div class="rx-field">
+              <span>{step1}</span>
+              <textarea class="rx-input rx-code" rows="2" readonly spellcheck="false">{gen_cmd}</textarea>
+              <small class="rx-muted">{step1_hint}</small>
+            </div>
+            <form class="rx-stack" method="post" action="/console/credentials/review">{}
             {device_field}
-            <label class="rx-field"><span>{digest}</span><input class="rx-input rx-code" name="csr_sha256" minlength="64" maxlength="64" pattern="[0-9a-fA-F]{{64}}" spellcheck="false" autocomplete="off" required></label>
+            <label class="rx-field"><span>{digest}</span><textarea class="rx-input rx-code" name="csr_sha256" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE REQUEST-----&#10;...&#10;-----END CERTIFICATE REQUEST-----" required></textarea><small class="rx-muted">{digest_hint}</small></label>
             <label class="rx-field"><span>{lifetime}</span><input class="rx-input" type="number" name="ttl_secs" min="1" max="3600" value="600" required></label>
             <label class="rx-check"><input type="checkbox" name="allow_expired" value="on"><span>{recovery}</span></label>
-            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form>"#,
+            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form></div>"#,
             context.review_fields(Page::Credentials),
+            step1 = locale.text("Step 1 — Generate an ECDSA P-256 key and CSR on the device"),
+            step1_hint = locale.text("The private key stays on the device. Only ECDSA P-256 (prime256v1) CSRs are accepted."),
             device_field = device_field(context, Page::Credentials, choices, false),
-            digest = locale.text("Verified signing request digest (SHA-256)"),
+            digest = locale.text("Step 2 — Paste the PEM CSR (or 64-hex DER SHA-256 digest)"),
+            digest_hint = locale.text("PEM CSRs are verified automatically for ECDSA P-256 and hashed in canonical DER form."),
             lifetime = locale.text("Lifetime (seconds)"),
             recovery = locale
                 .text("Allow recovery re-enrollment when all prior certificates have expired"),
@@ -135,9 +145,17 @@ pub(super) fn credentials(
         )
     };
     let prepare = if can_issue && available {
+        let loopback_warn = if context.enrollment_loopback_only {
+            format!(
+                r#"<p class="rx-notice">{}</p>"#,
+                locale.text("Warning: [enrollment].bind is loopback-only. External devices cannot reach /v1/enroll until bound to a reachable LAN or IPv6 address.")
+            )
+        } else {
+            String::new()
+        };
         format!(
-            r#"<details><summary>{title}</summary><div class="rx-stack">
-            <p class="rx-muted">{note}</p>{form}</div></details>"#,
+            r#"<details open><summary>{title}</summary><div class="rx-stack">
+            {loopback_warn}<p class="rx-muted">{note}</p>{form}</div></details>"#,
             title = locale.text("Prepare an invitation"),
             note = locale.text("Verify the owner, exact device ID and signing request digest through a trusted channel."),
         )
@@ -396,11 +414,28 @@ pub(super) fn enforcement(
         ],
         "",
     );
+    let cli_hint = if !target.is_empty() {
+        let cert_id = evidence
+            .revocations
+            .first()
+            .map_or("<CERT_ID>", |r| r.certificate_id.as_str());
+        let cmd = format!(
+            "radix-server disconnect-session --config radix.toml --transport udp\n\
+radix-server record-observation --database <DB_PATH> --device {target} --cert {cert_id} \\\n  --kind nas_session_removal --outcome removed --source <NAS_ID>"
+        );
+        format!(
+            r#"<details><summary>{}</summary><textarea class="rx-input rx-code" rows="4" readonly spellcheck="false">{}</textarea></details>"#,
+            locale.text("Host CLI commands for disconnect and evidence"),
+            escape(&cmd),
+        )
+    } else {
+        String::new()
+    };
     let live = panel(
         locale,
         "Live enforcement evidence",
         "Use the trusted NAS management path and endpoint probes to verify the outcome.",
-        &live_status,
+        &format!("<div class=\"rx-stack\">{live_status}{cli_hint}</div>"),
     );
     let can_audit = context.allows(OperatorCapability::Audit);
     let commit_fields: &[&str] = if can_audit {
@@ -785,16 +820,35 @@ pub(super) fn invitation(
         Page::Credentials,
         &url(Page::Credentials, &[("device", device)]),
     );
+    let enroll_url = context
+        .enrollment_url
+        .unwrap_or("https://<SERVER>:<PORT>/v1/enroll");
+    let curl_cmd = format!(
+        "openssl req -in device.csr -outform DER -out device.csr.der && \\\ncurl --cacert ca.pem -X POST {enroll_url} \\\n  -H \"Authorization: Bearer {token}\" \\\n  -H \"Content-Type: application/pkcs10\" \\\n  --data-binary @device.csr.der \\\n  -o device.der && openssl x509 -inform DER -in device.der -out device.pem"
+    );
+    let wpa_conf = "ctrl_interface=/run/wpa_supplicant\nap_scan=0\nnetwork={\n  key_mgmt=IEEE8021X\n  eap=TLS\n  identity=\"anonymous@radix.local\"\n  ca_cert=\"/etc/radix/ca.pem\"\n  client_cert=\"/etc/radix/device.pem\"\n  private_key=\"/etc/radix/device.key\"\n  eapol_flags=0\n}";
     panel(
         locale,
         "Invitation issued",
         "Copy the token now and deliver it privately to the intended device. It is displayed in this response only.",
         &format!(
-            r#"<div class="rx-stack">{status}<label class="rx-field"><span>{token_label}</span>
+            r#"<div class="rx-stack">{status}
+            <label class="rx-field"><span>{token_label}</span>
             <textarea class="rx-input rx-code" rows="2" readonly spellcheck="false" autocomplete="off">{}</textarea></label>
+            <div class="rx-actions"><a class="rx-button" href="/console/ca.pem" download="radix-ca.pem">{ca_dl}</a></div>
+            <label class="rx-field"><span>{curl_label}</span>
+            <textarea class="rx-input rx-code" rows="5" readonly spellcheck="false">{}</textarea></label>
+            <label class="rx-field"><span>{wpa_label}</span>
+            <textarea class="rx-input rx-code" rows="9" readonly spellcheck="false">{}</textarea></label>
             <div class="rx-actions">{close}</div></div>"#,
             escape(token),
+            escape(&curl_cmd),
+            escape(wpa_conf),
             token_label = locale.text("Invitation token"),
+            ca_dl = locale.text("Download CA certificate (ca.pem)"),
+            curl_label =
+                locale.text("Step 3 — Run on the device to redeem certificate (DER -> PEM)"),
+            wpa_label = locale.text("Wired 802.1X wpa_supplicant.conf template"),
         ),
     )
 }
