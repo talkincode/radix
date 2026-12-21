@@ -221,6 +221,14 @@ pub(super) fn chinese(message: &str) -> &str {
         "No grants match these address observations." => "没有匹配这些地址观测的准入记录。",
         "Matching grants" => "匹配的准入记录",
         "All actions" => "全部操作",
+        "Renewal unavailable" => "当前无法续期",
+        "Renewal requires a valid certificate. Check the device status and contact an administrator to verify the device." => {
+            "续期需要有效的旧证书。请查看设备当前状态，联系管理员核验设备身份。"
+        }
+        "Invitations are unavailable for this device. Check its current status above." => {
+            "该设备当前无法创建邀请，请查看上方的处理建议。"
+        }
+        "No devices are eligible for enrollment or renewal." => "暂无可登记或续期的设备。",
         "Invitation created" => "已创建邀请",
         "Certificate issued" => "已签发证书",
         "Certificate renewed" => "已续签证书",

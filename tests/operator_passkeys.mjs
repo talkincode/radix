@@ -271,10 +271,13 @@ async function deviceStates(width) {
       await navigate(href, `[data-device-state="${status}"]`);
       await layout(width, `${device} ${new URL(href, origin).pathname}`);
       if (href.startsWith("/console/credentials?")) {
+        assert.equal(await inBrowser(() => !!document.querySelector('form[action="/console/credentials/review"]')), false);
         const credentials = await inBrowser(() => [...document.querySelectorAll("main table tbody tr")]
           .map((row) => row.textContent));
         const rows = credentials.filter((text) => text.includes(device === "expired" ? "已过期" : "已撤销"));
         assert.equal(rows.length, device === "expired" ? 2 : 1);
+        assert.equal(rows.every((row) => row.includes("已禁止新的接入")), device === "retired");
+        assert.equal(await inBrowser(() => !!document.querySelector("main tbody .rx-bad")), device === "expired");
       }
     }
     await navigate(devices, "main tr [data-device-state]");

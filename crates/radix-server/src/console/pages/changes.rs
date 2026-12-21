@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::can_invite, *};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn credentials(
@@ -22,17 +22,25 @@ pub(super) fn credentials(
             "Certificate status",
         ],
         data.certificates.iter().map(|certificate| {
-            let state = current::certificate_badge(certificate.state, locale);
-            vec![
-                device_link(
-                    choices,
-                    &context.drill_to(
-                        Page::Credentials,
-                        Page::Devices,
-                        ("device", &certificate.device_id),
-                    ),
-                    &certificate.device_id,
+            let state = current::certificate_badge(certificate, locale);
+            let mut device = device_link(
+                choices,
+                &context.drill_to(
+                    Page::Credentials,
+                    Page::Devices,
+                    ("device", &certificate.device_id),
                 ),
+                &certificate.device_id,
+            );
+            if certificate.access_disabled {
+                let _ = write!(
+                    device,
+                    " {}",
+                    locale.badge("New access is disabled", Tone::Neutral)
+                );
+            }
+            vec![
+                device,
                 code(&certificate.id),
                 code(&certificate.issuer_id),
                 record_time(certificate.not_before, locale),
@@ -80,7 +88,20 @@ pub(super) fn credentials(
     let filter = device_lookup(context, Page::Credentials, choices, "Show credentials");
     let can_issue =
         context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment;
-    let form = if can_issue {
+    let available = match context.filters.device {
+        Some(id) => choices.data.iter().any(|d| d.id == id && can_invite(d)),
+        None => choices.has_next || choices.data.iter().any(can_invite),
+    };
+    let form = if can_issue && !available {
+        format!(
+            "<p>{}</p>",
+            locale.text(if context.filters.device.is_some() {
+                "Invitations are unavailable for this device. Check its current status above."
+            } else {
+                "No devices are eligible for enrollment or renewal."
+            })
+        )
+    } else if can_issue {
         format!(
             r#"<form class="rx-stack" method="post" action="/console/credentials/review">{}
             {device_field}
@@ -105,7 +126,7 @@ pub(super) fn credentials(
             locale.text("The enrollment listener is disabled.")
         )
     };
-    let prepare = if can_issue {
+    let prepare = if can_issue && available {
         format!(
             r#"<details><summary>{title}</summary><div class="rx-stack">
             <p class="rx-muted">{note}</p>{form}</div></details>"#,
@@ -120,11 +141,11 @@ pub(super) fn credentials(
         "Device certificates",
         &match locale {
             Locale::En => format!(
-                "Up to {} per page. Renewal requires a valid certificate. If none remain, ask an administrator to verify the device and reissue a certificate.",
+                "Up to {} per page. Renewal requires a valid certificate. Disabled devices do not need renewal.",
                 context.result_limit()
             ),
             Locale::Zh => format!(
-                "每页最多 {} 条。续期需要有效的旧证书。证书全部失效时，请联系管理员核验身份后重新签发。",
+                "每页最多 {} 条。续期需要有效的旧证书。已停用的设备无需续期。",
                 context.result_limit()
             ),
         },
@@ -484,11 +505,12 @@ fn device_field(
     } else {
         "Select a device"
     });
-    let needs_policy = page == Page::Policies || (page == Page::Credentials && !optional);
+    let invitation = page == Page::Credentials && !optional;
     let mut options = String::new();
     for device in &choices.data {
-        if needs_policy
-            && !(device.active && device.owner_active && device.policy_version.is_some())
+        if (page == Page::Policies
+            && !(device.active && device.owner_active && device.policy_version.is_some()))
+            || (invitation && !can_invite(device))
         {
             continue;
         }

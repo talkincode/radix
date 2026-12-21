@@ -42,8 +42,8 @@ pub(super) const CERTIFICATES: &str = "
         SELECT c.rowid AS cert_rowid,c.device_id,c.issuer_id,c.not_before,c.not_after,r.revoked_at,
             CASE WHEN r.cert_id IS NOT NULL THEN 'revoked'
                  WHEN checked_at>c.not_after THEN 'expired'
-                 WHEN checked_at<c.not_before THEN 'pending'
                  WHEN f.cert_id IS NULL THEN 'unpinned'
+                 WHEN checked_at<c.not_before THEN 'pending'
                  WHEN c.not_after<=checked_at+7*86400 THEN 'expiring'
                  ELSE 'valid' END AS state
         FROM certificates c
@@ -66,8 +66,11 @@ pub(super) fn certificates(
              SELECT CAST(cert_rowid AS TEXT),device_id,
                     CASE WHEN length(issuer_id)>16 THEN substr(issuer_id,1,16)||'…'
                          ELSE issuer_id END,
-                    not_before,not_after,revoked_at,state
-             FROM records ORDER BY not_before DESC,cert_rowid DESC LIMIT ?2 OFFSET ?3"
+                    not_before,not_after,revoked_at,state,
+                    d.status<>'active' OR u.status<>'active'
+             FROM records JOIN devices d ON d.id=records.device_id
+             JOIN users u ON u.id=d.user_id
+             ORDER BY not_before DESC,cert_rowid DESC LIMIT ?2 OFFSET ?3"
         ),
         params![device, limit, offset],
         |row| {
@@ -78,6 +81,7 @@ pub(super) fn certificates(
                 not_before: row.get(3)?,
                 not_after: row.get(4)?,
                 revoked_at: row.get(5)?,
+                access_disabled: row.get(7)?,
                 state: match row.get::<_, String>(6)?.as_str() {
                     "revoked" => ConsoleCertificateState::Revoked,
                     "expired" => ConsoleCertificateState::Expired,

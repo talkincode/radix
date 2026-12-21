@@ -228,6 +228,8 @@ pub struct ConsoleCertificate {
     pub not_after: i64,
     pub revoked_at: Option<i64>,
     pub state: ConsoleCertificateState,
+    /// The device or its owner is disabled, regardless of certificate validity.
+    pub access_disabled: bool,
 }
 
 #[derive(Debug)]
@@ -1120,12 +1122,10 @@ mod tests {
             (retired.revoked_credentials, retired.expired_credentials),
             (1, 0)
         );
+        let records = store.console_enrollment(&VIEWER, Some("lab-b"), 1).unwrap();
+        assert!(records.certificates[0].access_disabled);
         assert_eq!(
-            store
-                .console_enrollment(&VIEWER, Some("lab-b"), 1)
-                .unwrap()
-                .certificates[0]
-                .state,
+            records.certificates[0].state,
             ConsoleCertificateState::Revoked
         );
         store.0.execute_batch(
@@ -1205,7 +1205,7 @@ mod tests {
              INSERT INTO certificates VALUES
                 ('soon','ca',x'11','user','lab-a',1,unixepoch()+86400),
                 ('future','ca',x'12','user','lab-b',unixepoch()+86400,unixepoch()+864000),
-                ('missing-pin','ca',x'13','user','lab-b',1,unixepoch()+864000),
+                ('missing-pin','ca',x'13','user','lab-b',unixepoch()+3600,unixepoch()+864000),
                 ('retired','ca',x'14','user','lab-b',1,unixepoch()+864000);
              INSERT INTO certificate_revocations VALUES ('retired','operator','retired',unixepoch());
              INSERT INTO certificate_fingerprints VALUES ('soon',zeroblob(32)),('future',randomblob(32));
@@ -1241,8 +1241,8 @@ mod tests {
             states,
             [
                 ConsoleCertificateState::NotYetValid,
-                ConsoleCertificateState::Revoked,
                 ConsoleCertificateState::Unpinned,
+                ConsoleCertificateState::Revoked,
                 ConsoleCertificateState::Expired
             ]
         );

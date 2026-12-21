@@ -96,9 +96,12 @@ fn guidance(device: &ConsoleDevice) -> Guidance {
     }
 }
 
-pub(super) fn certificate_badge(state: ConsoleCertificateState, locale: Locale) -> String {
+pub(super) fn certificate_badge(
+    certificate: &radix_store::ConsoleCertificate,
+    locale: Locale,
+) -> String {
     use ConsoleCertificateState as State;
-    let (label, tone) = match state {
+    let (label, tone) = match certificate.state {
         State::Revoked => ("Revoked", Tone::Bad),
         State::Expired => ("Expired", Tone::Bad),
         State::NotYetValid => ("Not yet valid", Tone::Warn),
@@ -106,7 +109,14 @@ pub(super) fn certificate_badge(state: ConsoleCertificateState, locale: Locale) 
         State::Expiring => ("Expiring soon", Tone::Warn),
         State::Valid => ("Valid", Tone::Good),
     };
-    locale.badge(label, tone)
+    locale.badge(
+        label,
+        if certificate.access_disabled {
+            Tone::Neutral
+        } else {
+            tone
+        },
+    )
 }
 
 pub(super) fn badge(device: &ConsoleDevice, locale: Locale) -> String {

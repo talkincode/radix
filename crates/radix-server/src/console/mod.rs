@@ -158,6 +158,7 @@ pub(crate) struct Console {
 enum Error {
     Invalid,
     AuditTime,
+    RenewalUnavailable,
     Password,
     Limited,
     Forbidden,
@@ -194,6 +195,11 @@ impl Error {
                 404,
                 "Record unavailable",
                 "Return to the console and check the selected record.",
+            ),
+            Self::RenewalUnavailable => (
+                409,
+                "Renewal unavailable",
+                "Renewal requires a valid certificate. Check the device status and contact an administrator to verify the device.",
             ),
             Self::Conflict => (
                 409,
@@ -365,11 +371,12 @@ impl Job {
                 renewal,
             } => {
                 let records = db.console_devices(identity.auth(), None, Some(device), 1)?;
-                if records
-                    .first()
-                    .is_none_or(|record| (record.credential_count > 0) != *renewal)
-                {
+                let record = records.first().ok_or(Error::Conflict)?;
+                if (record.credential_count > 0) != *renewal {
                     return Err(Error::Conflict);
+                }
+                if !can_invite(record) {
+                    return Err(Error::RenewalUnavailable);
                 }
                 let invitation = secret().ok_or(Error::Storage)?;
                 db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
@@ -1309,6 +1316,9 @@ impl Console {
                         .console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
+                    if !can_invite(&record) {
+                        return Err(Error::RenewalUnavailable);
+                    }
                     let renewal = record.credential_count > 0;
                     let review = Review::Invitation {
                         device: record,
@@ -1351,6 +1361,18 @@ impl Console {
         })
         .await
     }
+}
+
+// Renewal requires an existing credential strictly before expiry, even
+// though authentication accepts the final second. Never downgrade to enrollment.
+fn can_invite(device: &radix_store::ConsoleDevice) -> bool {
+    device.active
+        && device.owner_active
+        && device.policy_version.is_some()
+        && (device.credential_count == 0
+            || device
+                .usable_until
+                .is_some_and(|expiry| expiry > device.checked_at))
 }
 
 fn review_policy(
