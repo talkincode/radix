@@ -1,10 +1,14 @@
 """A03, A04, A06–A08, A10, A12–A13. Run via isolated-resolver.sh in disposable namespaces."""
 import argparse
 from contextlib import closing, contextmanager
+from copy import copy
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
+import secrets
+import select
 import socket
 import sqlite3
 import ssl
@@ -12,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -29,12 +34,18 @@ import management
 import operations
 import radsec
 import radsec_disconnect as control
+import recovery
+import udp_disconnect as udp_control
 
 
 ROOT = Path("/run/radix-lab")
 SERVER = {4: (socket.AF_INET, "192.0.2.1"), 6: (socket.AF_INET6, "2001:db8::1")}
 CLIENT = {4: "192.0.2.2", 6: "2001:db8::2"}
-PHASES = ("initial", "renewal", "retry", "retired", "restored")
+PHASES = ("initial", "renewal", "retry", "recheck", "udp", "retired", "restored")
+CONTROL_PORT = 3799
+PROFILE_NAME = "Lab desk"
+PROFILE_TYPE = "Lab terminal"
+RCODES = {"servfail": 2, "nxdomain": 3, "refused": 5}
 
 
 def check_link(family, role):
@@ -75,6 +86,7 @@ def configure(service, family, phase):
     trust = "ca.pem" if phase == "retired" else "overlap.pem"
     address = SERVER[family][1]
     host = f"[{address}]" if family == 6 else address
+    client = f"[{CLIENT[family]}]" if family == 6 else CLIENT[family]
     leaf = ssl.PEM_cert_to_DER_cert((service.root / "a.pem").read_text())
     service.config.write_text(f"""database = "test.db"
 auth_bind = ["{host}:{lab.PORT}"]
@@ -85,6 +97,11 @@ enabled = true
 endpoints = ["{CLIENT[family]}"]
 secret_env = "RADIX_TEST_SECRET"
 radsec_fingerprint = "{hashlib.sha256(leaf).hexdigest()}"
+[udp_disconnect]
+nas = "lab"
+nas_identifier = "lab"
+bind = "{host}:0"
+endpoint = "{client}:{CONTROL_PORT}"
 [radsec]
 bind = ["{host}:{radsec.PORT}"]
 ca_file = "ca.pem"
@@ -131,12 +148,12 @@ def read_exact(stream, size):
 
 
 def dns_answer(dns, request, record):
-    dns.record = None if record in ("timeout", "servfail") else int(record) or None
+    dns.record = None if record == "timeout" or record in RCODES else int(record) or None
     reply = dns.answer(request, addresses=SERVER, recursion_desired=True)
-    if record == "servfail":
-        # RCODE 2 with the original question and no answers.
+    if record in RCODES:
+        # Keep the question intact. Resolver errors can mask the wire RCODE.
         assert reply[6:12] == bytes(6) and reply[12:] == request[12:]
-        return reply[:3] + b"\x02" + reply[4:]
+        return reply[:3] + bytes([RCODES[record]]) + reply[4:]
     return reply
 
 
@@ -163,9 +180,25 @@ def respond(dns, tcp_dns, udp, listener, request, source):
         assert size == len(request)
         repeated = read_exact(stream, size)
         assert repeated[2:] == request[2:]
-        answer = dns_answer(tcp_dns, repeated, mode.removeprefix("tcp:"))
+        record = mode.removeprefix("tcp:")
+        short = record == "short"
+        answer = dns_answer(tcp_dns, repeated, tcp_dns.family if short else record)
         counts.write_text(f"{dns.queries} {tcp_dns.queries}")
-        stream.sendall(len(answer).to_bytes(2, "big") + answer)
+        # Keep the full length prefix but close before the final address byte.
+        frame = len(answer).to_bytes(2, "big") + answer
+        stream.sendall(frame[:-1] if short else frame)
+
+
+def run_operator(listener, service):
+    # Only CLI stdin/stdout cross the private Unix socket. The CLI runs in
+    # the server namespace and must send its UDP packet across the veth.
+    channel, _ = listener.accept()
+    with channel:
+        result = subprocess.run(
+            [service.binary, "disconnect-session", "--config", service.config, "--transport", "udp"],
+            env=dict(os.environ, RADIX_TEST_SECRET=lab.KEY.decode("ascii")),
+            stdin=channel, stdout=channel, stderr=subprocess.PIPE, timeout=10)
+        assert result.returncode == 0 and not result.stderr
 
 
 def peer(binary, family):
@@ -180,7 +213,10 @@ def peer(binary, family):
     service = enrollment.Lab(binary, ROOT, [address])
     dns = LabDNS(family, pipe=False)
     tcp_dns = LabDNS(family, pipe=False)
-    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp:
+    with socket.socket(af, socket.SOCK_DGRAM) as udp, socket.socket(af, socket.SOCK_STREAM) as tcp, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(ROOT / "operator.sock"))
+        listener.listen(1)
         tcp.bind((address, 53))
         tcp.listen(1)
         tcp.settimeout(3)
@@ -194,10 +230,13 @@ def peer(binary, family):
                 (ROOT / f"ready-{phase}").touch()
                 while not (ROOT / f"done-{phase}").exists():
                     assert process.poll() is None and time.monotonic() < deadline
-                    try:
-                        request, source = udp.recvfrom(1024)
-                    except socket.timeout:
+                    ready, _, _ = select.select([udp, listener], [], [], 0.2)
+                    if listener in ready:
+                        assert phase in ("recheck", "udp")
+                        run_operator(listener, service)
+                    if udp not in ready:
                         continue
+                    request, source = udp.recvfrom(1024)
                     assert source[0] == CLIENT[family]
                     respond(dns, tcp_dns, udp, tcp, request, source)
         assert (ROOT / "expected").read_text() == f"{dns.queries} {tcp_dns.queries}"
@@ -223,7 +262,8 @@ class SystemResolver:
         self.family = self.record = family
         self.queries = 0
         self.tcp_queries = 0
-        self.servfail_errors = {}
+        self.timeouts = 0
+        self.errors = {fault: {} for fault in (*RCODES, "short")}
         self.truncate = False
 
     def __call__(self, name):
@@ -248,18 +288,28 @@ class SystemResolver:
         try:
             operation()
         except socket.gaierror as error:
-            if self.record == "servfail":
-                # Linux can map the same RCODE to EAI_NONAME after a TCP retry.
+            if self.record in self.errors:
                 transport = "TCP" if self.truncate else "UDP"
-                allowed = {socket.EAI_AGAIN: "EAI_AGAIN"}
-                if self.truncate:
-                    allowed[socket.EAI_NONAME] = "EAI_NONAME"
-                assert error.errno in allowed, (transport, error.errno)
-                counts = self.servfail_errors.setdefault(transport, {})
-                name = allowed[error.errno]
+                if self.record == "nxdomain":
+                    allowed = (socket.EAI_NONAME,)
+                elif self.record == "refused":
+                    # Count the peer's refusal separately even when libc
+                    # maps it to the same error as a name or server failure.
+                    allowed = (socket.EAI_AGAIN, socket.EAI_NONAME, socket.EAI_FAIL)
+                elif self.truncate:
+                    # Linux can report a failed TCP retry as a negative lookup.
+                    allowed = (socket.EAI_AGAIN, socket.EAI_NONAME)
+                else:
+                    assert self.record == "servfail"
+                    allowed = (socket.EAI_AGAIN,)
+                assert error.errno in allowed, (transport, self.record, error.errno)
+                counts = self.errors[self.record].setdefault(transport, {})
+                name = {socket.EAI_AGAIN: "EAI_AGAIN", socket.EAI_NONAME: "EAI_NONAME",
+                        socket.EAI_FAIL: "EAI_FAIL"}[error.errno]
                 counts[name] = counts.get(name, 0) + 1
             elif self.record == "timeout":
                 assert error.errno == socket.EAI_AGAIN
+                self.timeouts += 1
             else:
                 assert error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
         else:
@@ -280,10 +330,10 @@ class SystemResolver:
         before = snapshot()
         other = 6 if self.family == 4 else 4
         try:
-            for self.record in (0, other, "timeout", "servfail"):
+            for self.record in (0, other, "timeout", *RCODES):
                 self.expect_failure(operation)
                 assert snapshot() == before
-            for self.record in (0, other, "servfail"):
+            for self.record in (0, other, *RCODES, "short"):
                 self.truncated(lambda: self.expect_failure(operation))
                 assert snapshot() == before
         finally:
@@ -323,6 +373,46 @@ def audit_window(admin, db, resolve):
     assert m3.DEVICE not in page(stamp + 60)
 
 
+def check_profiles(db):
+    assert db.execute("""SELECT device_id,display_name,device_type,profile_version
+                         FROM device_profiles ORDER BY device_id""").fetchall() == [
+        (device, PROFILE_NAME, PROFILE_TYPE, 1) for device in sorted((m3.DEVICE, "b"))]
+    assert db.execute("""SELECT target_id,reason FROM audit_logs
+                         WHERE action='device_profile_updated' ORDER BY target_id""").fetchall() == [
+        (device, "version=1") for device in sorted((m3.DEVICE, "b"))]
+
+
+def matching_profiles(db, resolve, viewer, admin):
+    """Give two active devices identical labels without changing their grants."""
+    route = "/console/devices/profile"
+    before = recovery.checkpoint(db)
+    change = dict(device=m3.DEVICE, name=PROFILE_NAME, kind=PROFILE_TYPE, version=0,
+                  back=f"/console/devices?device={m3.DEVICE}")
+    viewer.post(route, expect=403, **change)
+    try:
+        resolve.record = 6 if resolve.family == 4 else 4
+        resolve.truncated(lambda: resolve.expect_failure(lambda: admin.post(route, expect=303, **change)))
+    finally:
+        resolve.record = resolve.family
+    assert recovery.checkpoint(db) == before
+    with console.injected_failure(db, "INSERT ON audit_logs", "WHEN NEW.action='device_profile_updated'"):
+        resolve.truncated(lambda: admin.post(route, expect=503, **change))
+    assert recovery.checkpoint(db) == before
+    for device in (m3.DEVICE, "b"):
+        form = dict(change, device=device, back=f"/console/devices?device={device}")
+        headers, _ = resolve.truncated(lambda: admin.post(route, expect=303, **form))
+        assert headers["Location"] == form["back"]
+        admin.post(route, expect=409, **dict(form, name="Stale label"))
+    check_profiles(db)
+
+
+def review_device(client, device, reason):
+    confirmation, page = client.review("enforcement", device=device, reason=reason)
+    assert PROFILE_NAME in page and PROFILE_TYPE in page
+    assert f'<code class="rx-code">{device}</code>' in page
+    return confirmation
+
+
 def console_revocation(root, db, address, resolve):
     viewer = console.Client(root, address, resolve=resolve)
     viewer.login(m3.VIEWER)
@@ -336,9 +426,36 @@ def console_revocation(root, db, address, resolve):
 
     admin = console.Client(root, address, resolve=resolve)
     admin.login(m3.ADMIN)
-    confirmation, _ = admin.review("enforcement", **fields)
+    grants = db.execute("SELECT * FROM grants ORDER BY id").fetchall()
+    matching_profiles(db, resolve, viewer, admin)
+    assert db.execute("SELECT * FROM grants ORDER BY id").fetchall() == grants
+    updated = m3.snapshot(db)
+    assert updated[:2] == before[:2] and updated[3:] == before[3:]
+    before = updated
+    failed = review_device(admin, **fields)
     issued = db.execute("SELECT cert_id FROM certificate_issuances ORDER BY cert_id").fetchall()
     assert len(issued) == 2 and m3.snapshot(db) == before
+    assert not db.execute("SELECT 1 FROM revocation_outbox").fetchone()
+
+    # Distinguish a lookup that never reached HTTPS from a confirmed request
+    # that reached the server but rolled back its second credential.
+    def submit_first():
+        return admin.apply("enforcement", failed, expect=503)
+
+    try:
+        resolve.record = 6 if resolve.family == 4 else 4
+        resolve.truncated(lambda: resolve.expect_failure(submit_first))
+    finally:
+        resolve.record = resolve.family
+    assert m3.snapshot(db) == before
+    with console.injected_failure(db, "INSERT ON revocation_outbox",
+                                  "WHEN (SELECT count(*) FROM revocation_outbox)=1"):
+        resolve.truncated(submit_first)
+        assert m3.snapshot(db) == before
+    resolve.truncated(lambda: admin.apply("enforcement", failed, expect=409))
+    assert m3.snapshot(db) == before
+    confirmation = review_device(admin, **fields)
+    assert confirmation != failed
 
     # A failed lookup cannot consume a pending confirmation. Only a request
     # that reaches the server may commit it, and then only once.
@@ -363,14 +480,17 @@ def console_revocation(root, db, address, resolve):
     admin.apply("enforcement", confirmation, expect=409)
     audit_window(admin, db, resolve)
     assert m3.snapshot(db) == committed
-    return [confirmation.encode(), *(v.encode() for client in (viewer, admin)
-                                     for v in (client.cookie.split("=", 1)[1], client.csrf))]
+    print(f"IPv{resolve.family} Second outbox insert rolled back after DNS recovery. Fresh review committed once.")
+    private = [failed.encode(), confirmation.encode(), PROFILE_NAME.encode(), PROFILE_TYPE.encode()]
+    for client in (viewer, admin):
+        private.extend((client.cookie.split("=", 1)[1].encode(), client.csrf.encode()))
+    return private
 
 
 @contextmanager
-def radsec_socket(resolve):
+def radsec_socket(resolve, *, truncated=False):
     # Resolve on every connection. Never use the UDP peer as a fallback.
-    host = resolve("radix.test")
+    host = resolve.truncated(lambda: resolve("radix.test")) if truncated else resolve("radix.test")
     with socket.create_connection((host, radsec.PORT), timeout=5) as wire, \
             patch.object(lab, "KEY", b"radsec"):
         assert wire.family == SERVER[resolve.family][0]
@@ -385,8 +505,76 @@ def radsec_link(resolve):
         yield wire.sendall, lambda: wire.recv(65536)
 
 
+def radsec_timeout(admin, db, resolve, nas, slots, shared, history):
+    # Withhold the response for A's second session. DNS cannot supply a replacement
+    # connection before the deadline or during the following restart.
+    config = admin.root / "enrollment.toml"
+    held = slots.grants[control.HELD]
+    before = m3.snapshot(db)
+    with resolve.silence():
+        with control.operator(admin.binary, config, control.HELD, held) as proc:
+            prior = slots.observe(proc, control.HELD)
+            enforcement.send(proc, prior)
+            control.received_request(nas, slots, control.HELD, prior)
+            control.expect_result(proc, "unknown")
+        control.expect_closed(nas)
+        assert m3.snapshot(db) == before
+        restart("recheck")
+        logs = map(json.loads, admin.log.read_text().splitlines())
+        reasons = [entry["reason"] for entry in logs if entry["event"] == "radsec_closed"]
+        assert reasons.count("radsec_disconnect_timeout") == 1
+        admin.log = admin.root / "recheck.log"
+        control.check_lost_stream(admin.binary, config, slots, prior)
+        assert m3.snapshot(db) == before
+        rows = [{k: v for k, v in event.items() if k != "nas_id"} for event in history]
+        with operations.session(admin) as reader:
+            assert reader.search(shared) == rows
+    return prior, before
+
+
+def check_bindings(db, udp_grant, inventory):
+    expected = {("lab", session): grant for session, grant in inventory.items()}
+    assert ("lab", m2.SESSION) not in expected
+    expected["lab", m2.SESSION] = udp_grant
+    enforcement.owners(db, expected, nas_key=radsec.NAS_SECRET)
+
+
+def handover_reply(admin, db, original, successor, slots, udp_grant, address, session, fresh, code):
+    """Deliver A's reply on its original stream only after B's Start commits elsewhere."""
+    config = admin.root / "enrollment.toml"
+    retired = slots.grants[session]
+    with control.operator(admin.binary, config, session, retired, token=m3.VIEWER) as proc:
+        control.expect_result(proc, "denied")
+    with control.operator(admin.binary, config, session, retired) as proc:
+        observed = slots.observe(proc, session)
+        enforcement.send(proc, observed)
+        request = control.received_request(original, slots, session, observed)
+        # The peer decides before reuse. A NAK leaves A until the independent handover.
+        reply = control.response_frame(request, code)
+        if code == lab_disconnect.ACK:
+            assert slots.grants.pop(session) == retired
+        else:
+            assert code == lab_disconnect.NAK and slots.grants[session] == retired
+        slots.grants[session] = fresh
+        control.account(successor, m2.START, session, fresh, (address,))
+        check_bindings(db, udp_grant, slots.grants)
+        m2.addresses(db, retired, address, expired=True)
+        m2.addresses(db, fresh, address)
+        changed = m3.snapshot(db)
+        assert proc.poll() is None
+        control.write(original, reply)
+        control.expect_result(proc, "ack" if code == lab_disconnect.ACK else "nak")
+    assert m3.snapshot(db) == changed
+    with control.operator(admin.binary, config, session, retired) as proc:
+        control.expect_result(proc, "ineligible")
+    control.account(original, m2.STOP, session, retired)
+    m2.addresses(db, fresh, address)
+    control.account(successor, m2.INTERIM, session, fresh)
+    check_bindings(db, udp_grant, slots.grants)
+
+
 def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
-    """Keep one authenticated stream while new connections cannot resolve the server name."""
+    """Keep authenticated streams while new connections cannot resolve the server name."""
     family = resolve.family
     host = SERVER[family][1]
     shared = "192.0.2.30" if family == 4 else "2001:db8:30::1"
@@ -399,31 +587,44 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
                      transport_tls_version="TLS1.3", transport_tls_group=m1.HYBRID)
         return event
 
-    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve) as wire:
+    def connect(wire):
         nas = radsec.Nas(admin.root, (wire.sendall, lambda: wire.recv(65536)), groups=m1.BOTH)
         nas.run(nas.tls.do_handshake)
         assert nas.tls.version() == "TLSv1.3"
+        return nas
 
-        def authenticate(name, **options):
-            return m1.authenticate(peer_dir, db, host, "TLS1.3", cert=name, send_fn=nas.send,
-                                   mode="required", groups=m1.BOTH, **options)
+    def authenticate(stream, name, **options):
+        return m1.authenticate(peer_dir, db, host, "TLS1.3", cert=name, send_fn=stream.send,
+                               mode="required", groups=m1.BOTH, **options)
 
-        a = authenticate(cert)
-        b = authenticate("b", expected_vlan=20)
-        admin.private.extend((a, b, shared.encode()))
-        slots.grants = {control.HELD: a, control.SIBLING: b}
+    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve) as wire:
+        nas = connect(wire)
+        a = authenticate(nas, cert)
+        held = authenticate(nas, cert)
+        b = authenticate(nas, "b", expected_vlan=20)
+        admin.private.extend((a, held, b, shared.encode()))
+        slots.grants = {control.PRIMARY: a, control.HELD: held, control.SIBLING: b}
         for session, grant in slots.grants.items():
             control.account(nas, m2.START, session, grant, (shared,))
-        old, survivor = row(a, 10), row(b, 20)
-        old["policy_version"] = 3
-        assert search(shared) == [survivor, old]
+        reused = "192.0.2.40" if family == 4 else "2001:db8:40::1"
+        cases = ((m2.SESSION + b"-ack", lab_disconnect.ACK),
+                 (m2.SESSION + b"-nak", lab_disconnect.NAK))
+        retired = {session: authenticate(nas, cert) for session, _ in cases}
+        admin.private.append(reused.encode())
+        admin.private.extend(retired.values())
+        for session, grant in retired.items():
+            control.account(nas, m2.START, session, grant, (reused,))
+        slots.grants.update(retired)
+        old, pending, survivor = row(a, 10), row(held, 10), row(b, 20)
+        old["policy_version"] = pending["policy_version"] = 3
+        assert search(shared) == [survivor, pending, old]
         admin.private.extend(console_revocation(admin.root, db, host, resolve))
-        old["revoked"] = True
-        assert search(shared) == [survivor, old]
+        old["revoked"] = pending["revoked"] = True
+        assert search(shared) == [survivor, pending, old]
         committed = m3.snapshot(db)
 
         def attempt(token=m3.ADMIN):
-            return control.operator(admin.binary, config, control.HELD, a, token=token)
+            return control.operator(admin.binary, config, control.PRIMARY, a, token=token)
 
         with resolve.silence():
             with attempt(m3.VIEWER) as proc:
@@ -431,33 +632,122 @@ def radsec_outage(admin, peer_dir, db, resolve, cert, udp_grant, search):
             control.check_no_request(wire)
             for code, outcome in ((lab_disconnect.NAK, "nak"), (lab_disconnect.ACK, "ack")):
                 with attempt() as proc:
-                    observed = slots.observe(proc, control.HELD)
+                    observed = slots.observe(proc, control.PRIMARY)
                     enforcement.send(proc, observed)
-                    request = control.received_request(nas, slots, control.HELD, observed)
+                    request = control.received_request(nas, slots, control.PRIMARY, observed)
                     if code == lab_disconnect.ACK:
-                        assert slots.grants.pop(control.HELD) == a
+                        assert slots.grants.pop(control.PRIMARY) == a
                     control.answer(nas, request, code)
                     control.expect_result(proc, outcome)
                 control.account(nas, m2.INTERIM, control.SIBLING, b)
                 assert m3.snapshot(db) == committed
-            assert slots.grants == {control.SIBLING: b}
+            assert slots.grants == {control.HELD: held, control.SIBLING: b, **retired}
         assert m3.snapshot(db) == committed
 
         # Neither the ACK nor the independent inventory update closes accounting.
-        assert search(shared, m3.ADMIN) == [survivor, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", a), ("lab", b))
-        control.account(nas, m2.STOP, control.HELD, a)
+        assert search(shared, m3.ADMIN) == [survivor, pending, old]
+        check_bindings(db, udp_grant, {**slots.grants, control.PRIMARY: a})
+        control.account(nas, m2.STOP, control.PRIMARY, a)
         old["closed"] = True
-        assert search(shared) == [survivor, old]
-        m2.owners(db, ("lab", udp_grant), ("lab", b))
+        assert search(shared) == [survivor, pending, old]
+        check_bindings(db, udp_grant, slots.grants)
         m2.addresses(db, a, shared, expired=True)
         m2.addresses(db, b, shared)
-        authenticate(cert, expected="reject_revoked")
-        admin.private.append(authenticate("b", expected_vlan=20))
+        authenticate(nas, cert, expected="reject_revoked")
+        admin.private.append(authenticate(nas, "b", expected_vlan=20))
+        with radsec_socket(resolve, truncated=True) as other:
+            successor = connect(other)
+            replacements = {session: authenticate(successor, "b", expected_vlan=20)
+                            for session, _ in cases}
+            admin.private.extend(replacements.values())
+            originals = [dict(row(g, 10), policy_version=3, revoked=True)
+                         for g in reversed(retired.values())]
+            assert search(reused) == originals
+            with resolve.silence(), operations.session(admin) as reader:
+                for session, code in cases:
+                    handover_reply(admin, db, nas, successor, slots, udp_grant, reused,
+                                   session, replacements[session], code)
+                    control.account(nas, m2.INTERIM, control.SIBLING, b)
+                    control.check_no_request(wire, other)
+                active = {session: row(g, 20) for session, g in replacements.items()}
+                handovers = list(reversed(active.values()))
+                handovers.extend(dict(event, closed=True) for event in originals)
+                assert reader.search(reused) == [
+                    {k: v for k, v in event.items() if k != "nas_id"} for event in handovers]
+            successor.close()
+        assert resolve.truncated(lambda: search(reused)) == handovers
         assert m3.snapshot(db)[:4] == committed[:4]
-        # Close only the extra lab session after proving B survived.
-        control.account(nas, m2.STOP, control.SIBLING, b)
-        m2.owners(db, ("lab", udp_grant))
+
+        history = [survivor, pending, old]
+        prior, before = radsec_timeout(admin, db, resolve, nas, slots, shared, history)
+
+    with patch.object(radsec, "NAS_SECRET", lab.KEY), radsec_socket(resolve, truncated=True) as wire:
+        nas = connect(wire)
+        control.account(nas, m2.INTERIM, control.SIBLING, b)
+        control.account(nas, m2.INTERIM, control.HELD, held)
+        control.check_lost_stream(admin.binary, config, slots, prior)
+        control.check_no_request(wire)
+        assert m3.snapshot(db) == before
+        assert search(shared) == history
+        check_bindings(db, udp_grant, slots.grants)
+        assert search(reused, m3.ADMIN) == handovers
+        for session, event in active.items():
+            with control.operator(admin.binary, config, session, retired[session]) as proc:
+                control.expect_result(proc, "ineligible")
+            control.check_no_request(wire)
+            control.account(nas, m2.STOP, session, retired[session])
+            m2.addresses(db, replacements[session], reused)
+            check_bindings(db, udp_grant, slots.grants)
+            control.account(nas, m2.STOP, session, slots.grants.pop(session))
+            event["closed"] = True
+            check_bindings(db, udp_grant, slots.grants)
+            assert search(reused) == handovers
+        print(f"IPv{family} RadSec ACK and NAK after reuse preserved B through DNS loss and restart.")
+        before = m3.snapshot(db)
+
+        # The NAS now reports B before the replacement Start reaches Radix.
+        fresh = authenticate(nas, "b", expected_vlan=20)
+        admin.private.append(fresh)
+        slots.grants[control.HELD] = fresh
+        with control.operator(admin.binary, config, control.HELD, held) as proc:
+            enforcement.send(proc, slots.observe(proc, control.HELD))
+            control.expect_result(proc, "ineligible")
+        control.check_no_request(wire)
+        assert m3.snapshot(db) == before
+        control.account(nas, m2.START, control.HELD, fresh, (shared,))
+        pending["closed"] = True
+        replacement = row(fresh, 20)
+        history = [replacement, survivor, pending, old]
+        assert slots.grants == {control.HELD: fresh, control.SIBLING: b}
+        check_bindings(db, udp_grant, slots.grants)
+
+        # Keep one local reader open across the late events while HTTPS cannot
+        # resolve the name. Compare all four traces again after DNS recovers.
+        rows = [{k: v for k, v in event.items() if k != "nas_id"} for event in history]
+        with resolve.silence(lambda: search(shared)), operations.session(admin) as reader:
+            with operations.session(admin, m3.ADMIN) as denied:
+                denied.search(shared, denied=True)
+            assert reader.search(shared) == rows
+            for status in (m2.STOP, m2.START, m2.INTERIM):
+                control.account(nas, status, control.HELD, held, (shared,))
+                check_bindings(db, udp_grant, slots.grants)
+                m2.addresses(db, held, shared, expired=True)
+                for grant in (fresh, b):
+                    m2.addresses(db, grant, shared)
+                assert reader.search(shared) == rows
+            with control.operator(admin.binary, config, control.HELD, held) as proc:
+                control.expect_result(proc, "ineligible")
+            control.check_no_request(wire)
+        assert resolve.truncated(lambda: search(shared)) == history
+        assert search(shared, m3.ADMIN) == history
+        authenticate(nas, cert, expected="reject_revoked")
+        assert m3.snapshot(db)[:4] == committed[:4]
+        for session, event in ((control.HELD, replacement), (control.SIBLING, survivor)):
+            grant = slots.grants.pop(session)
+            control.account(nas, m2.STOP, session, grant)
+            event["closed"] = True
+            check_bindings(db, udp_grant, slots.grants)
+            assert search(shared) == history
         nas.close()
 
 
@@ -514,7 +804,7 @@ def restart_offline(admin, db, resolve):
     client = console.Client(admin.root, SERVER[resolve.family][1], resolve=resolve)
     client.login(m3.ADMIN)
     fields = dict(device="b", reason="retired")
-    pending, _ = client.review("enforcement", **fields)
+    pending = review_device(client, **fields)
 
     def protect_session(confirmation):
         admin.private.extend((client.cookie.split("=", 1)[1].encode(), client.csrf.encode(),
@@ -538,11 +828,149 @@ def restart_offline(admin, db, resolve):
     resolve.truncated(submit)
     client.login(m3.ADMIN)
     client.apply("enforcement", pending, expect=409)
-    fresh, _ = client.review("enforcement", **fields)
+    fresh = review_device(client, **fields)
     assert fresh != pending
     protect_session(fresh)
     client.post("/console/logout", expect=303)
     assert m3.snapshot(db) == committed
+
+
+@contextmanager
+def udp_attempt(peer, grant, outcome, token=m3.ADMIN):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(6)
+        channel.connect(str(ROOT / "operator.sock"))
+        with channel.makefile("wb") as writer, channel.makefile("rb") as reader:
+            cli = SimpleNamespace(stdin=writer, stdout=reader)
+            enforcement.send(cli, dict(token=token.hex(), device=m3.DEVICE, nas=udp_control.NAS,
+                                       session=m2.SESSION.hex(), grant=grant.decode(),
+                                       port=udp_control.PORT))
+            yield cli
+            assert enforcement.receive(cli) == dict(event="result", outcome=outcome,
+                                                    enforcement="unknown"), outcome
+            assert reader.read(1) == b""
+        peer.expect_no_datagram()
+
+
+def udp_outage(admin, db, family, send, shared, a, b):
+    """Recheck the same UDP claim across DNS loss, daemon restart and session reuse."""
+    af, server = SERVER[family]
+    before = m3.snapshot(db)
+    session = m2.SESSION
+    with socket.socket(af, socket.SOCK_DGRAM) as wire:
+        wire.bind((CLIENT[family], CONTROL_PORT))
+        wire.settimeout(4)
+        peer = udp_control.Peer(wire, server, {session: a})
+        with udp_attempt(peer, a, "unknown") as cli:
+            prior = peer.observe(cli, session)
+            enforcement.send(cli, prior)
+            delayed = peer.reply(session, code=lab_disconnect.NAK, hold=True)
+        restart("udp")
+        admin.log = admin.root / "udp.log"
+        assert m3.snapshot(db) == before
+        with udp_attempt(peer, a, "denied", m3.VIEWER):
+            pass
+        with udp_attempt(peer, a, "unknown") as cli:
+            peer.observe(cli, session)
+            enforcement.send(cli, prior)
+        with udp_attempt(peer, a, "unknown") as cli:
+            enforcement.send(cli, peer.observe(cli, session))
+            peer.deliver_late(session, delayed)
+        with udp_attempt(peer, a, "ack") as cli:
+            enforcement.send(cli, peer.observe(cli, session))
+            peer.reply(session, remove=False)
+        assert peer.slots == {session: a} and m3.snapshot(db) == before
+        enforcement.owners(db, {("lab", session): a})
+
+        # Hold a genuine observation of A while B takes over the slot.
+        # The final local read must catch the retried Start.
+        with udp_attempt(peer, a, "ineligible") as cli:
+            observed = peer.observe(cli, session)
+            peer.slots[session] = b
+            start = m2.request(m2.START, b, addresses=(shared,))
+            m2.fail_write(db, send, start, "INSERT ON session_addresses")
+            assert m3.snapshot(db) == before
+            m2.acknowledge(send, start)
+            enforcement.send(cli, observed)
+        with udp_attempt(peer, a, "ineligible"):
+            pass
+        assert peer.slots == {session: b}
+        enforcement.owners(db, {("lab", session): b})
+        assert m3.snapshot(db)[:4] == before[:4]
+
+
+def reject_profile_drift(db, root, target, expected):
+    """Keep all revocation, account and trace records intact in each disposable copy."""
+    check_profiles(db)
+    for name, sql in (
+        ("missing", "DELETE FROM device_profiles WHERE device_id=?"),
+        ("name", "UPDATE device_profiles SET display_name=NULL WHERE device_id=?"),
+        ("type", "UPDATE device_profiles SET device_type=NULL WHERE device_id=?"),
+        ("revision", "UPDATE device_profiles SET profile_version=2 WHERE device_id=?"),
+    ):
+        candidate = root / f"profile-{name}.db"
+        recovery.backup(db, candidate)
+        with closing(sqlite3.connect(candidate)) as altered:
+            with altered:
+                assert altered.execute(sql, (m3.DEVICE,)).rowcount == 1
+            assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not altered.execute("PRAGMA foreign_key_check").fetchall()
+            assert recovery.bindings(altered) == recovery.bindings(db)
+            assert recovery.trace_sequence(altered) == recovery.trace_sequence(db)
+        assert not recovery.restore(candidate, target, expected) and not target.exists()
+
+
+def rotate_pending_reader(admin, db, shared, rotated, prefix, rows):
+    """Retire the original viewer between a request body and its newline."""
+    replacement = secrets.token_bytes(32)
+    admin.private.append(replacement.hex().encode())
+    digests = (hashlib.sha256(replacement).digest(), hashlib.sha256(m3.VIEWER).digest())
+
+    def update():
+        result = db.execute("""UPDATE local_operators SET token_hash=?
+                               WHERE id='reader' AND enabled=1 AND role='viewer' AND token_hash=?""",
+                            digests)
+        assert result.rowcount == 1
+
+    def rotate():
+        with db:
+            update()
+
+    before = recovery.checkpoint(db)
+    stale = admin.root / "previous-viewer.db"
+    recovery.backup(db, stale)
+    with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
+        error = denied.search(shared, denied=True)
+        with db:
+            update()
+            assert reader.search(prefix) == rows
+            db.rollback()
+        assert recovery.checkpoint(db) == before
+        with operations.session(admin, replacement) as early:
+            assert early.search(shared, denied=True) == error
+        assert reader.search(prefix, before_lf=rotate, denied=True) == error
+        assert reader.search(rotated, denied=True) == error
+
+    expected = recovery.checkpoint(db)
+    latest = admin.root / "current-viewer.db"
+    recovery.backup(db, latest)
+    restored = copy(admin)
+    restored.path = admin.root / "viewer-restore.db"
+    assert not recovery.restore(stale, restored.path, expected) and not restored.path.exists()
+    reject_profile_drift(db, admin.root, restored.path, expected)
+    assert recovery.restore(latest, restored.path, expected)
+    version = db.execute("PRAGMA data_version").fetchone()
+    for service in (admin, restored):
+        with operations.session(service) as retired, operations.session(service, replacement) as current:
+            assert retired.search(shared, denied=True) == error
+            assert current.search(shared) == current.search(prefix) == rows
+            assert current.search(rotated) == rows[1:]
+    with closing(sqlite3.connect(restored.path.as_uri() + "?mode=ro", uri=True)) as check:
+        assert recovery.checkpoint(check) == expected
+        check_profiles(check)
+    assert db.execute("PRAGMA data_version").fetchone() == version
+    assert recovery.checkpoint(db) == expected
+    return replacement
 
 
 def session_history(root, db, resolve, post, certs, admin):
@@ -580,12 +1008,12 @@ def session_history(root, db, resolve, post, certs, admin):
         old.update(policy_version=3, tls_group=m1.HYBRID)
         m2.acknowledge(send, m2.request(m2.START, a, addresses=(shared,)))
         m2.acknowledge(send, m2.request(m2.INTERIM, a, addresses=(rotated,)))
-        m2.owners(db, ("lab", a))
+        enforcement.owners(db, {("lab", m2.SESSION): a})
         assert search(shared) == search(rotated) == [old]
         radsec_outage(admin, peer_dir, db, resolve, certs[-1], a, search)
         old["revoked"] = True
         assert search(shared) == [old]
-        m2.owners(db, ("lab", a))
+        enforcement.owners(db, {("lab", m2.SESSION): a})
         for cert in certs:
             authenticate(cert, expected="reject_revoked")
 
@@ -595,16 +1023,39 @@ def session_history(root, db, resolve, post, certs, admin):
         private.append(b)
         current = diagnostics.event(db, b, "lab", family, 20, "TLS1.3")
         current["tls_group"] = m1.HYBRID
-        m2.acknowledge(send, m2.request(m2.START, b, addresses=(shared,)))
-        old["closed"] = True
 
         def late_reports():
             for status in (m2.START, m2.INTERIM, m2.STOP):
                 m2.acknowledge(send, m2.request(status, a, addresses=(rotated,)))
-                m2.owners(db, ("lab", b))
+                enforcement.owners(db, {("lab", m2.SESSION): b})
                 m2.addresses(db, a, shared, rotated, expired=True)
                 m2.addresses(db, b, shared)
 
+        def handover():
+            udp_outage(admin, db, family, send, shared, a, b)
+            old["closed"] = True
+            late_reports()
+            # A new Access-Accept without a Start must not take over the
+            # existing accounting session, even for the same device.
+            before = m3.snapshot(db)
+            slots = {("lab", m2.SESSION): b}
+            fresh = enforcement.fresh_decisions(db, family, "lab", slots, certs, authenticate)
+            private.append(fresh)
+            assert fresh != b and m3.snapshot(db) == before
+
+        # Flush a prefix query before restart and finish the frame only
+        # after B takes over, A's late events arrive and both devices retry.
+        private.extend((shared.encode(), rotated.encode(), prefix.encode()))
+        with resolve.silence(lambda: search(shared)), operations.session(admin) as reader:
+            with operations.session(admin, m3.ADMIN) as denied:
+                denied.search(prefix, denied=True)
+            assert reader.search(shared) == [{k: v for k, v in old.items() if k != "nas_id"}]
+            pending = reader.search(prefix, before_lf=handover)
+            rows = [{k: v for k, v in row.items() if k != "nas_id"} for row in (current, old)]
+            assert pending == reader.search(shared) == rows
+            assert reader.search(rotated) == rows[1:]
+        assert resolve.truncated(lambda: search(shared)) == [current, old]
+        print(f"IPv{family} pending MCP search matched HTTPS after UDP session reuse and fresh EAP.")
         late_reports()
         search(shared, m3.DISABLED, expected=403)
         resolve.interrupt(lambda: search(shared), lambda: db.execute("PRAGMA data_version").fetchone())
@@ -622,29 +1073,45 @@ def session_history(root, db, resolve, post, certs, admin):
             authenticate(certs[0], expected=reason)
             authenticate(certs[1], expected="reject_revoked")
             private.append(authenticate("b", expected_vlan=20))
-            m2.owners(db, ("lab", b))
+            enforcement.owners(db, {("lab", m2.SESSION): b})
             m2.addresses(db, b, shared)
             assert m3.snapshot(db) == committed
 
         with restart_offline(admin, db, resolve):
             late_reports()
             check_trust("reject_untrusted")
-            # Compare local diagnostics while HTTPS is unavailable. The MCP
-            # viewer receives the same history with the NAS identifier removed.
-            rows = [{k: v for k, v in row.items() if k != "nas_id"} for row in (current, old)]
-            private.extend((rotated.encode(), prefix.encode()))
+            viewer = rotate_pending_reader(admin, db, shared, rotated, prefix, rows)
+
+        def check_reader():
             version = db.execute("PRAGMA data_version").fetchone()
-            with operations.session(admin) as reader, operations.session(admin, m3.ADMIN) as denied:
-                denied.search(shared, denied=True)
-                assert reader.search(shared) == reader.search(prefix) == rows
-                assert reader.search(rotated) == rows[1:]
+            resolve.truncated(lambda: search(prefix, m3.VIEWER, expected=403))
+            assert resolve.truncated(lambda: search(prefix, viewer)) == [current, old]
+            assert search(shared, viewer) == [current, old]
+            assert search(rotated, viewer) == search(rotated, m3.ADMIN) == [old]
             assert db.execute("PRAGMA data_version").fetchone() == version
-        assert search(shared) == [current, old]
-        assert search(rotated, m3.ADMIN) == [old]
+            assert m3.snapshot(db) == committed
+
+        check_reader()
         restart("restored")
         admin.log = root / "restored.log"
         check_trust("reject_revoked")
-        assert search(shared) == [current, old]
+        check_reader()
+        check_profiles(db)
+        print(f"IPv{family} Same-name devices stayed distinct. Restore rejected four profile changes.")
+        print(f"IPv{family} Pending MCP read denied after rotation. Retired viewer stayed blocked over HTTPS.")
+        return viewer
+
+
+def retry_issuance(db, resolve, request):
+    # Abort the receipt insert before the transaction can commit.
+    before = enrollment.snapshot(db)
+    receipts = m1.count(db, "certificate_issuances")
+    with console.injected_failure(db, "INSERT ON certificate_issuances"):
+        resolve.truncated(lambda: request(expected=503))
+        assert enrollment.snapshot(db) == before
+    leaf = resolve.truncated(request)
+    assert m1.count(db, "certificate_issuances") == receipts + 1
+    return leaf
 
 
 def rotate_issuer(issuer, db, address, resolve):
@@ -658,10 +1125,10 @@ def rotate_issuer(issuer, db, address, resolve):
 
     resolve.interrupt(issue, lambda: enrollment.snapshot(db))
     issue(name="wrong.test", expected=None)
-    original = resolve.truncated(issue)
-    assert issue() == original
-    old = enrollment.install(root, "first", original, "prior")
+    original = retry_issuance(db, resolve, issue)
     issued = enrollment.snapshot(db)
+    assert issue() == original and enrollment.snapshot(db) == issued
+    old = enrollment.install(root, "first", original, "prior")
     restart("renewal")
     issuer.log = root / "renewal.log"
     issue(expected=403)
@@ -678,7 +1145,7 @@ def rotate_issuer(issuer, db, address, resolve):
     renew(name="wrong.test", expected=None)
     resolve.interrupt(renew, lambda: enrollment.snapshot(db))
     assert enrollment.snapshot(db) == pending
-    replacement = resolve.truncated(renew)
+    replacement = retry_issuance(db, resolve, renew)
     committed = enrollment.snapshot(db)
 
     # Model a lost response. Reuse the original proof only after restarting
@@ -699,6 +1166,7 @@ def rotate_issuer(issuer, db, address, resolve):
                          ORDER BY i.rowid""").fetchall() == [
         (old, issuer_id("prior"), "alice", m3.DEVICE, None),
         (new, issuer_id("ca"), "alice", m3.DEVICE, old)]
+    print(f"IPv{resolve.family} Enrollment and renewal each recovered one receipt after DNS failure.")
     return old, new
 
 
@@ -716,6 +1184,9 @@ def exercise(binary, root, family, resolve):
         def post(route, data, **options):
             return admin.post(address, route, data, groups=m1.BOTH, **options)
 
+        def recovered_post(route, data, **options):
+            return resolve.truncated(lambda: post(route, data, **options))
+
         key = dict(device=m3.DEVICE)
         change = dict(key, expected_version=1, vlan=30)
         post(management.GET, key, cert=None, expected=None)
@@ -724,15 +1195,18 @@ def exercise(binary, root, family, resolve):
         assert management.snapshot(db) == before
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=1)
         resolve.interrupt(lambda: post(management.SET, change), lambda: management.snapshot(db))
-        assert resolve.truncated(lambda: post(management.SET, change)) == dict(vlan=30, policy_version=2)
+        management.fail_then_retry(recovered_post, db, management.SET, change, 30, 2)
         undo = dict(key, expected_version=2, restore_version=1)
         resolve.interrupt(lambda: post(management.ROLLBACK, undo), lambda: management.snapshot(db))
-        restored = resolve.truncated(lambda: post(management.ROLLBACK, undo))
-        assert restored == dict(vlan=10, policy_version=3)
+        changed = management.snapshot(db)
+        recovered_post(management.ROLLBACK, undo, token=m3.VIEWER, expected=403)
+        assert management.snapshot(db) == changed
+        management.fail_then_retry(recovered_post, db, management.ROLLBACK, undo, 10, 3)
+        print(f"IPv{family} VLAN change and rollback each committed once after DNS and audit recovery.")
         assert post(management.GET, key, token=m3.VIEWER) == dict(vlan=10, policy_version=3)
         assert post(management.SEARCH, dict(address=address, limit=1)) == []
-        session_history(root, db, resolve, post, certs, admin)
-        assert post(management.GET, dict(device="b"), token=m3.VIEWER) == dict(vlan=20, policy_version=1)
+        viewer = session_history(root, db, resolve, post, certs, admin)
+        assert post(management.GET, dict(device="b"), token=viewer) == dict(vlan=20, policy_version=1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
     (root / "expected").write_text(f"{resolve.queries} {resolve.tcp_queries}")
     (root / "done-restored").touch()
@@ -750,20 +1224,30 @@ def client(binary, family):
     assert len(lab.KEY) == 48
     resolve = SystemResolver(family)
     exercise(binary, ROOT, family, resolve)
+    # Nine interrupted operations and two probes per outage.
+    assert resolve.timeouts == 9 + 2 * 6, resolve.timeouts
     print(f"IPv{family} system DNS across veth: {resolve.queries} UDP queries, "
           f"{resolve.tcp_queries} same-family TCP retries.")
     print("Truncated DNS recovered over TCP. Empty and wrong-family TCP answers blocked operations.")
-    assert resolve.servfail_errors.keys() == {"UDP", "TCP"}
-    assert all(sum(counts.values()) == 9 for counts in resolve.servfail_errors.values())
-    print("DNS SERVFAIL resolver results", resolve.servfail_errors)
+    for fault, results in resolve.errors.items():
+        assert results.keys() == ({"TCP"} if fault == "short" else {"UDP", "TCP"})
+        assert all(sum(counts.values()) == 9 for counts in results.values())
+        label = "short TCP frame" if fault == "short" else fault.upper()
+        print(f"DNS {label} resolver results", results)
     print("UDP and TCP DNS SERVFAIL blocked operations. Same-family retry passed.")
+    print("DNS REFUSED blocked all nine operations on UDP and TCP. Same-family recovery passed.")
+    print("NXDOMAIN and incomplete TCP replies blocked all nine operations. Same-family recovery passed.")
     print("Issuer rotation preserved ownership. Retry returned the same certificate. Trust rollback kept A revoked.")
     print("Missing records, wrong-family answers and DNS timeouts blocked writes. Recovery passed.")
     print("Console revocation committed once. B stayed active. Live enforcement unknown.")
     print("Both A credentials denied. B retained the reused session. Audit history matched after DNS recovery.")
     print("DNS outage spanned restart. Stale review denied. MCP and HTTPS agreed on B's session.")
     print("RadSec Disconnect used the original stream during DNS loss. B kept its binding.")
+    print("RadSec timed out during DNS loss. B kept its session and took over A's ID after restart.")
+    print("Offline MCP and recovered HTTPS matched four traces. Each Stop closed only its own B grant.")
     print("RadSec reconnect recovered after DNS failure. Stop closed only B's RadSec binding.")
+    print(f"IPv{family} UDP Disconnect crossed the veth during DNS loss. "
+          "Late NAK ignored. B retained the reused session.")
 
 
 if __name__ == "__main__":

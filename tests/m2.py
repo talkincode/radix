@@ -14,6 +14,7 @@ import m1_lab as lab
 from m0 import attr, client
 
 START, STOP, INTERIM = 1, 2, 3
+ACCOUNTING_ON, ACCOUNTING_OFF = 7, 8
 SESSION = b"synthetic-private-session"
 FIRST = "2001:db8:10::1"
 ROTATED = "2001:db8:10::2"
@@ -32,7 +33,11 @@ def address(value):
 
 def request(status, *grants, addresses=(), session=SESSION):
     # Both NAS devices present the same identifiers and use the same test key.
-    data = attr(32, b"lab") + attr(40, struct.pack("!I", status)) + attr(44, session)
+    data = attr(32, b"lab") + attr(40, struct.pack("!I", status))
+    if session is None:
+        assert status in (ACCOUNTING_ON, ACCOUNTING_OFF)
+    else:
+        data += attr(44, session)
     data += b"".join(attr(25, grant) for grant in grants)
     data += b"".join(map(address, addresses))
     header = struct.pack("!BBH", 4, next(IDS) % 256, 20 + len(data))
@@ -83,9 +88,9 @@ def addresses(db, grant, *expected, expired=False):
     assert all((end is not None) == expired for _, _, _, end in rows)
 
 
-def fail_then_retry(db, send, packet, operation):
+def fail_write(db, send, packet, operation):
     # Trigger the failure after the transaction has begun. Neither trace nor
-    # state may survive. Retrying the exact packet must perform the write.
+    # state may survive. Some scenarios restart the daemon before retrying.
     def snapshot():
         return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                 for table in ("auth_traces", "online_sessions", "session_addresses",
@@ -101,6 +106,10 @@ def fail_then_retry(db, send, packet, operation):
     finally:
         with db:
             db.execute("DROP TRIGGER fail_accounting")
+
+
+def fail_then_retry(db, send, packet, operation):
+    fail_write(db, send, packet, operation)
     acknowledge(send, packet)
 
 

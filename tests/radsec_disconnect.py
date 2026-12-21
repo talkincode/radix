@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import sqlite3
@@ -22,7 +23,11 @@ import m1
 import m1_lab as lab
 import m2
 import m3
+import management
+import operations
 import radsec
+import recovery
+import udp_disconnect as udp
 from m0 import ZERO, attr
 from udp_disconnect import NAS, NAS_IDENTIFIER, PORT, SELECTORS
 
@@ -135,6 +140,19 @@ def peer(sock, root):
     return nas
 
 
+def check_lost_stream(binary, config, inventory, prior):
+    held = inventory.grants[HELD]
+    with operator(binary, config, HELD, held, token=m3.VIEWER) as proc:
+        expect_result(proc, "denied")
+    with operator(binary, config, HELD, held) as proc:
+        inventory.observe(proc, HELD)
+        enforcement.send(proc, prior)
+        expect_result(proc, "unknown")
+    with operator(binary, config, HELD, held) as proc:
+        enforcement.send(proc, inventory.observe(proc, HELD))
+        expect_result(proc, "unavailable")
+
+
 def after_restart(binary, root, ip, configured, inventory, before, prior):
     """A durable accounting binding cannot restore a terminated TLS stream."""
     config = root / "radix.toml"
@@ -150,15 +168,7 @@ def after_restart(binary, root, ip, configured, inventory, before, prior):
         nas, other = peer(wire, root), peer(other_wire, root)
         # A genuine Interim on a new stream cannot substitute for the Start.
         account(nas, m2.INTERIM, HELD, old)
-        with operator(binary, config, HELD, old, token=m3.VIEWER) as proc:
-            expect_result(proc, "denied")
-        with operator(binary, config, HELD, old) as proc:
-            inventory.observe(proc, HELD)
-            enforcement.send(proc, prior)
-            expect_result(proc, "unknown")
-        with operator(binary, config, HELD, old) as proc:
-            enforcement.send(proc, inventory.observe(proc, HELD))
-            expect_result(proc, "unavailable")
+        check_lost_stream(binary, config, inventory, prior)
         check_no_request(wire, other_wire)
         assert m3.snapshot(db) == before
 
@@ -227,7 +237,126 @@ def expect_closed(nas):
     raise AssertionError("Unexpected data after failed reverse Disconnect")
 
 
-def inflight_reuse(binary, root, ip):
+def recheck_after_timeout(binary, root, ip, inventory, prior, retired, expected, rows):
+    """Reopen the same database without inheriting a failed control stream."""
+    config = root / "radix.toml"
+    held, fresh, sibling = (inventory.grants[key] for key in (HELD, PRIMARY, SIBLING))
+    with radsec.service(binary, root, [ip], "preferred"), \
+            closing(sqlite3.connect(root / "test.db")) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
+            patch.object(lab, "KEY", WIRE_KEY):
+        assert m3.snapshot(db) == expected
+        nas = peer(wire, root)
+        account(nas, m2.INTERIM, HELD, held)
+        with operator(binary, config, PRIMARY, retired) as proc:
+            expect_result(proc, "ineligible")
+        check_lost_stream(binary, config, inventory, prior)
+        check_no_request(wire)
+        assert m3.snapshot(db) == expected
+        account(nas, m2.STOP, PRIMARY, retired)
+        for session, grant in ((PRIMARY, fresh), (SIBLING, sibling)):
+            account(nas, m2.INTERIM, session, grant)
+            m2.addresses(db, grant, *enforcement.SHARED)
+        m2.owners(db, (NAS, fresh), (NAS, sibling), (NAS, held))
+        history(binary, db, *rows)
+        assert m3.snapshot(db)[:4] == expected[:4]
+
+
+def restore_after_timeout(binary, root, ip, inventory, prior, accepted, rows):
+    """The NAS reuses the second slot while Radix is offline."""
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    source = (root / "test.db").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(source, uri=True)) as db:
+        expected = recovery.checkpoint(db)
+        committed = m3.snapshot(db)[:4]
+        recovery.backup(db, root / "current.db")
+    saved = inventory.grants.copy()
+    held = saved[HELD]
+    inventory.grants[HELD] = accepted
+    assert len(set(inventory.grants.values())) == 3
+    assert not recovery.restore(root / "before-reuse.db", target, expected)
+    assert not list(restored.iterdir())
+    assert recovery.restore(root / "current.db", target, expected)
+    for name in ("ca.pem", "server.pem", "server.key", "a.pem", "untrusted.pem", "mismatch.pem"):
+        shutil.copy(root / name, restored)
+
+    def owners(db, grants):
+        enforcement.owners(db, {(NAS, key): grant for key, grant in grants.items()},
+                           nas_key=radsec.NAS_SECRET)
+
+    def compare(db, reader):
+        version = db.execute("PRAGMA data_version").fetchone()
+        history(binary, db, *rows)
+        redacted = [{k: v for k, v in row.items() if k != "nas_id"} for row in rows]
+        for address in enforcement.SHARED:
+            assert reader.search(address) == redacted
+        assert db.execute("PRAGMA data_version").fetchone() == version
+        return redacted
+
+    config = restored / "radix.toml"
+    test = management.Management(binary, restored, [ip])
+    private = [*saved.values(), accepted]
+    test.private.extend(private)
+    with radsec.service(binary, restored, [ip], "preferred"), \
+            closing(sqlite3.connect(target)) as db, \
+            socket.create_connection((ip, radsec.PORT), timeout=5) as wire, \
+            operations.session(test) as reader, patch.object(lab, "KEY", WIRE_KEY):
+        assert recovery.checkpoint(db) == expected
+        nas = peer(wire, root)
+        owners(db, saved)
+        with operations.session(test, m3.ADMIN) as denied:
+            denied.search(m2.FIRST, denied=True)
+        compare(db, reader)
+        # Accounting still shows A. A fresh observation already identifies B.
+        with operator(binary, config, HELD, held, token=m3.VIEWER) as proc:
+            expect_result(proc, "denied")
+        with operator(binary, config, HELD, held) as proc:
+            inventory.observe(proc, HELD)
+            enforcement.send(proc, prior)
+            expect_result(proc, "unknown")
+        with operator(binary, config, HELD, held) as proc:
+            enforcement.send(proc, inventory.observe(proc, HELD))
+            expect_result(proc, "ineligible")
+        check_no_request(wire)
+        assert recovery.checkpoint(db) == expected
+
+        def start():
+            account(nas, m2.START, HELD, accepted, enforcement.SHARED)
+
+        result = reader.search(m2.FIRST, before_lf=start)
+        pending = dict(event(db, ip, held, 10), revoked=True)
+        rows[rows.index(pending)] = dict(pending, closed=True)
+        rows.insert(0, event(db, ip, accepted, 20))
+        owners(db, inventory.grants)
+        assert result == compare(db, reader)
+        for status in (m2.STOP, m2.START, m2.INTERIM):
+            account(nas, status, HELD, held, (m2.ROTATED,))
+            owners(db, inventory.grants)
+        with operator(binary, config, HELD, held) as proc:
+            expect_result(proc, "ineligible")
+        check_no_request(wire)
+        assert diagnostics.audit(binary, db, m2.ROTATED) == []
+        m2.addresses(db, held, *enforcement.SHARED, expired=True)
+        for session, grant in inventory.grants.items():
+            account(nas, m2.INTERIM, session, grant)
+            m2.addresses(db, grant, *enforcement.SHARED)
+        for cert in ("a", "renewed"):
+            m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked",
+                            send_fn=nas.send)
+        private.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                       send_fn=nas.send))
+        owners(db, inventory.grants)
+        compare(db, reader)
+        assert m3.snapshot(db)[:4] == committed
+    enforcement.check_log(restored, private)
+    with closing(sqlite3.connect(source, uri=True)) as db:
+        assert recovery.checkpoint(db) == expected
+    print(f"{ip}: RadSec restore protected all three B bindings across delayed Start and late A events")
+
+
+def inflight_reuse(binary, root, ip, code):
     """B takes A's session ID before the first reverse request times out."""
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
@@ -258,13 +387,18 @@ def inflight_reuse(binary, root, ip):
         pending = dict(event(db, ip, held, 10), revoked=True)
         sibling, replacement = event(db, ip, b, 20), event(db, ip, fresh, 20)
         history(binary, db, sibling, pending, old)
+        recovery.backup(db, root / "before-reuse.db")
 
         with operator(binary, config, PRIMARY, a) as proc:
             observed = inventory.observe(proc, PRIMARY)
             enforcement.send(proc, observed)
             request = received_request(original, inventory, PRIMARY, observed)
-            assert inventory.grants.pop(PRIMARY) == a
-            delayed = response_frame(request, lab_disconnect.ACK)
+            delayed = response_frame(request, code)
+            # A NAK leaves A in the table until the independent session change.
+            if code == lab_disconnect.ACK:
+                assert inventory.grants.pop(PRIMARY) == a
+            else:
+                assert code == lab_disconnect.NAK and inventory.grants[PRIMARY] == a
             inventory.grants[PRIMARY] = fresh
             account(survivor, m2.START, PRIMARY, fresh, enforcement.SHARED)
             # A signed response on the original stream proves it was still
@@ -286,12 +420,12 @@ def inflight_reuse(binary, root, ip):
             expect_result(proc, "denied")
         check_no_request(second, third)
 
-        # Deliberately misdeliver the intact old ACK to another pending request
+        # Deliberately misdeliver the intact old reply to another pending request
         # on the same pinned NAS. Only that control stream should be lost.
         with operator(binary, config, HELD, held) as proc:
-            observed = inventory.observe(proc, HELD)
-            enforcement.send(proc, observed)
-            current = received_request(alternate, inventory, HELD, observed)
+            prior = inventory.observe(proc, HELD)
+            enforcement.send(proc, prior)
+            current = received_request(alternate, inventory, HELD, prior)
             assert current[1] != request[1]
             write(alternate, delayed)
             expect_result(proc, "unknown")
@@ -318,14 +452,22 @@ def inflight_reuse(binary, root, ip):
         assert inventory.grants == {PRIMARY: fresh, SIBLING: b, HELD: held}
         assert m3.snapshot(db)[:4] == committed[:4]
         m2.owners(db, (NAS, fresh), (NAS, b), (NAS, held))
+        expected = m3.snapshot(db)
     enforcement.check_log(root, [a, held, b, fresh, accepted])
     # Both commands return unknown. Distinguish timeout from rejection of
-    # the delayed ACK without using timing thresholds on a shared runner.
+    # the delayed reply without using timing thresholds on a shared runner.
     logs = map(json.loads, (root / "service.log").read_text().splitlines())
     reasons = [entry["reason"] for entry in logs if entry["event"] == "radsec_closed"]
     assert reasons.count("radsec_disconnect_timeout") == 1
     assert reasons.count("radsec_disconnect_invalid_reply") == 1
-    print(f"{ip}: RadSec timeout and late ACK preserved both B sessions on the surviving stream")
+    recheck_after_timeout(binary, root, ip, inventory, prior, a, expected,
+                          (replacement, sibling, pending, old))
+    enforcement.check_log(root, [a, held, b, fresh, accepted])
+    restore_after_timeout(binary, root, ip, inventory, prior, accepted,
+                          [replacement, sibling, pending, old])
+    label = "ACK" if code == lab_disconnect.ACK else "NAK"
+    print(f"{ip}: RadSec timeout and late {label} preserved both B sessions on the surviving stream"
+          " and after restart")
 
 
 def crash_recovery(binary, root, ip):
@@ -425,6 +567,173 @@ def crash_recovery(binary, root, ip):
     print(f"{ip}: RadSec daemon crash left the result unknown. Fresh inventory protected B.")
 
 
+def report_without_class(db, nas, ip, status, session=None):
+    """Record signed accounting without identifying a grant."""
+    previous, = db.execute("SELECT max(id) FROM auth_traces").fetchone()
+    if status in (m2.START, m2.ACCOUNTING_ON):
+        transport = "udp"
+        with m2.accounting(ip) as send:
+            m2.acknowledge(send, m2.request(status, session=session))
+    else:
+        transport = "radsec"
+        with patch.object(lab, "KEY", WIRE_KEY):
+            m2.acknowledge(nas.send, m2.request(status, session=session))
+    [(trace, source, family, kind, recorded, token)] = db.execute("""
+        SELECT id,nas_id,family,transport,acct_status,session_token FROM auth_traces
+        WHERE id>? AND decision='accounting_recorded'""", (previous,)).fetchall()
+    assert (source, family, kind, recorded) == (NAS, 6 if ip == lab.V6 else 4, transport, status)
+    if session is None:
+        assert token is None
+    else:
+        assert token == enforcement.session_token(NAS, session, lab.KEY)
+    return trace, transport
+
+
+def restore_session_report(root, trace, sibling_trace):
+    """A correct outbox and trace sequence cannot establish which session was reported."""
+    restored = root / "restored"
+    restored.mkdir(mode=0o700)
+    target = restored / "test.db"
+    current, changed = root / "current.db", root / "misattributed.db"
+    with closing(sqlite3.connect((root / "test.db").as_uri() + "?mode=ro", uri=True)) as db:
+        expected = recovery.checkpoint(db)
+        recovery.backup(db, current)
+        recovery.backup(db, changed)
+        with closing(sqlite3.connect(changed)) as wrong:
+            with wrong:
+                assert wrong.execute("""UPDATE auth_traces SET session_token=(
+                    SELECT session_token FROM auth_traces WHERE id=?) WHERE id=?""",
+                    (sibling_trace, trace)).rowcount == 1
+            assert wrong.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert not wrong.execute("PRAGMA foreign_key_check").fetchall()
+            assert recovery.bindings(wrong) == recovery.bindings(db)
+            assert recovery.trace_sequence(wrong) == recovery.trace_sequence(db)
+    for candidate in (root / "before-report.db", changed):
+        assert not recovery.restore(candidate, target, expected)
+        assert not list(restored.iterdir())
+    assert recovery.restore(current, target, expected)
+    for name in ("ca.pem", "server.pem", "server.key", "a.pem", "untrusted.pem", "mismatch.pem"):
+        shutil.copy(root / name, restored)
+    return restored, expected
+
+
+def nas_accounting_change(binary, root, ip, status):
+    """Distinguish competing reports on one session from NAS-wide events."""
+    assert ip in (lab.V4, lab.V6) and not m1.PIPE
+    labels = {m2.ACCOUNTING_ON: "Accounting-On", m2.ACCOUNTING_OFF: "Accounting-Off",
+              m2.START: "Start without Class", m2.STOP: "Stop without Class"}
+    scoped = status in (m2.START, m2.STOP)
+    assert status in labels
+    m1.build_peer(root)
+    lab.fixtures(root)
+    path = root / "test.db"
+    family = 6 if ip == lab.V6 else 4
+    inventory = Inventory()
+    with socket.socket(socket.AF_INET6 if family == 6 else socket.AF_INET,
+                       socket.SOCK_DGRAM) as sock:
+        sock.bind((ip, 0))
+        sock.settimeout(4)
+        with radsec.service(binary, root, [ip], "preferred", mixed=True), \
+                closing(sqlite3.connect(path)) as db, \
+                socket.create_connection((ip, radsec.PORT), timeout=5) as wire:
+            config = udp.control_config(root, sock)
+            m3.enroll(root, db)
+            nas = peer(wire, root)
+            with patch.object(lab, "KEY", WIRE_KEY):
+                a = m1.authenticate(root, db, ip, "TLS1.3", send_fn=nas.send)
+                b = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20,
+                                    send_fn=nas.send)
+                inventory.grants = {HELD: a, SIBLING: b}
+                for session, grant in inventory.grants.items():
+                    account(nas, m2.START, session, grant, enforcement.SHARED)
+            datagrams = udp.Peer(sock, ip, inventory.grants)
+            m3.revoke(binary, path, expected=2)
+            committed = m3.snapshot(db)
+            old = dict(event(db, ip, a, 10), revoked=True)
+            sibling = event(db, ip, b, 20)
+
+            if scoped:
+                # The same status on B's session must not suppress either command for A.
+                sibling_trace, _ = report_without_class(db, nas, ip, status, SIBLING)
+                assert m3.snapshot(db) == committed
+                recovery.backup(db, root / "before-report.db")
+
+            # Prove both paths can dispatch this exact claim before the event.
+            with udp.attempt(binary, config, HELD, a) as proc:
+                enforcement.send(proc, datagrams.observe(proc, HELD))
+                datagrams.reply(HELD, code=lab_disconnect.NAK)
+                enforcement.result(proc, "nak")
+            with operator(binary, config, HELD, a) as proc:
+                seen = inventory.observe(proc, HELD)
+                enforcement.send(proc, seen)
+                answer(nas, received_request(nas, inventory, HELD, seen), lab_disconnect.NAK)
+                expect_result(proc, "nak")
+
+            # Hold both observations until the competing report commits.
+            with udp.attempt(binary, config, HELD, a) as direct, \
+                    operator(binary, config, HELD, a) as reverse:
+                local = datagrams.observe(direct, HELD)
+                pinned = inventory.observe(reverse, HELD)
+                trace, transport = report_without_class(db, nas, ip, status, HELD if scoped else None)
+                enforcement.send(direct, local)
+                enforcement.send(reverse, pinned)
+                enforcement.result(direct, "ineligible")
+                expect_result(reverse, "ineligible")
+            datagrams.expect_no_datagram()
+            check_no_request(wire)
+            with patch.object(lab, "KEY", WIRE_KEY):
+                account(nas, m2.INTERIM, SIBLING, b)
+            assert datagrams.slots == inventory.grants == {HELD: a, SIBLING: b}
+            assert m3.snapshot(db) == committed
+            history(binary, db, sibling, old)
+            nas.close()
+
+        startup = root
+        if scoped:
+            startup, expected = restore_session_report(root, trace, sibling_trace)
+        with radsec.service(binary, startup, [ip], "preferred", mixed=True), \
+                closing(sqlite3.connect(startup / "test.db")) as db, m2.accounting(ip) as send:
+            config = udp.control_config(startup, sock)
+            if scoped:
+                assert recovery.checkpoint(db) == expected
+            assert m3.snapshot(db) == committed
+            for token, outcome in ((m3.VIEWER, "denied"), (m3.ADMIN, "ineligible")):
+                with udp.attempt(binary, config, HELD, a, token=token) as proc:
+                    enforcement.result(proc, outcome)
+                with operator(binary, config, HELD, a, token=token) as proc:
+                    expect_result(proc, outcome)
+            datagrams.expect_no_datagram()
+            m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
+            fresh = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+            inventory.grants[HELD] = datagrams.slots[HELD] = fresh
+            packet = m2.request(m2.START, fresh, session=HELD, addresses=enforcement.SHARED)
+            m2.fail_then_retry(db, send, packet, "INSERT ON session_addresses")
+            for late in (m2.STOP, m2.START, m2.INTERIM):
+                m2.acknowledge(send, m2.request(late, a, session=HELD, addresses=(m2.ROTATED,)))
+                enforcement.owners(db, {(NAS, HELD): fresh, (NAS, SIBLING): b})
+            old["closed"] = True
+            current = diagnostics.event(db, fresh, NAS, family, 20, "TLS1.3")
+            history(binary, db, current, sibling, old)
+            assert diagnostics.audit(binary, db, m2.ROTATED) == []
+            if scoped:
+                test = management.Management(binary, startup, [ip])
+                test.private.extend((a, b, fresh))
+                redacted = [{k: v for k, v in row.items() if k != "nas_id"}
+                            for row in (current, sibling, old)]
+                with operations.session(test) as reader, operations.session(test, m3.ADMIN) as denied:
+                    for address in enforcement.SHARED:
+                        denied.search(address, denied=True)
+                        assert reader.search(address) == redacted
+                    assert reader.search(m2.ROTATED) == []
+            assert m3.snapshot(db)[:4] == committed[:4]
+            datagrams.expect_no_datagram()
+        if scoped:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as original:
+                assert recovery.checkpoint(original) == expected
+    label = labels[status]
+    print(f"IPv{family} {label} over {transport} blocked both pending Disconnects. B retained both grants.")
+
+
 def exercise(binary, root, ip):
     assert ip in (lab.V4, lab.V6) and not m1.PIPE
     m1.build_peer(root)
@@ -449,9 +758,14 @@ require_accounting_selectors = true
         return config
 
     with patch.object(radsec, "write_config", configured), patch.object(radsec, "PORT", RADSEC_PORT):
-        for scenario in (crash_recovery, inflight_reuse):
+        for status in (m2.ACCOUNTING_ON, m2.ACCOUNTING_OFF, m2.START, m2.STOP):
             with tempfile.TemporaryDirectory() as directory:
-                scenario(binary, Path(directory), ip)
+                nas_accounting_change(binary, Path(directory), ip, status)
+        with tempfile.TemporaryDirectory() as directory:
+            crash_recovery(binary, Path(directory), ip)
+        for code in (lab_disconnect.ACK, lab_disconnect.NAK):
+            with tempfile.TemporaryDirectory() as directory:
+                inflight_reuse(binary, Path(directory), ip, code)
 
     config = root / "radix.toml"
     path = root / "test.db"
