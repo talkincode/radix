@@ -1016,6 +1016,27 @@ impl Console {
         self.read(resources, move |db| {
             let device = query.device.as_deref();
             let window = query.window();
+            let device_choices = || -> Result<_> {
+                let mut choices = db.console_devices_page(
+                    identity.auth(),
+                    None,
+                    None,
+                    ConsolePage {
+                        limit: 50,
+                        offset: 0,
+                    },
+                )?;
+                // Keep the current device visible even when it sorts beyond the suggestions.
+                if let Some(id) = device
+                    && choices.has_next
+                    && !choices.data.iter().any(|item| item.id == id)
+                {
+                    choices
+                        .data
+                        .extend(db.console_devices(identity.auth(), None, Some(id), 1)?);
+                }
+                Ok(choices)
+            };
             Ok(match page {
                 Page::Overview => {
                     let overview = db.console_overview(identity.auth(), window.limit)?;
@@ -1029,7 +1050,16 @@ impl Console {
                             )
                         })
                         .transpose()?;
-                    PageView::plain(PageData::Overview { overview, summary })
+                    let switches = if summary.is_some() {
+                        db.console_access_switches(identity.auth())?
+                    } else {
+                        Vec::new()
+                    };
+                    PageView::plain(PageData::Overview {
+                        overview,
+                        summary,
+                        switches,
+                    })
                 }
                 Page::Devices => {
                     let rows =
@@ -1048,10 +1078,28 @@ impl Console {
                         .map(|id| db.console_device_access(identity.auth(), id))
                         .transpose()?
                         .map(Box::new);
+                    let latest_session = if let Some(event) =
+                        access.as_deref().and_then(|a| a.latest_session.as_ref())
+                    {
+                        db.console_sessions(
+                            identity.auth(),
+                            ConsoleSessionFilter {
+                                device,
+                                trace_id: Some(event.trace_id),
+                                ..ConsoleSessionFilter::default()
+                            },
+                            1,
+                        )?
+                        .pop()
+                        .map(Box::new)
+                    } else {
+                        None
+                    };
                     PageView::paged(rows, |rows| PageData::Devices {
                         rows,
                         selected,
                         access,
+                        latest_session,
                     })
                 }
                 Page::Sessions => {
@@ -1087,39 +1135,47 @@ impl Console {
                     };
                     PageView::paged(rows, |rows| PageData::Sessions { rows, selected })
                 }
-                Page::Network => PageView::paged(
-                    db.console_nas_page(identity.auth(), query.nas.as_deref(), window)?,
-                    PageData::Network,
-                ),
-                Page::Credentials => PageView::paged(
-                    db.console_enrollment_page(identity.auth(), device, window)?,
-                    PageData::Credentials,
-                ),
-                Page::Policies => match device {
-                    Some(id) => PageView::paged(
-                        db.console_policy_page(identity.auth(), id, window)?,
-                        |policy| PageData::Policies {
-                            policy: Some(policy),
+                Page::Network => {
+                    let switches = db.console_nas_ids(identity.auth())?;
+                    PageView::paged(
+                        db.console_nas_page(identity.auth(), query.nas.as_deref(), window)?,
+                        |rows| PageData::Network { rows, switches },
+                    )
+                }
+                Page::Credentials => {
+                    let choices = device_choices()?;
+                    PageView::paged(
+                        db.console_enrollment_page(identity.auth(), device, window)?,
+                        |enrollment| PageData::Credentials {
+                            enrollment,
+                            choices,
                         },
-                    ),
-                    None => PageView::plain(PageData::Policies { policy: None }),
-                },
+                    )
+                }
+                Page::Policies => {
+                    let choices = device_choices()?;
+                    match device {
+                        Some(id) => PageView::paged(
+                            db.console_policy_page(identity.auth(), id, window)?,
+                            |policy| PageData::Policies {
+                                policy: Some(policy),
+                                choices,
+                            },
+                        ),
+                        None => PageView::plain(PageData::Policies {
+                            policy: None,
+                            choices,
+                        }),
+                    }
+                }
                 Page::Enforcement => {
-                    let selected = if let Some(id) = device {
-                        Some(
-                            db.console_devices(identity.auth(), None, Some(id), 1)?
-                                .pop()
-                                .ok_or(Error::Missing)?,
-                        )
-                    } else {
-                        None
-                    };
+                    let choices = device_choices()?;
+                    if device.is_some_and(|id| !choices.data.iter().any(|item| item.id == id)) {
+                        return Err(Error::Missing);
+                    }
                     PageView::paged(
                         db.console_enforcement_page(identity.auth(), device, window)?,
-                        |evidence| PageData::Enforcement {
-                            evidence,
-                            device: selected,
-                        },
+                        |evidence| PageData::Enforcement { evidence, choices },
                     )
                 }
                 Page::Diagnostics => {
@@ -1226,7 +1282,7 @@ impl Console {
                         .ok_or(Error::Missing)?;
                     let renewal = record.credential_count > 0;
                     let review = Review::Invitation {
-                        device: device.clone(),
+                        device: record,
                         csr_sha256: hex(&digest).to_string(),
                         ttl_secs: ttl_secs.into(),
                         renewal,
@@ -1251,11 +1307,12 @@ impl Console {
                         Some("retired") => RevocationReason::Retired,
                         _ => return Err(Error::Invalid),
                     };
-                    db.console_devices(identity.auth(), None, Some(&device), 1)?
+                    let record = db
+                        .console_devices(identity.auth(), None, Some(&device), 1)?
                         .pop()
                         .ok_or(Error::Missing)?;
                     let review = Review::Revocation {
-                        device: device.clone(),
+                        device: record,
                         reason,
                     };
                     Ok((Action::Revoke { device, reason }, review))
@@ -1310,7 +1367,10 @@ fn review_policy(
     let (current, proposed_vlan) =
         db.preview_policy_change_as(auth, &device, expected_version, action)?;
     let review = Review::Policy {
-        device: device.clone(),
+        device: db
+            .console_devices(auth, None, Some(&device), 1)?
+            .pop()
+            .ok_or(Error::Missing)?,
         expected_version,
         current_vlan: current.vlan,
         proposed_vlan,

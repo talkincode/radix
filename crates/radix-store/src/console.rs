@@ -101,20 +101,8 @@ pub struct ConsoleOverview {
     pub audit: Vec<ConsoleAudit>,
 }
 
-#[derive(Debug)]
-pub struct ConsoleDecision {
-    pub trace_id: i64,
-    pub created_at: i64,
-    pub nas_id: String,
-    /// Family of the NAS connection.
-    pub family: u8,
-    pub transport: String,
-    pub decision: String,
-    /// Present only when an accepted trace resolves to its owning grant.
-    pub device_id: Option<String>,
-    pub device_name: Option<String>,
-    pub device_type: Option<String>,
-}
+/// An overview record. The grant VLAN and session are omitted without diagnostics access.
+pub type ConsoleDecision = crate::ConsoleAccessEvent;
 
 #[derive(Debug)]
 pub struct ConsoleDevice {
@@ -148,6 +136,9 @@ pub struct ConsoleSession {
     /// Internal acceptance trace ID. Raw grant and session identifiers are omitted.
     pub trace_id: i64,
     pub device_id: String,
+    /// Current inventory labels, independent of the historical session owner.
+    pub display_name: Option<String>,
+    pub device_type: Option<String>,
     pub nas_id: String,
     /// Family of the original acceptance's NAS connection.
     pub family: u8,
@@ -424,32 +415,7 @@ impl Store {
                     ))
                 },
             )?;
-            let decisions = list(
-                tx,
-                "SELECT t.id,t.created_at,t.nas_id,t.family,t.transport,t.decision,c.device_id,
-                        dp.display_name,dp.device_type
-                 FROM auth_traces t
-                 LEFT JOIN grants g ON g.trace_id=CAST(t.id AS TEXT) AND g.nas_id=t.nas_id
-                     AND t.decision='accept'
-                 LEFT JOIN certificates c ON c.id=g.cert_id
-                 LEFT JOIN device_profiles dp ON dp.device_id=c.device_id
-                 WHERE t.decision='accept' OR t.decision GLOB 'reject_*'
-                 ORDER BY t.id DESC LIMIT ?1",
-                [limit],
-                |row| {
-                    Ok(ConsoleDecision {
-                        trace_id: row.get(0)?,
-                        created_at: row.get(1)?,
-                        nas_id: row.get(2)?,
-                        family: row.get(3)?,
-                        transport: row.get(4)?,
-                        decision: row.get(5)?,
-                        device_id: row.get(6)?,
-                        device_name: row.get(7)?,
-                        device_type: row.get(8)?,
-                    })
-                },
-            )?;
+            let decisions = crate::access::recent_decisions(tx, access, limit)?;
             Ok(ConsoleOverview {
                 device_count,
                 active_devices,
@@ -623,17 +589,21 @@ impl Store {
             let sessions = list(
                 tx,
                 "SELECT t.id,c.device_id,b.nas_id,t.family,t.transport,g.vlan_id,
-                        g.policy_version,g.issued_at,b.closed_at,r.cert_id IS NOT NULL,g.id
+                        g.policy_version,g.issued_at,b.closed_at,r.cert_id IS NOT NULL,g.id,
+                        dp.display_name,dp.device_type
                  FROM accounting_bindings b
                  JOIN auth_traces t ON t.id=b.accept_trace_id AND t.nas_id=b.nas_id AND t.decision='accept'
                  JOIN grants g ON g.id=b.grant_id AND g.nas_id=b.nas_id AND g.trace_id=CAST(t.id AS TEXT)
                  JOIN certificates c ON c.id=g.cert_id
+                 LEFT JOIN device_profiles dp ON dp.device_id=c.device_id
                  LEFT JOIN certificate_revocations r ON r.cert_id=g.cert_id
                  WHERE (?1 IS NULL OR c.device_id=?1) AND (?2 IS NULL OR t.id=?2)
                        AND (?3 IS NULL OR (b.closed_at IS NULL)=?3)
                        AND (?4 IS NULL OR t.transport=?4) AND (?5 IS NULL OR b.nas_id=?5)
                        AND (?6 IS NULL OR instr(lower(c.device_id),lower(?6))>0
-                                      OR instr(lower(b.nas_id),lower(?6))>0)
+                                      OR instr(lower(b.nas_id),lower(?6))>0
+                                      OR instr(lower(dp.display_name),lower(?6))>0
+                                      OR instr(lower(dp.device_type),lower(?6))>0)
                  ORDER BY t.id DESC LIMIT ?7 OFFSET ?8",
                 params![filter.device, filter.trace_id, filter.open, filter.transport,
                         filter.nas, filter.query, limit, offset],
@@ -649,6 +619,8 @@ impl Store {
                         issued_at: row.get(7)?,
                         closed_at: row.get(8)?,
                         revoked: row.get(9)?,
+                        display_name: row.get(11)?,
+                        device_type: row.get(12)?,
                         addresses: Vec::new(),
                         addresses_truncated: false,
                     };
@@ -1195,6 +1167,22 @@ mod tests {
             store.console_access_switches(&VIEWER).unwrap(),
             ["edge", "other"]
         );
+        for query in ["Lab laptop", "lAPtop"] {
+            let matches = store
+                .console_sessions(
+                    &VIEWER,
+                    ConsoleSessionFilter {
+                        query: Some(query),
+                        ..ConsoleSessionFilter::default()
+                    },
+                    10,
+                )
+                .unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].device_id, "lab-a");
+            assert_eq!(matches[0].display_name.as_deref(), Some("Lab laptop"));
+            assert_eq!(matches[0].device_type.as_deref(), Some("Laptop"));
+        }
         let (first, _) = store
             .console_access_records(&VIEWER, filter, ConsolePage::first(1))
             .unwrap();

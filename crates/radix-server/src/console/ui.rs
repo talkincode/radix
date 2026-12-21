@@ -11,7 +11,14 @@ pub(super) fn asset(kind: Asset) -> (&'static str, &'static [u8]) {
     match kind {
         Asset::Styles => (
             "text/css; charset=utf-8",
-            include_bytes!("../../assets/console/console.css"),
+            concat!(
+                include_str!("../../assets/console/console.css"),
+                "\n",
+                include_str!("../../assets/console/access.css"),
+                "\n",
+                include_str!("../../assets/console/inventory.css"),
+            )
+            .as_bytes(),
         ),
         Asset::Script => (
             "text/javascript; charset=utf-8",
@@ -137,14 +144,15 @@ pub(super) struct Chrome {
     pub restricted: bool,
 }
 
-const WORKSPACE: &[Page] = &[Page::Overview, Page::Devices, Page::Sessions, Page::Network];
-const ACCESS_CONTROL: &[Page] = &[Page::Credentials, Page::Policies, Page::Enforcement];
-const OPERATIONS: &[Page] = &[
+const WORKSPACE: &[Page] = &[
+    Page::Overview,
     Page::Diagnostics,
-    Page::Audit,
-    Page::System,
-    Page::Operators,
+    Page::Devices,
+    Page::Sessions,
+    Page::Network,
 ];
+const ACCESS_CONTROL: &[Page] = &[Page::Credentials, Page::Policies, Page::Enforcement];
+const OPERATIONS: &[Page] = &[Page::Audit, Page::System, Page::Operators];
 
 const ICON_MENU: &str = r#"<svg class="rx-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>"#;
 const ICON_CHEVRON_RIGHT: &str = r#"<svg class="rx-icon rx-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 6.5L15 12l-5.5 5.5"/></svg>"#;
@@ -309,8 +317,8 @@ fn document(title: &str, body: &str, preferences: Preferences, passkeys: bool) -
 <link rel="icon" href="/console/assets/icon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/console/assets/apple-touch-icon.png" sizes="180x180">
 <link rel="manifest" href="/console/assets/site.webmanifest">
-<meta name="theme-color" content="#101423" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17151e" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6fa" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="/console/assets/console.css">
 <script src="/console/assets/console.js" defer></script>
 {passkey_script}
@@ -419,18 +427,32 @@ fn preferences_form(preferences: Preferences, next: &str) -> String {
     )
 }
 
+pub(super) struct Heading<'a> {
+    pub title: &'a str,
+    pub description: &'a str,
+    /// Pre-rendered status and navigation from the console helpers.
+    pub badges: &'a str,
+    pub back: Option<&'a str>,
+}
+
 /// `body` is markup assembled by a page renderer from escaped values.
 pub(super) fn layout(
     page: Page,
     actor: Actor<'_>,
-    title: &str,
-    description: &str,
+    heading: Heading<'_>,
     body: &str,
     chrome: Chrome,
 ) -> String {
     let locale = chrome.preferences.locale;
     let nav = navigation(page, locale, chrome, actor.access);
     let breadcrumb = locale.text(page.label());
+    let Heading {
+        title,
+        description,
+        badges,
+        back,
+    } = heading;
+    let back = back.unwrap_or_default();
     let escaped_title = escape(title);
     let description = if description.is_empty() {
         String::new()
@@ -477,7 +499,7 @@ pub(super) fn layout(
     };
     let csrf = csrf_field(actor.csrf);
     let preferences = preferences_form(chrome.preferences, page.path());
-    let logo = brand_mark(30, "rx-mark");
+    let logo = brand_mark(28, "rx-mark");
     let mobile_logo = brand_mark(22, "rx-mobile-mark");
     document(
         title,
@@ -486,10 +508,10 @@ pub(super) fn layout(
 <div class="rx-shell">
   <aside class="rx-sidebar" aria-label="{navigation}">
     <div class="rx-sidebar-head">
-      <a class="rx-brand" href="/console/">{logo}<strong>Radix</strong></a>
+      <a class="rx-brand" href="/console/">{logo}<strong>Radix</strong><span>{product}</span></a>
     </div>
     {nav}
-    <p class="rx-sidefoot"><span class="rx-sidefoot-dot" aria-hidden="true"></span><span>{console_footer}</span></p>
+    <p class="rx-sidefoot"><span>{console_footer}</span><code>v{version}</code></p>
   </aside>
   <header class="rx-top">
     <div class="rx-top-start">
@@ -504,13 +526,15 @@ pub(super) fn layout(
     </div>
   </header>
   <main class="rx-main" id="rx-main">
-    <header class="rx-pagehead"><div><h1>{escaped_title}</h1>{description}</div></header>
+    <header class="rx-pagehead">{back}<div class="rx-heading"><h1>{escaped_title}</h1>{badges}</div>{description}</header>
     {body}
   </main>
 </div>"##,
             skip = locale.text("Skip to content"),
             navigation = locale.text("Console navigation"),
             console_footer = locale.text("Local management console"),
+            version = env!("CARGO_PKG_VERSION"),
+            product = locale.text("Network access"),
             menu = locale.text("Menu"),
             breadcrumb_label = locale.text("Breadcrumb"),
             logout = locale.text("Sign out"),

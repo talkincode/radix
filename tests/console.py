@@ -198,6 +198,12 @@ def inspect_pages(fixture, db, client, ids, grants):
         assert f"<h1>{title}</h1>" in html, path
         assert all(secret not in html for secret in grants)
         assert m2.SESSION.decode() not in html and lab.KEY.decode() not in html
+        if path in ("policies", "credentials", "enforcement"):
+            assert html.count('<select class="rx-select" name="device"') == 1
+            assert f'action="/console/{path}/review"' not in html
+            assert "synthetic-<device>" not in html
+            # The synthetic device has no policy and cannot be a policy change target.
+            assert ('value="synthetic-&lt;device&gt;"' in html) == (path != "policies")
     _, overview = client.request("/console/")
     assert "Recent access records" in overview and "lab" in overview
     _, escaped = client.request("/console/devices?device=synthetic-%3Cdevice%3E")
@@ -291,10 +297,43 @@ def policy_rows(db):
                       (m3.DEVICE,)).fetchone()
 
 
+def device_choices(db, admin):
+    # Operators may assign the same name and type to two different devices.
+    with db:
+        db.executemany("INSERT INTO device_profiles VALUES (?,?,?,1)",
+                       [(device, "Lobby <A>", 'Laptop "B"') for device in (NEW_DEVICE, m3.DEVICE)])
+    label = "Lobby &lt;A&gt; · Laptop &quot;B&quot;"
+    for route in ("policies", "credentials", "enforcement"):
+        _, page = admin.request(f"/console/{route}?device={m3.DEVICE}")
+        assert "Lobby <A>" not in page and 'Laptop "B"' not in page
+        assert f'<option value="{m3.DEVICE}" selected>{label} · {m3.DEVICE}</option>' in page
+        assert f'<option value="{NEW_DEVICE}">{label} · {NEW_DEVICE}</option>' in page
+        if route != "policies":
+            assert '<select class="rx-select" name="device" required>' in page
+
+    # The first 50 suggestions must not prevent access to an exact device beyond them.
+    with db:
+        db.executemany("INSERT INTO devices VALUES (?,'b','active')",
+                       [(f"a-desk-{i:02}",) for i in range(50)])
+    _, page = admin.request(f"/console/enforcement?device={m3.DEVICE}")
+    assert '<datalist id="device-filter">' in page and '<datalist id="device-target">' in page
+    assert f'value="{m3.DEVICE}" label="{label} · {m3.DEVICE}"' in page
+    assert NEW_DEVICE not in page and 'value="a-desk-49"' in page
+    admin.request("/console/enforcement?device=unregistered", expect=404)
+    with db:
+        db.execute("DELETE FROM devices WHERE id GLOB 'a-desk-[0-9][0-9]'")
+
+
+def assert_review_target(page, device):
+    assert "Lobby &lt;A&gt;" in page and "Laptop &quot;B&quot;" in page
+    assert f'<code class="rx-code">{device}</code>' in page
+
+
 def change_policy(db, admin, second):
     fields = dict(device=m3.DEVICE, expected_version=1, vlan=30)
     source = f"/console/policies?device={m3.DEVICE}&limit=7"
     review, page = admin.review("policies", back=source, **fields)
+    assert_review_target(page, m3.DEVICE)
     assert "Proposed VLAN" in page and back_link(page) == source and policy_rows(db) == (10, 1)
     with injected_failure(db, "INSERT ON audit_logs"):
         _, error = admin.post("/console/policies/apply", confirmation=review, back=source, expect=503)
@@ -329,6 +368,7 @@ def issue_invitation(fixture, db, admin, ip):
     digest = hashlib.sha256(csr).hexdigest()
     fields = dict(device=NEW_DEVICE, csr_sha256=digest, ttl_secs=600)
     review, page = admin.review("credentials", **fields)
+    assert_review_target(page, NEW_DEVICE)
     assert digest in page and "Review enrollment invitation" in page
     with injected_failure(db, "INSERT ON audit_logs"):
         admin.apply("credentials", review, expect=503)
@@ -371,6 +411,7 @@ def invitation_token(fixture, admin, review):
 def revoke(db, admin):
     fields = dict(device=m3.DEVICE, reason="retired")
     review, page = admin.review("enforcement", **fields)
+    assert_review_target(page, m3.DEVICE)
     assert "Review" in page and "revok" in page.lower()
     before = m3.snapshot(db)
     with injected_failure(db, "INSERT ON revocation_outbox",
@@ -421,6 +462,7 @@ def exercise(fixture):
         admin, second = Client(fixture.root, ip), Client(fixture.root, ip)
         admin.login(m3.ADMIN)
         second.login(m3.ADMIN)
+        device_choices(db, admin)
         change_policy(db, admin, second)
         issue_invitation(fixture, db, admin, ip)
         revoke(db, admin)
