@@ -1,6 +1,7 @@
 """A04, A06, A08, A10 and A11. Rehearse revocation with synthetic UDP and RadSec peers."""
 import argparse
 from contextlib import contextmanager, nullcontext
+import hmac
 import json
 import os
 from pathlib import Path
@@ -105,8 +106,21 @@ def record(ip, key, status, *grants):
         m2.acknowledge(send_packet, packet)
 
 
-def owners(db, slots):
+def session_token(nas, session, nas_key):
+    message = b"radix/session/v1\0" + nas.encode() + b"\0" + session
+    return hmac.digest(nas_key, message, "sha256")
+
+
+def owners(db, slots, *, nas_key=None):
     m2.owners(db, *((nas, grant) for (nas, _), grant in slots.items()))
+    # RadSec temporarily replaces lab.KEY with the packet authentication value.
+    if nas_key is None:
+        nas_key = lab.KEY
+    # The grant set alone cannot detect two swapped sessions on the same NAS.
+    for (nas, session), grant in slots.items():
+        token = session_token(nas, session, nas_key).hex()
+        assert db.execute("SELECT grant_id FROM online_sessions WHERE nas_id=? AND acct_session_id=?",
+                          (nas, token)).fetchall() == [(grant.decode(),)]
 
 
 def check_log(root, grants):
@@ -169,6 +183,36 @@ def interrupt_after_removal(proc, peer, ip, survivors):
     assert peer.slots == survivors
     proc.kill()
     assert proc.wait(timeout=5) == -signal.SIGKILL
+
+
+def reauthenticate(root, db, ip, nas, slots):
+    def authenticate(cert, **options):
+        return m1.authenticate(root, db, ip, "TLS1.3", cert=cert, **options)
+
+    family = 6 if ip == lab.V6 else 4
+    return fresh_decisions(db, family, nas, slots, ("a", "renewed"), authenticate)
+
+
+def fresh_decisions(db, family, nas, slots, revoked, authenticate):
+    """Require a fresh terminal trace for each independent EAP exchange."""
+    assert len(set(revoked)) == len(revoked) == 2 and "b" not in revoked
+    for cert in (*revoked, "b"):
+        before, = db.execute("SELECT max(id) FROM auth_traces").fetchone()
+        expected = "accept" if cert == "b" else "reject_revoked"
+        grant = authenticate(cert, expected=expected, expected_vlan=20 if cert == "b" else 10)
+        # The control peer may use RadSec. These EAP exchanges always use
+        # the UDP handler, including when the harness uses pipes.
+        rows = db.execute("""SELECT t.nas_id, t.family, t.transport, t.decision, g.id, g.nas_id
+                             FROM auth_traces t LEFT JOIN grants g ON g.trace_id = CAST(t.id AS TEXT)
+                             WHERE t.id > ? AND t.eap = 1 ORDER BY t.id""",
+                          (before,)).fetchall()
+        assert len(rows) >= 2, cert
+        assert all(row == (nas, family, "udp", "challenge", None, None) for row in rows[:-1]), cert
+        binding = (grant.decode(), nas) if cert == "b" else (None, None)
+        assert rows[-1] == (nas, family, "udp", expected, *binding), cert
+        owners(db, slots)
+    print(f"IPv{family} fresh traces denied both A credentials and matched B's VLAN 20 grant.")
+    return grant
 
 
 def crash_recovery(binary, root, ip, *, radsec):
@@ -244,9 +288,7 @@ def crash_recovery(binary, root, ip, *, radsec):
         m2.addresses(db, a, *SHARED, expired=True)
         for grant in (b, fresh):
             m2.addresses(db, grant, *SHARED)
-        m1.authenticate(root, db, ip, "TLS1.3", expected="reject_revoked")
-        accepted = m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20)
-        owners(db, peer.slots)
+        accepted = reauthenticate(root, db, ip, "lab", peer.slots)
         assert m3.snapshot(db)[:4] == pending[:4]
     check_log(root, [a, b, fresh, accepted])
     print("Post-removal crash preserved B and separated revocation from closure")
@@ -443,9 +485,8 @@ def scenario(binary, root, ips, *, radsec):
         with start(AMBIGUOUS) as proc:
             result(proc, "ineligible")
         for ip in ips:
-            for cert in ("a", "renewed"):
-                m1.authenticate(root, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
-            grants.append(m1.authenticate(root, db, ip, "TLS1.3", cert="b", expected_vlan=20))
+            nas = "other" if len(ips) == 2 and ip == lab.V6 else "lab"
+            grants.append(reauthenticate(root, db, ip, nas, peer.slots))
         assert peer.slots[sibling] == slots[sibling]
         if channel:
             channel.interim(sibling, slots[sibling])

@@ -1,4 +1,5 @@
 """A05, A06, A09 and A11. Exercise the offline checker with invented records."""
+from itertools import combinations
 import json
 from pathlib import Path
 import subprocess
@@ -19,6 +20,8 @@ def fixture():
         probes = dict(allowed=True, cross=False, held_before=True, held=retained, fresh=retained)
         return dict(port=alias, grant=alias, session=alias, accepted=True,
                     vlan=vlan, installed_vlan=vlan, reauthenticated=retained,
+                    initial_trace=alias, reauth_trace=3 if retained else 2, full_eap=True,
+                    reauth_decision="accept" if retained else "reject_revoked",
                     ipv4=probes.copy(), ipv6=probes.copy())
 
     return dict(format=1, source="synthetic", commit="ab" * 20,
@@ -201,6 +204,46 @@ def revocation_evidence(root):
     check(root, fixture(), 0)
 
 
+def reauthentication(root):
+    def verify(data, code):
+        report = check(root, data, code)
+        status = "unknown" if report["missing"] else "failed" if code else "consistent"
+        assert report["checks"]["reauthentication"] == status
+        assert report["scenarios"] == dict(A05="consistent", A09="consistent",
+                                           A06=status, A11=status)
+        assert report["checks"]["nas"] == "consistent" and report["checks"]["reply"] == "ack"
+        assert all(f["revocation"] == "consistent" for f in report["families"].values())
+        return report
+
+    legacy = dict(fixture(), source="hardware")
+    paths = []
+    for name, row in legacy["devices"].items():
+        for key in ("initial_trace", "reauth_trace", "full_eap", "reauth_decision"):
+            del row[key]
+            path = f"devices.{name}.{key}"
+            paths.append(path)
+            assert verify(changed(path, None), 3)["missing"] == [path]
+    assert verify(legacy, 3)["missing"] == sorted(paths)
+
+    for name, wrong in (("A", "accept"), ("B", "reject_revoked")):
+        path = f"devices.{name}.reauth_decision"
+        assert verify(changed(path, "timeout"), 3)["missing"] == [path]
+        for decision in (wrong, "reject_other"):
+            assert verify(changed(path, decision), 1)["failures"] == [path]
+        cached = f"devices.{name}.full_eap"
+        assert verify(changed(cached, False), 1)["failures"] == [cached]
+
+    for left, right in combinations([p for p in paths if p.endswith("_trace")], 2):
+        _, name, key = left.split(".")
+        reused = changed(right, fixture()["devices"][name][key])
+        assert verify(reused, 1)["failures"] == sorted([left, right])
+        reused["devices"]["B"]["reauth_decision"] = "timeout"
+        partial = verify(reused, 1)
+        assert partial["failures"] == sorted([left, right])
+        assert partial["missing"] == ["devices.B.reauth_decision"]
+    verify(fixture(), 0)
+
+
 def malformed(root):
     # Bound input by bytes, including whitespace. Duplicates must fail at
     # every level, including when the second value would conceal a failure.
@@ -217,6 +260,9 @@ def malformed(root):
                         ("revocation.target.port", True), ("revocation.survivor.session", 0),
                         ("devices.A.ipv4.held_before", 1), ("devices.A.ipv4.cross", 0),
                         ("devices.A.ipv6.held", "false"),
+                        ("devices.A.initial_trace", True), ("devices.B.reauth_trace", 65536),
+                        ("devices.A.reauth_trace", 0), ("devices.B.full_eap", 1),
+                        ("devices.A.reauth_decision", CANARY.decode()),
                         ("devices.B.port", True), ("devices.A.session", 65536),
                         ("devices.A.grant", 0), ("devices.A.vlan", 10.0),
                         ("devices.A.ipv4", []), ("devices.B.address", CANARY.decode())):
@@ -232,6 +278,7 @@ if __name__ == "__main__":
         root = Path(directory)
         observations(root)
         revocation_evidence(root)
+        reauthentication(root)
         malformed(root)
         check(root, fixture(), 0)
     print("Offline pilot checks passed. Hardware admission remains unknown.")
