@@ -224,29 +224,29 @@ def snapshot(db):
         "device_policies", "policy_history", "audit_logs", "devices", "certificate_revocations")}
 
 
-def fail_then_retry(test, db, ip, route, data, vlan, version):
+def fail_then_retry(post, db, route, data, vlan, version):
     before = snapshot(db)
     key = dict(device=data["device"])
-    original = test.post(ip, GET, key, token=m3.VIEWER)
+    original = post(GET, key, token=m3.VIEWER)
     assert original["policy_version"] == data["expected_version"]
     with db:
         db.execute("""CREATE TRIGGER fail_policy_audit BEFORE INSERT ON audit_logs
                       BEGIN SELECT RAISE(ABORT,'injected'); END""")
     try:
-        test.post(ip, route, data, expected=503)
-        assert test.post(ip, GET, key) == original
+        post(route, data, expected=503)
+        assert post(GET, key) == original
         assert snapshot(db) == before
     finally:
         with db:
             db.execute("DROP TRIGGER fail_policy_audit")
-    assert test.post(ip, route, data) == dict(vlan=vlan, policy_version=version)
-    assert test.post(ip, GET, key, token=m3.VIEWER) == dict(vlan=vlan, policy_version=version)
+    assert post(route, data) == dict(vlan=vlan, policy_version=version)
+    assert post(GET, key, token=m3.VIEWER) == dict(vlan=vlan, policy_version=version)
     action = "policy_set" if route == SET else "policy_rolled_back"
     assert db.execute("""SELECT actor,target_id,action FROM audit_logs
                          ORDER BY id DESC LIMIT 1""").fetchone() == ("owner", m3.DEVICE, action)
     assert m1.count(db, "audit_logs") == len(before["audit_logs"]) + 1
     committed = snapshot(db)
-    test.post(ip, route, data, expected=409)
+    post(route, data, expected=409)
     assert snapshot(db) == committed
 
 
@@ -285,6 +285,10 @@ def exercise(binary, root, ips, *, resolve=None):
             db.execute("UPDATE device_policies SET policy_version=2 WHERE device_id='b'")
 
     ip = ips[0]
+
+    def post(route, data, **options):
+        return test.post(ip, route, data, **options)
+
     family = 6 if ip == lab.V6 else 4
     query = dict(address=m2.FIRST, limit=10)
     change = dict(device=m3.DEVICE, expected_version=1, vlan=20)
@@ -321,7 +325,7 @@ def exercise(binary, root, ips, *, resolve=None):
         # Commit after protected EAP success but before the final ACK. The
         # pending grant must not authorize the previous VLAN.
         m1.authenticate(root, db, ip, "TLS1.3", expected="reject_policy_changed",
-                        before_ack=lambda: fail_then_retry(test, db, ip, SET, change, 20, 2))
+                        before_ack=lambda: fail_then_retry(post, db, SET, change, 20, 2))
         second = m1.authenticate(root, db, ip, "TLS1.3", expected_vlan=20,
                                  groups=m1.BOTH if c_hybrid else m1.CLASSICAL)
         test.private.append(second)
@@ -351,7 +355,7 @@ def exercise(binary, root, ips, *, resolve=None):
         test.post(ip, ROLLBACK, dict(restore, restore_version=2), expected=400)
         test.post(ip, ROLLBACK, dict(restore, device="b"), expected=409)
         assert snapshot(db) == before
-        fail_then_retry(test, db, ip, ROLLBACK, restore, 10, 3)
+        fail_then_retry(post, db, ROLLBACK, restore, 10, 3)
         # Historical decisions still show version 2. A live read sees the rollback.
         assert test.post(ip, SEARCH, query) == history
         assert test.post(ip, GET, dict(device=m3.DEVICE)) == dict(vlan=10, policy_version=3)

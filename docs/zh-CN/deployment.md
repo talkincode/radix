@@ -157,6 +157,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/renew.token)" | \
 
 按前面的步骤转换 `next.der` 并用新 CA 验证。确认新凭据通过 EAP-TLS 后再移除旧 CA。若响应丢失，可在邀请到期前使用相同的邀请、原始 CSR、当前凭据和签发 CA 重试，取回同一张证书。已过期或已撤销的凭据无法续期。详见[故障恢复与 CA 轮换](../enrollment.md#recovery-and-trust-changes)。
 
+若 DNS 恢复后签发仍返回 HTTP 503，重试前核对邀请、签发机构与审计历史。隔离测试会中断回执写入并确认邀请仍可用。验证替换证书前保留当前凭据。
+
 [隔离轮换实验](../ipv6.md#isolated-system-resolver)只更换设备签发 CA 和 EAP 信任配置。保留原数据库、管理端和 RadSec 的信任配置。恢复旧 EAP 信任包后，用两张已撤销的证书分别执行完整认证，确认都被拒绝。另行核对 B 的 VLAN 和计费绑定，并独立观测终端连通性。
 
 ## 撤销单台设备的访问权限
@@ -175,25 +177,59 @@ target/debug/radix-server revoke-device --database radix.db --device lab-a --rea
 
 如果 RadSec 守护进程在请求期间停止，将待定结果记为 `unknown`。停机期间新命令可能返回 `unavailable`。清理遗留套接字前，确认原进程已退出，私有目录中的路径仍指向该进程的套接字。遇到其他文件或替换后的套接字时保留原状。重启后丢弃旧观测。若 NAS 显示 B 已复用会话号，即使计费仍显示 A，也应停止操作。参见[崩溃恢复演练](../m3.md#interrupted-radsec-command)。
 
+如果 [Start 或 Stop 缺少 Class](../m3.md#accounting-without-class-before-dispatch)，应对照最新清单核实 NAS 和会话摘要。仅凭尚未关闭的绑定无法确认可以发送断开请求。[恢复时](../m5.md#restore-after-a-report-without-class)，即使追踪计数器和撤权队列一致，也要逐条比对计费事件。
+
+如果同一 NAS 在采集观测后、发送控制请求前报告 `Accounting-On` 或 `Accounting-Off`，应丢弃原观测。不要切换到另一条控制路径重试旧请求。重新核对 NAS 会话清单和授权记录，分别记录计费状态与终端流量。参见[合成对端演练](../m3.md#nas-accounting-changes-before-dispatch)。
+
+若[两台 NAS](../m3.md#accounting-events-on-two-nas-devices) 上报相同的 NAS-Identifier，请同时核对已登记的来源、会话标识原始字节和授权记录。独立核验另一台 NAS。Disconnect-ACK 不会关闭计费记录。请核对匹配的 Stop，并分别测量两个地址族的终端流量。
+
 DNS 故障期间，分别检查既有 RadSec 连接和新连接所需的名称解析。[隔离实验](../m3.md#reverse-radsec-during-dns-loss)保留原有的证书指纹绑定连接。DNS 恢复后，即使两台设备上报同一地址，也要分别核对授权和计费状态。仅凭 ACK 无法确认会话关闭或终端失去访问权限。
+
+若在[会话归属变更后收到 RadSec 应答](../m3.md#radsec-replies-after-a-change-of-owner)，将应答记在原请求下。继续操作前，对照 NAS 清单核实新的 Start 和授权记录。独立观测终端流量前，访问状态保留为未知。
+
+[RadSec 超时](../m3.md#radsec-timeout-while-dns-is-silent)后，将结果记录为 `unknown`。分别核查原连接与 NAS 会话清单。重启后丢弃旧观测。新连接上带签名的 Interim 无法恢复对原会话的控制。即使旧计费记录尚未关闭，只要 NAS 报告的授权发生变化，就应停止操作。
+
+若[会话复用后 DNS 再次中断](../m3.md#offline-history-after-session-reuse)，请在恢复后对照本地 MCP 只读查询与 HTTPS 历史中的跟踪编号和关闭状态。MCP 省略 NAS 别名。处理迟到的 Stop 前，请逐条对照 NAS 会话清单核实归属。
+
+[DNS 中断期间使用 UDP 控制](../m3.md#udp-disconnect-across-a-single-stack-link)时，核对配置的源地址与已登记的 NAS 端点是否属于同一地址族。超时后执行结果仍为 `unknown`。丢弃旧观测并重新获取会话清单。若授权已变更，停止操作。即使收到匹配的 ACK，也要分别验证计费记录与终端流量。
+
+在[单栈演练](../m6.md#pending-searches-during-session-reuse)中，将离线查看者查到的追踪 ID 和关闭标记与恢复后的第一次 HTTPS 查询比对。只有 HTTPS 包含 NAS 别名。B 重新认证通过后，在新授权的计费 Start 到达前，原有会话和地址历史应保持不变。
 
 两个命令都要求管理员令牌和最新的独立 NAS 观测。经校验的 `ack` 或 `nak` 表示协议应答。超时结果为 `unknown`，发起另一次请求前须重新观测。请独立核查目标会话及两台终端的实际流量。
 
 在 [UDP 重启实验](../m3.md#late-udp-replies-after-restart)中，迟到的 ACK 或 NAK 不能用于判定新命令的结果。重试前，请将当前授权记录与独立查询的 NAS 会话清单核对。若 B 已接管该会话号，即使审计记录仍显示 A 的会话未关闭，也应停止。
 
-遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。分别核实计费状态与终端流量。
+若 B 在[等待 UDP 应答期间](../m3.md#udp-session-reuse-before-the-reply)接管了会话号，匹配的 ACK 只对应先前针对 A 的请求。后续操作前重新核实当前归属。恢复备份前，逐条核对 NAS、会话令牌和授权的对应关系。两个会话令牌互换后，SQLite 完整性检查仍可能通过，授权总数也不会变化。
+
+[报文排队期间](../m3.md#udp-session-reuse-before-nas-processing)，会话可能已经换了设备。合成 NAS 会逐项检查匹配字段。UDP 请求中没有 Radix 授权标识。如果 NAS 可能复用报文中的全部标识，或匹配规则不明确，应停止操作并独立核实归属。
+
+遇到 [RadSec 会话号复用](../m3.md#radsec-session-reuse-before-timeout)时，记录每次 Start 所在的 TLS 连接。命令返回 `unknown` 后重新查询 NAS 会话清单。若授权记录已变更，应停止操作。即使证书相同，另一条连接也不能接管待处理请求。丢弃迟到的 ACK 和 NAK。重启后仅靠新的 Interim 无法恢复控制连接。分别记录 `unavailable` 和 NAS 明确拒绝。分别核实计费状态与终端流量。
+
+NAS 将会话转给 B 后，[已核验的备份](../m3.md#radsec-restore-before-the-next-start)仍可能显示 A。重试前，重新读取 NAS 清单，逐一比对授权和会话标识。若不一致就停止。用两个地址的历史记录核对迟到的 Start，并单独检查 B 的其他绑定。
 
 使用[已验证的有线 RB4011 配置](../routeros.md#verified-wired-disconnect)时，设置 `require_accounting_selectors = true`，并在控制程序的两个输入帧中提供一致的端口、终端标识和用户名观测。
 
 仅在一次性环境中运行[撤权测试](getting-started.md#验证本地撤权)。测试程序只读数据库，重新核对管理员权限、设备、NAS、授权记录和会话摘要。超时或归属不明确时需重新查询。若 NAS 返回的授权记录已变，即使本地计费仍指向 A，也要停止操作。不得用迟到的 ACK 确认新的操作。重启后丢弃旧观测结果。即使端口等条件仍匹配，新到达的计费 Start 也可能使观测结果失效。[Disconnect 测试](../m3.md#synthetic-disconnect-evidence)在回环临时端口使用合成 UDP 对端和复用的 RadSec 连接，没有可配置的目标地址。应答不会清空待处理队列，也不能证明终端断网。
 
-[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)在收到合成 ACK 后故意延迟移除端口。模拟停机时，逐一比对资源端的接收记录和客户端探针。重启后丢弃崩溃前的观察结果，重新核对当前会话归属再尝试。移除端口后复查原 IPv6 地址和轮换后的地址。只有测试脚本会修改这座临时网桥。现场试验时仍须分别记录真实 NAS 的会话归属和终端流量。
+在[虚拟 VLAN 实验](getting-started.md#验证虚拟-vlan)中，重启后分别核对 NAS 会话表、计费和资源端回执。`ack_only` 阶段的会话仍归 A。在 `revoked` 阶段，合成会话表已移除 A，网桥端口仍转发流量。即使脚本移除端口，收到 Stop 前 CLI 与 MCP 历史仍应显示 A 已撤权、计费未关闭。全程核对 B 的双栈流量。实机 NAS 状态和终端流量需另行记录。
 
-RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。核对撤权目标是否属于 A、B 的原会话是否仍在，并确认撤权前每条既有连接都有流量送达。合成记录不能证明实机准入。
+验证[双向 UDP](../ipv6.md#bidirectional-udp)时，分别核对资源端和终端日志。移除网桥端口后，A 的两个 IPv6 地址和 IPv4 地址均应收不到报文，B 双向仍能正常收发。UDP 18081 仅用于一次性网络命名空间。
+
+若 [Stop 写入失败](../ipv6.md#traffic-after-a-failed-accounting-stop)，请分别记录尚未关闭的计费记录和实际转发结果。重试控制请求前，重新核对 NAS 会话清单和对应授权。若会话已不存在，应阻止再次发出 Disconnect。请在资源端分别核对原 IPv6 地址和轮换地址的连接，并确认 B 的 IPv4、IPv6 访问均正常。
+
+在[网桥恢复演练](../m5.md#restore-with-live-virtual-traffic)中，先对照独立检查点核验备份，再启动单独的副本。撤权记录齐全的备份仍可能缺少 B 接管会话号的 Start。另行核对 NAS 当前会话表。如果 B 的第二条会话在停机期间结束，只核销该条计费绑定，并在资源端确认 B 原来的连接仍能传输。
+
+RouterOS 有线试点可[离线核对记录](getting-started.md#核对-routeros-有线试点记录)。请分开记录授权决定、Disconnect 应答、NAS 观测结果以及各地址族的流量结果。实机验收前须[人工复核证据](../routeros.md#offline-record-checks)。核对撤权目标是否属于 A、B 的原会话是否仍在，并确认撤权前每条既有连接都有流量送达。对照私下保存的原始记录，核实四条认证决策记录各不相同。重新认证检查要求两台设备都执行完整的 EAP-TLS 认证，A 得到 `reject_revoked`，B 得到新的 `accept`。其他拒绝原因记为 `reject_other`。超时不能证明拒绝。合成记录不能证明实机准入。
 
 [单栈测试](getting-started.md#验证单栈无回退)分别验证回环 DNS 和隔离虚拟链路上的系统解析器。解析器配置仅在测试命名空间内生效。实验中保留唯一的 DNS 服务器和 `attempts:1 timeout:2`。应答丢失后必须阻止写入，不得再次查询。恢复后客户端用原邀请、原策略版本或待提交的控制台确认值重试。实验仅在建连前解析失败时复用确认值。若无法确定请求是否送达，先检查审计记录和设备状态。
 
 若较小的 DNS 应答正常、截断后却无法解析，检查实验客户端到 DNS 对端的 TCP 53 和 UDP 53。遇到 `TC` 标志后，客户端会在原地址族上通过 TCP 重复同一查询。TCP 应答无记录或地址族错误时，邀请、策略和撤权状态都应保持不变。解析恢复后，在新建的 TLS 连接上再次核验服务端名称。在隔离实验中，查看 `DNS SERVFAIL resolver results`。UDP 查询应返回 `EAI_AGAIN`，TCP 重试可能返回 `EAI_NONAME` 或 `EAI_AGAIN`。两种情况都应中止操作，且不切换地址族。重试待确认的操作前，核对审计记录和撤权队列。
+
+请区分解析失败与写入失败。在[控制台恢复测试](../ipv6.md#console-recovery-after-dns-failure)中，注入撤权通知写入故障后，服务返回 HTTP 503，本次确认已失效。核查审计和撤权状态后重新审核。重放旧确认会返回 HTTP 409。
+
+修改记录前先核对 DNS 响应码和 TCP 帧长度。在隔离测试中，`NXDOMAIN` 表示名称不存在。遇到 `REFUSED`（RCODE 5）时，检查解析器是否允许客户端通过 UDP 和 TCP 查询。空的 `NOERROR` 应答表示没有匹配的数据。TCP 连接在收齐声明长度前关闭属于传输故障。仅凭解析器错误可能无法区分这些情况。恢复 DNS 后，确认原来的 A 或 AAAA 查询成功，并在发送 Stop 前核对已有的 RadSec 计费绑定。
+
+DNS 恢复后，先核对当前策略版本和审计历史，再决定是否重试 VLAN 变更或回滚。在隔离测试中，审计失败返回 HTTP 503，两者均保持不变。只有核实这一结果后才按原版本重试。收到 HTTP 409 时重新读取策略。
 
 在 [RadSec 隔离测试](../ipv6.md#isolated-system-resolver)中，仅在实验环境内使用 TCP 18208。分别核验服务器名称和 NAS 证书指纹，检查审计结果中传输层和 EAP 的 TLS 协商组。如果重连前 DNS 解析失败，先核实仍打开的绑定，再对准确的计费会话重试 Stop。上报地址和计费绑定关闭均无法证明终端连通状态。
 
@@ -329,7 +365,17 @@ python3 tests/container.py "target/$TARGET/release/radix-server"
 
 恢复时用 SQLite 备份接口创建一致性快照，先恢复到空目录。在独立可信的记录中核对之后的吊销、操作员权限和策略变更。重新开放管理台或登记服务前，依据独立保管的可信记录核对操作员账号版本、权限、Passkey 注册记录、待使用的邀请和签发回执。即使 SQLite 完整性检查通过且审计记录一致，也可能多出权限或缺少邀请。[操作员恢复测试](../../tests/operator_console.py)在内存中保留参考数据来验证这两种情况。数据库和参考数据均须保密。
 
+在[隔离启动演练](../m5.md#boot-a-verified-copy-without-dns)中，核对配置中的数据库路径，确认仅恢复副本收到新认证记录。对照 NAS 清单核验未关闭的绑定。独立观测终端流量前，当前在线状态仍为未确认。
+
+对于 v11 数据库，按设备 ID 比对[设备资料](../m5.md#device-profiles-after-restore)，包括名称、类型和修订号。不同设备可以同名同类型，确认撤权前需核对页面上的设备 ID。
+
+对照同一结构版本的可信参考，核对表、索引、视图和触发器的定义，尤其是 `queue_revocation` 及唯一索引 `accounting_active`。仅凭版本号和最新审计记录无法确认这些定义。若复制中断，或目标位置已有数据库、`-wal`、`-shm` 或 `-journal` 文件，保留整组文件用于排查，换用新的私有空目录重试。在副本及其内容通过验证前保持准入关闭。[演练中的检查](../m5.md#schema-and-copy-failures)由测试脚本执行。
+
+重新开放准入前，用与目标备份对应的独立记录核对 `sqlite_sequence` 中的 `auth_traces` 条目，检查行数、SQLite 存储类型和值。现存记录的最大编号可能小于已分配的最大编号。若计数器不符，保持副本离线，改用已核验的快照恢复。不要将计数器重置为 `MAX(id)`。参见[恢复演练](../m5.md#authtrace-ids-after-restore)。
+
 启动前，逐项对照可信记录，核对 NAS 启用状态及保存的端点。启动时重建 UDP 来源可能掩盖备份差异。尝试控制会话前，重新独立查询 NAS，核对 NAS 标识、完整会话号和授权记录。归属不明确时保持准入关闭。[恢复实验](../m5.md#restore-after-session-reuse)使用内存中的独立参照记录，服务本身没有这份记录。
+
+对照独立记录核验 [Accounting-On 与 Accounting-Off 历史](../m5.md#restore-after-nas-accounting-events)，包括登记的 NAS 和传输地址族。即使撤权队列、开放的授权记录和最后分配的追踪编号都相同，两份备份仍可能阻止不同的控制请求。若事件不符，保持副本离线。丢弃恢复前的观测。即便收到迟到应答，超时结果仍记为 `unknown`。
 
 即使吊销记录齐全，旧备份也可能接受已停用的只读令牌。启动 MCP 前，使用单独保管的最新记录核对读取账号的凭据摘要。演练脚本在创建目标数据库前拒绝过期副本。服务本身无法判断备份是否最新。无法确认时保持准入关闭。详见 [M5](../m5.md)。
 
@@ -342,3 +388,7 @@ target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer
 ```
 
 仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。若原令牌摘要仍有效，仅替换令牌文件不会撤销现有进程的权限。恢复数据库后，先核对只读账号的当前授权，再接入客户端。提交新摘要后，确认旧进程已失去访问权限，再用匹配的文件重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。
+
+在实验环境停用只读账号时，同时检查原有 MCP 子进程中尚未发送完毕的 `audit_search` 和新发起的 HTTPS 查询。预期 MCP 返回通用拒绝，HTTPS 返回 HTTP 403。重新启用账号后，对照两个接口的跟踪 ID、`closed` 和 `revoked` 字段。共享地址可能查到多条授权记录，须根据会话绑定核对归属。查询结果不能证明终端已断网。
+
+[DNS 中断期间轮换凭据](../m6.md#viewer-rotation-during-dns-loss)时，在运行中的读取进程和恢复副本上检查旧令牌。DNS 恢复后，确认旧令牌收到 HTTP 403，并核对新只读凭据查到的前缀历史。服务重启后再次核验。
