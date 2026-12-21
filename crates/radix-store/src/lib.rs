@@ -46,7 +46,7 @@ pub use revocation::{Revocation, RevocationReason, RevokeError};
 mod eap;
 pub use eap::{EapTrace, Identity, PolicySnapshot};
 mod enrollment;
-pub use enrollment::{EnrollmentError, IssuedCertificate};
+pub use enrollment::{EnrollmentError, IssuedCertificate, SelfEnrollmentInfo};
 mod lifecycle;
 pub use lifecycle::ConsoleUser;
 mod maintenance;
@@ -68,7 +68,8 @@ const MIGRATION_011: &str = include_str!("../migrations/011_device_profiles.sql"
 const MIGRATION_012: &str = include_str!("../migrations/012_recovery_reenrollment.sql");
 const MIGRATION_013: &str = include_str!("../migrations/013_enforcement_observations.sql");
 const MIGRATION_014: &str = include_str!("../migrations/014_external_events.sql");
-const SCHEMA_VERSION: i64 = 14;
+const MIGRATION_015: &str = include_str!("../migrations/015_reassignment_and_self_enroll.sql");
+const SCHEMA_VERSION: i64 = 15;
 
 pub struct Store(Connection);
 
@@ -234,6 +235,21 @@ fn migrate_v13(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_014)
 }
 
+fn migrate_v14(db: &mut Connection) -> Result<()> {
+    // Rebuild certificates/enrollment_invitations with independent device/user FKs
+    // on this unpublished connection. On error the transaction rolls back and open()
+    // discards the connection.
+    db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(MIGRATION_015)?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.prepare("SELECT 1 FROM eap_enrollments LIMIT 0")?;
+    tx.commit()?;
+    db.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -294,6 +310,8 @@ impl Store {
             if journal != "wal" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            // Allow table rebuild in MIGRATION_015 while keeping full FK validation before commit.
+            db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current_schema: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if tls_approval::checked(&tx)?
@@ -322,10 +340,15 @@ impl Store {
             if current_schema <= 13 {
                 tx.execute_batch(MIGRATION_014)?;
             }
+            if current_schema <= 14 {
+                tx.execute_batch(MIGRATION_015)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
+            tx.prepare("SELECT 1 FROM eap_enrollments LIMIT 0")?;
             tx.commit()?;
+            db.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")?;
         }
         Self::initialize(db, false)
     }
@@ -391,6 +414,9 @@ impl Store {
         }
         if version < 14 {
             migrate_v13(&mut db)?;
+        }
+        if version < 15 {
+            migrate_v14(&mut db)?;
         }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"

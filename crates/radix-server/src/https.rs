@@ -246,6 +246,7 @@ pub(crate) enum Job {
     Api(ApiJob),
     Console(console::Job),
     Operator(console::OperatorJob),
+    SelfEnroll(console::SelfEnrollJob),
 }
 
 impl Job {
@@ -254,6 +255,7 @@ impl Job {
             Self::Api(job) => job.process(db),
             Self::Console(job) => job.process(db),
             Self::Operator(job) => job.process(db),
+            Self::SelfEnroll(job) => job.process(db),
         }
     }
 }

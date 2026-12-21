@@ -158,6 +158,16 @@ impl DigestWriter {
         }
     }
 
+    fn feed_opt_bytes(&mut self, value: Option<&[u8]>) {
+        match value {
+            Some(v) => {
+                self.0.update([1]);
+                self.feed_bytes(v);
+            }
+            None => self.0.update([0]),
+        }
+    }
+
     fn finish(self) -> [u8; 32] {
         self.0.finalize().into()
     }
@@ -668,9 +678,10 @@ fn compute_checkpoint(conn: &Connection) -> Result<RecoveryCheckpoint, RecoveryE
                 &r.get::<_, Vec<u8>>(0)
                     .map_err(|_| RecoveryError::InvalidBackup)?,
             );
-            w.feed_bytes(
-                &r.get::<_, Vec<u8>>(1)
-                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            w.feed_opt_bytes(
+                r.get::<_, Option<Vec<u8>>>(1)
+                    .map_err(|_| RecoveryError::InvalidBackup)?
+                    .as_deref(),
             );
             w.feed_str(
                 &r.get::<_, String>(2)
@@ -714,9 +725,10 @@ fn compute_checkpoint(conn: &Connection) -> Result<RecoveryCheckpoint, RecoveryE
                 &r.get::<_, Vec<u8>>(0)
                     .map_err(|_| RecoveryError::InvalidBackup)?,
             );
-            w.feed_bytes(
-                &r.get::<_, Vec<u8>>(1)
-                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            w.feed_opt_bytes(
+                r.get::<_, Option<Vec<u8>>>(1)
+                    .map_err(|_| RecoveryError::InvalidBackup)?
+                    .as_deref(),
             );
             w.feed_str(
                 &r.get::<_, String>(2)

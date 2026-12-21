@@ -378,3 +378,21 @@ for (const zone of document.querySelectorAll("[data-access-zone]")) {
     if (range && !to.value) formData.set("to", formData.get("from"));
   });
 }
+
+for (const btn of document.querySelectorAll("[data-copy-target]")) {
+  btn.addEventListener("click", async () => {
+    const target = document.getElementById(btn.getAttribute("data-copy-target"));
+    if (!target) return;
+    const text = "value" in target ? target.value : target.textContent;
+    const orig = btn.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = btn.dataset.copied || "Copied";
+      setTimeout(() => {
+        btn.textContent = orig;
+      }, 2000);
+    } catch {
+      if ("select" in target) target.select();
+    }
+  });
+}

@@ -128,14 +128,18 @@ pub(in crate::console::pages) fn overview(
     let mut actions = Vec::new();
     if context.actor.access.level() == radix_store::OperatorLevel::Admin {
         actions.push(format!(
-            r#"<a class="rx-button rx-primary" href="/console/devices#provision">{}</a>"#,
-            words(locale, "Onboard a device", "+ 接入新终端 / 添加人员")
+            r#"<a class="rx-button rx-primary" href="/console/owners#create-owner">{}</a>"#,
+            words(locale, "Add owner", "+ 添加持有人")
+        ));
+        actions.push(format!(
+            r#"<a class="rx-button" href="/console/devices#provision">{}</a>"#,
+            words(locale, "Register device", "+ 登记终端")
         ));
     }
     if context.allows(OperatorCapability::IssueInvitation) && context.configured_enrollment {
         actions.push(format!(
             r#"<a class="rx-button" href="/console/credentials">{}</a>"#,
-            words(locale, "Issue certificate", "签发接入证书")
+            words(locale, "Issue certificate link", "生成领证链接")
         ));
     }
     if can_diagnose {

@@ -4,6 +4,7 @@ mod managed;
 mod pages;
 mod passkeys;
 pub(crate) mod passwords;
+mod qr;
 mod sessions;
 mod ui;
 
@@ -12,18 +13,22 @@ pub(crate) use managed::Job as OperatorJob;
 
 use crate::{
     config::{Config, hex32},
-    https, tls,
+    https,
+    issuer::Issuer,
+    tls,
 };
+use base64::Engine as _;
 use http::{Endpoint, Fields, InventoryRoute, PasskeyRoute};
 use pages::{ConsoleData, ConsoleService, Context, Filters, Notice, PageData, Pagination, Review};
 use radix_store::{
     AuditError, ConsoleAccessFilter, ConsoleAuditTimeRange, ConsoleError, ConsolePage,
     ConsoleSessionFilter, EnrollmentError, OperatorAccess, OperatorAuth, OperatorCapability,
     OperatorLevel, Paged, PolicyAction, PolicyError, Revocation, RevocationReason, RevokeError,
-    Store,
+    SelfEnrollmentInfo, Store,
 };
-use rustls::pki_types::UnixTime;
+use rustls::pki_types::{CertificateDer, UnixTime, pem::PemObject};
 use sessions::{Identity, LoginState, Peer, Proof, Sessions, hex, secret};
+use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -45,6 +50,7 @@ const AUDIT_RESULTS_ID: &str = "audit-results";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Overview,
+    Owners,
     Devices,
     Sessions,
     Network,
@@ -59,8 +65,9 @@ pub(super) enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Overview,
+        Self::Owners,
         Self::Devices,
         Self::Sessions,
         Self::Network,
@@ -84,6 +91,7 @@ impl Page {
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::Overview => HOME,
+            Self::Owners => "/console/owners",
             Self::Devices => "/console/devices",
             Self::Sessions => "/console/sessions",
             Self::Network => "/console/network",
@@ -101,6 +109,7 @@ impl Page {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Owners => "Owners",
             Self::Devices => "Devices",
             Self::Sessions => "Sessions",
             Self::Network => "Network",
@@ -126,7 +135,7 @@ impl Page {
 
     fn require_change(self, access: OperatorAccess) -> Result<()> {
         let capability = match self {
-            Self::Devices => {
+            Self::Owners | Self::Devices => {
                 return if access.level() == OperatorLevel::Admin {
                     Ok(())
                 } else {
@@ -152,6 +161,8 @@ pub(crate) struct Console {
     database: PathBuf,
     system: ConsoleData,
     managed: Option<managed::Managed>,
+    enrollment_issuer: Option<Arc<Issuer>>,
+    enrollment_ca_der: Option<Vec<u8>>,
 }
 
 enum LoginView {
@@ -268,7 +279,7 @@ enum Action {
     },
     Invite {
         device: String,
-        digest: [u8; 32],
+        digest: Option<[u8; 32]>,
         ttl_secs: u32,
         renewal: bool,
         recovery: bool,
@@ -288,6 +299,10 @@ enum Action {
         name: String,
         kind: String,
     },
+    ReassignDevice {
+        device: String,
+        new_user_id: String,
+    },
     Revoke {
         device: String,
         reason: RevocationReason,
@@ -297,10 +312,10 @@ enum Action {
 impl Action {
     fn page(&self) -> Page {
         match self {
+            Self::CreateUser { .. } | Self::UserStatus { .. } => Page::Owners,
             Self::DeviceProfile { .. }
-            | Self::CreateUser { .. }
-            | Self::UserStatus { .. }
-            | Self::CreateDevice { .. } => Page::Devices,
+            | Self::CreateDevice { .. }
+            | Self::ReassignDevice { .. } => Page::Devices,
             Self::Policy { .. } => Page::Policies,
             Self::Invite { .. } => Page::Credentials,
             Self::Revoke { .. } => Page::Enforcement,
@@ -313,13 +328,51 @@ enum Applied {
     UserCreated,
     UserStatus(bool),
     DeviceCreated(String),
+    DeviceReassigned(String, u64),
     Policy(String, bool),
     Invite {
         device: String,
         token: Zeroizing<[u8; 32]>,
         ttl_secs: u32,
+        self_service: bool,
     },
     Revoke(String, Revocation),
+}
+
+pub(crate) struct SelfEnrollJob {
+    issuer: Arc<Issuer>,
+    token: Zeroizing<[u8; 32]>,
+    csr_der: Vec<u8>,
+    reply: oneshot::Sender<Result<(Vec<u8>, SelfEnrollmentInfo)>>,
+}
+
+impl SelfEnrollJob {
+    pub(crate) fn process(self, db: &mut Store) {
+        if self.reply.is_closed() {
+            return;
+        }
+        let result = self.execute(db);
+        let _ = self.reply.send(result);
+    }
+
+    fn execute(&self, db: &mut Store) -> Result<(Vec<u8>, SelfEnrollmentInfo)> {
+        let info = db
+            .lookup_self_enrollment(&self.token)
+            .map_err(|err| match err {
+                EnrollmentError::Forbidden => Error::Forbidden,
+                EnrollmentError::Storage => Error::Storage,
+            })?;
+        let csr_hash: [u8; 32] = Sha256::digest(&self.csr_der).into();
+        let der = db
+            .issue(&self.token, &csr_hash, self.issuer.id(), None, || {
+                self.issuer.issue(&self.csr_der)
+            })
+            .map_err(|err| match err {
+                EnrollmentError::Forbidden => Error::Forbidden,
+                EnrollmentError::Storage => Error::Storage,
+            })?;
+        Ok((der, info))
+    }
 }
 
 struct PageView {
@@ -411,10 +464,29 @@ impl Job {
                     return Err(Error::RenewalUnavailable);
                 }
                 let invitation = secret().ok_or(Error::Storage)?;
-                let result = if *recovery {
-                    db.invite_recovery_as(identity.auth(), device, digest, &invitation, *ttl_secs)
-                } else {
-                    db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
+                let result = match digest {
+                    Some(digest) if *recovery => db.invite_recovery_as(
+                        identity.auth(),
+                        device,
+                        digest,
+                        &invitation,
+                        *ttl_secs,
+                    ),
+                    Some(digest) => {
+                        db.invite_as(identity.auth(), device, digest, &invitation, *ttl_secs)
+                    }
+                    None => {
+                        if *renewal {
+                            return Err(Error::RenewalUnavailable);
+                        }
+                        db.invite_ticket_as(
+                            identity.auth(),
+                            device,
+                            &invitation,
+                            *ttl_secs,
+                            *recovery,
+                        )
+                    }
                 };
                 result.map_err(|error| match error {
                     EnrollmentError::Forbidden => Error::Conflict,
@@ -424,6 +496,7 @@ impl Job {
                     device: device.clone(),
                     token: invitation,
                     ttl_secs: *ttl_secs,
+                    self_service: digest.is_none(),
                 })
             }
             Action::CreateUser { user_id, username } => {
@@ -450,6 +523,13 @@ impl Job {
                     Some(kind.as_str()),
                 )?;
                 Ok(Applied::DeviceCreated(device_id.clone()))
+            }
+            Action::ReassignDevice {
+                device,
+                new_user_id,
+            } => {
+                let revoked = db.reassign_device_as(identity.auth(), device, new_user_id)?;
+                Ok(Applied::DeviceReassigned(device.clone(), revoked))
             }
             Action::Revoke { device, reason } => {
                 let revoked = db
@@ -549,37 +629,51 @@ impl Console {
                 Some(&service.post_quantum),
             );
         }
-        let (enrollment_ca_pem, enrollment_url, enrollment_loopback_only) =
-            if let Some(service) = &config.enrollment {
-                let ca_pem = std::fs::read_to_string(&service.issuer_file).ok();
-                let first_bind = service.bind.first().copied();
-                let loopback_only = !service.bind.is_empty()
-                    && service.bind.iter().all(|addr| addr.ip().is_loopback());
-                let origin_host = origins.first().and_then(|origin| {
-                    let without_scheme = origin.strip_prefix("https://")?;
-                    Some(
-                        without_scheme
-                            .rsplit_once(':')
-                            .map_or(without_scheme, |(h, _)| h)
-                            .to_owned(),
-                    )
+        let (
+            enrollment_ca_pem,
+            enrollment_ca_der,
+            enrollment_issuer,
+            enrollment_url,
+            enrollment_loopback_only,
+        ) = if let Some(service) = &config.enrollment {
+            let ca_pem = std::fs::read_to_string(&service.issuer_file).ok();
+            let ca_der = CertificateDer::from_pem_file(&service.issuer_file)
+                .ok()
+                .map(|cert| cert.as_ref().to_vec());
+            let issuer = Issuer::load(&service.issuer_file, &service.issuer_key_file)
+                .ok()
+                .filter(|loaded| active_issuer.is_none_or(|expected| loaded.id() == expected))
+                .map(Arc::new);
+            let first_bind = service.bind.first().copied();
+            let loopback_only =
+                !service.bind.is_empty() && service.bind.iter().all(|addr| addr.ip().is_loopback());
+            let origin_host = origins.first().and_then(|origin| {
+                let without_scheme = origin.strip_prefix("https://")?;
+                Some(
+                    without_scheme
+                        .rsplit_once(':')
+                        .map_or(without_scheme, |(h, _)| h)
+                        .to_owned(),
+                )
+            });
+            let enroll_url = first_bind.map(|addr| {
+                let host = origin_host.unwrap_or_else(|| match addr.ip() {
+                    IpAddr::V6(ip) => format!("[{ip}]"),
+                    IpAddr::V4(ip) => ip.to_string(),
                 });
-                let enroll_url = first_bind.map(|addr| {
-                    let host = origin_host.unwrap_or_else(|| match addr.ip() {
-                        IpAddr::V6(ip) => format!("[{ip}]"),
-                        IpAddr::V4(ip) => ip.to_string(),
-                    });
-                    format!("https://{host}:{}/v1/enroll", addr.port())
-                });
-                (ca_pem, enroll_url, loopback_only)
-            } else {
-                (None, None, false)
-            };
+                format!("https://{host}:{}/v1/enroll", addr.port())
+            });
+            (ca_pem, ca_der, issuer, enroll_url, loopback_only)
+        } else {
+            (None, None, None, None, false)
+        };
         Ok(Arc::new(Self {
             origins,
             managed,
             database: config.database.clone(),
             sessions: Mutex::new(Sessions::default()),
+            enrollment_issuer,
+            enrollment_ca_der,
             system: ConsoleData {
                 services,
                 tls_approval: None,
@@ -665,6 +759,14 @@ impl Console {
                 return Ok(Response::asset(mime, bytes));
             }
             Endpoint::Preferences => return set_preferences(&request.query),
+            Endpoint::EnrollPage => {
+                if self.enrollment_issuer.is_none() {
+                    return Err(Error::Missing);
+                }
+                return Ok(Response::html(200, ui::enroll_page(preferences)));
+            }
+            Endpoint::EnrollInfo => return self.enroll_info(&request.body, &resources).await,
+            Endpoint::EnrollRedeem => return self.enroll_redeem(&request.body, &resources).await,
             Endpoint::Missing => return Err(Error::Missing),
             _ => {}
         }
@@ -1010,11 +1112,11 @@ impl Console {
                     Ok(Applied::UserCreated) => {
                         self.sessions().set_notice(
                             &proof,
-                            Page::Devices,
+                            Page::Owners,
                             String::new(),
                             "Owner created.",
                         );
-                        Ok(Response::redirect(Page::Devices.path().to_owned()))
+                        Ok(Response::redirect(Page::Owners.path().to_owned()))
                     }
                     Ok(Applied::UserStatus(active)) => {
                         let message = if active {
@@ -1023,8 +1125,8 @@ impl Console {
                             "Owner disabled."
                         };
                         self.sessions()
-                            .set_notice(&proof, Page::Devices, String::new(), message);
-                        Ok(Response::redirect(Page::Devices.path().to_owned()))
+                            .set_notice(&proof, Page::Owners, String::new(), message);
+                        Ok(Response::redirect(Page::Owners.path().to_owned()))
                     }
                     Ok(Applied::DeviceCreated(device)) => Ok(self.redirect_after_change(
                         &proof,
@@ -1033,6 +1135,22 @@ impl Console {
                         "Device provisioned.",
                         None,
                     )),
+                    Ok(Applied::DeviceReassigned(device, revoked)) => {
+                        let message = if revoked > 0 {
+                            "Device reassigned. Previous owner's active certificates were revoked."
+                        } else {
+                            "Device reassigned to the new owner."
+                        };
+                        Ok(
+                            self.redirect_after_change(
+                                &proof,
+                                Page::Devices,
+                                device,
+                                message,
+                                None,
+                            ),
+                        )
+                    }
                     Ok(Applied::Policy(device, rollback)) => {
                         let message = if rollback {
                             "Earlier VLAN restored as a new revision. Existing sessions may retain earlier settings."
@@ -1053,11 +1171,14 @@ impl Console {
                         device,
                         token,
                         ttl_secs,
+                        self_service,
                     }) => {
                         let data = PageData::InvitationIssued {
                             device,
                             token: hex(&token),
                             ttl_secs: ttl_secs.into(),
+                            self_service,
+                            console_origin: origin.clone(),
                         };
                         Ok(Response::html(
                             200,
@@ -1071,6 +1192,132 @@ impl Console {
                 }
             }
             _ => Err(Error::Missing),
+        }
+    }
+
+    async fn enroll_info(&self, body: &[u8], resources: &Resources) -> Result<Response> {
+        if self.enrollment_issuer.is_none() {
+            return Err(Error::Missing);
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Req {
+            token: Zeroizing<String>,
+        }
+        let req: Req = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
+        let Some(token) = hex32(req.token.trim().as_bytes()) else {
+            return Ok(Response::json(
+                403,
+                &serde_json::json!({ "error": "invalid_or_expired" }),
+            ));
+        };
+        let token = Zeroizing::new(token);
+        let lookup = self
+            .read(resources, move |db| {
+                db.lookup_self_enrollment(&token).map_err(|err| match err {
+                    EnrollmentError::Forbidden => Error::Forbidden,
+                    EnrollmentError::Storage => Error::Storage,
+                })
+            })
+            .await;
+        match lookup {
+            Ok(info) => Ok(Response::json(
+                200,
+                &serde_json::json!({
+                    "device_id": info.device_id,
+                    "display_name": info.display_name,
+                    "device_type": info.device_type,
+                    "owner_username": info.owner_username,
+                    "vlan": info.vlan,
+                    "expires_at": info.expires_at,
+                }),
+            )),
+            Err(Error::Forbidden) => Ok(Response::json(
+                403,
+                &serde_json::json!({ "error": "invalid_or_expired" }),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn enroll_redeem(&self, body: &[u8], resources: &Resources) -> Result<Response> {
+        let Some(issuer) = self.enrollment_issuer.clone() else {
+            return Err(Error::Missing);
+        };
+        let Some(ca_der) = self.enrollment_ca_der.as_ref() else {
+            return Err(Error::Missing);
+        };
+        let Some(ca_pem) = self.system.enrollment_ca_pem.as_deref() else {
+            return Err(Error::Missing);
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Req {
+            token: Zeroizing<String>,
+            csr_der_b64: String,
+        }
+        let req: Req = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
+        let Some(token) = hex32(req.token.trim().as_bytes()) else {
+            return Ok(Response::json(
+                403,
+                &serde_json::json!({ "error": "denied" }),
+            ));
+        };
+        let csr_der = base64::engine::general_purpose::STANDARD
+            .decode(req.csr_der_b64.trim())
+            .map_err(|_| Error::Invalid)?;
+        if csr_der.is_empty() || csr_der.len() > 8192 {
+            return Err(Error::Invalid);
+        }
+        let (reply, result) = oneshot::channel();
+        if resources
+            .writer
+            .try_send(https::Job::SelfEnroll(SelfEnrollJob {
+                issuer,
+                token: Zeroizing::new(token),
+                csr_der,
+                reply,
+            }))
+            .is_err()
+        {
+            return Err(Error::Storage);
+        }
+        let issued = timeout(https::LIMIT, result)
+            .await
+            .map_err(|_| Error::Storage)
+            .and_then(|res| res.map_err(|_| Error::Storage))
+            .and_then(|res| res);
+        match issued {
+            Ok((cert_der, info)) => {
+                let cert_b64 = base64::engine::general_purpose::STANDARD.encode(&cert_der);
+                let ca_b64 = base64::engine::general_purpose::STANDARD.encode(ca_der);
+                let mut cert_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+                for chunk in cert_b64.as_bytes().chunks(64) {
+                    if let Ok(line) = std::str::from_utf8(chunk) {
+                        cert_pem.push_str(line);
+                        cert_pem.push('\n');
+                    }
+                }
+                cert_pem.push_str("-----END CERTIFICATE-----\n");
+                Ok(Response::json(
+                    200,
+                    &serde_json::json!({
+                        "cert_der_b64": cert_b64,
+                        "cert_pem": cert_pem,
+                        "ca_der_b64": ca_b64,
+                        "ca_pem": ca_pem,
+                        "device_id": info.device_id,
+                        "display_name": info.display_name,
+                        "owner_username": info.owner_username,
+                        "vlan": info.vlan,
+                    }),
+                ))
+            }
+            Err(Error::Forbidden) => Ok(Response::json(
+                403,
+                &serde_json::json!({ "error": "denied" }),
+            )),
+            Err(err) => Err(err),
         }
     }
 
@@ -1280,6 +1527,33 @@ impl Console {
                         switches,
                     })
                 }
+                Page::Owners => {
+                    let rows =
+                        db.console_users_page(identity.auth(), query.q.as_deref(), window)?;
+                    let (selected, devices) = if let Some(owner_id) = query.owner.as_deref() {
+                        let owner = db
+                            .console_user_detail(identity.auth(), owner_id)?
+                            .ok_or(Error::Missing)?;
+                        let owned = db
+                            .console_owner_devices_page(
+                                identity.auth(),
+                                owner_id,
+                                ConsolePage {
+                                    limit: 100,
+                                    offset: 0,
+                                },
+                            )?
+                            .data;
+                        (Some(owner), owned)
+                    } else {
+                        (None, Vec::new())
+                    };
+                    PageView::paged(rows, |rows| PageData::Owners {
+                        rows,
+                        selected,
+                        devices,
+                    })
+                }
                 Page::Devices => {
                     let rows = if query.status.as_deref() == Some("attention") {
                         db.console_devices_attention_page(
@@ -1321,20 +1595,19 @@ impl Console {
                     } else {
                         None
                     };
-                    let users =
-                        if selected.is_none() && identity.access.level() == OperatorLevel::Admin {
-                            db.console_users_page(
-                                identity.auth(),
-                                None,
-                                ConsolePage {
-                                    limit: 100,
-                                    offset: 0,
-                                },
-                            )?
-                            .data
-                        } else {
-                            Vec::new()
-                        };
+                    let users = if identity.access.level() == OperatorLevel::Admin {
+                        db.console_users_page(
+                            identity.auth(),
+                            None,
+                            ConsolePage {
+                                limit: 100,
+                                offset: 0,
+                            },
+                        )?
+                        .data
+                    } else {
+                        Vec::new()
+                    };
                     PageView::paged(rows, |rows| PageData::Devices {
                         rows,
                         users,
@@ -1532,6 +1805,7 @@ impl Console {
                     if !form.only(&[
                         "csrf",
                         "device",
+                        "mode",
                         "csr_sha256",
                         "ttl_secs",
                         "allow_expired",
@@ -1544,10 +1818,24 @@ impl Console {
                         Some("on") => true,
                         Some(_) => return Err(Error::Invalid),
                     };
-                    let digest = crate::issuer::csr_sha256_from_pem_or_hex(
-                        form.get("csr_sha256").unwrap_or(""),
-                    )
-                    .map_err(Error::CsrInvalid)?;
+                    let ticket_mode = match form.get("mode") {
+                        Some("ticket") => true,
+                        Some("csr") | None => false,
+                        Some(_) => return Err(Error::Invalid),
+                    };
+                    let digest = if ticket_mode {
+                        if form.get("csr_sha256").is_some_and(|v| !v.trim().is_empty()) {
+                            return Err(Error::Invalid);
+                        }
+                        None
+                    } else {
+                        Some(
+                            crate::issuer::csr_sha256_from_pem_or_hex(
+                                form.get("csr_sha256").unwrap_or(""),
+                            )
+                            .map_err(Error::CsrInvalid)?,
+                        )
+                    };
                     let ttl_secs: u32 = form
                         .get("ttl_secs")
                         .and_then(|value| value.parse().ok())
@@ -1562,6 +1850,9 @@ impl Console {
                         if allow_expired {
                             return Err(Error::RenewalUnavailable);
                         }
+                        if ticket_mode && record.credential_count > 0 {
+                            return Err(Error::RenewalUnavailable);
+                        }
                         (record.credential_count > 0, false)
                     } else if allow_expired && can_invite_recovery(&record) {
                         (false, true)
@@ -1570,7 +1861,7 @@ impl Console {
                     };
                     let review = Review::Invitation {
                         device: record,
-                        csr_sha256: hex(&digest).to_string(),
+                        csr_sha256: digest.as_ref().map(|d| hex(d).to_string()),
                         ttl_secs: ttl_secs.into(),
                         renewal,
                         recovery,
@@ -1787,6 +2078,27 @@ fn inventory_action(route: InventoryRoute, form: &Fields) -> Result<Action> {
                 kind: form.get("kind").unwrap_or("").to_owned(),
             })
         }
+        InventoryRoute::ReassignDevice => {
+            if !form.only(&["csrf", "device", "user_id"]) {
+                return Err(Error::Invalid);
+            }
+            let device = form
+                .get("device")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let new_user_id = form
+                .get("user_id")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            Ok(Action::ReassignDevice {
+                device,
+                new_user_id,
+            })
+        }
     }
 }
 
@@ -1862,6 +2174,7 @@ impl AuditMinute {
 
 #[derive(Clone, Default)]
 struct Query {
+    owner: Option<String>,
     device: Option<String>,
     session: Option<i64>,
     nas: Option<String>,
@@ -1883,6 +2196,7 @@ impl Query {
     fn parse(page: Page, fields: &Fields) -> Result<Self> {
         if !fields.only(match page {
             Page::Overview => &["limit", "back"],
+            Page::Owners => &["owner", "q", "limit", "page", "back"],
             Page::Devices => &["device", "q", "status", "limit", "page", "back"],
             Page::Sessions => &[
                 "device",
@@ -1962,6 +2276,7 @@ impl Query {
             })
             .transpose()?;
         Ok(Self {
+            owner: field_id(fields.get("owner"))?.map(str::to_owned),
             device: field_id(fields.get("device"))?.map(str::to_owned),
             session,
             nas: field_id(if page == Page::Diagnostics {
@@ -1999,6 +2314,7 @@ impl Query {
 
     fn filters(&self) -> Filters<'_> {
         Filters {
+            owner: self.owner.as_deref(),
             device: self.device.as_deref(),
             session: self.session,
             nas: self.nas.as_deref(),

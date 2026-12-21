@@ -39,7 +39,7 @@ pub enum ConsoleCertificateState {
 const CLOCK: &str = "clock AS MATERIALIZED (SELECT unixepoch() AS checked_at)";
 pub(super) const CERTIFICATES: &str = "
     records AS (
-        SELECT c.rowid AS cert_rowid,c.device_id,c.issuer_id,c.not_before,c.not_after,r.revoked_at,
+        SELECT c.rowid AS cert_rowid,c.device_id,c.user_id,c.issuer_id,c.not_before,c.not_after,r.revoked_at,
             CASE WHEN r.cert_id IS NOT NULL THEN 'revoked'
                  WHEN checked_at>c.not_after THEN 'expired'
                  WHEN f.cert_id IS NULL THEN 'unpinned'
@@ -145,12 +145,14 @@ pub(super) fn devices(
     access: OperatorAccess,
     query: Option<&str>,
     exact: Option<&str>,
+    owner: Option<&str>,
     window: ConsolePage,
     attention: bool,
 ) -> Result<(Paged<Vec<ConsoleDevice>>, i64), ConsoleError> {
     let (limit, offset) = window.sql()?;
     check_text(query)?;
     check_text(exact)?;
+    check_text(owner)?;
     let mut total = 0;
     let rows = list(
         tx,
@@ -173,8 +175,9 @@ pub(super) fn devices(
                 FROM devices d JOIN users u ON u.id=d.user_id
                 LEFT JOIN device_policies p ON p.device_id=d.id
                 LEFT JOIN device_profiles profile ON profile.device_id=d.id
-                LEFT JOIN records c ON c.device_id=d.id
+                LEFT JOIN records c ON c.device_id=d.id AND c.user_id=d.user_id
                 WHERE (?1 IS NULL OR d.id=?1)
+                  AND (?7 IS NULL OR d.user_id=?7)
                   AND (?2 IS NULL OR instr(lower(d.id),lower(?2))>0
                        OR instr(lower(u.username),lower(?2))>0
                        OR instr(lower(u.id),lower(?2))>0
@@ -219,7 +222,8 @@ pub(super) fn devices(
             attention,
             limit,
             offset,
-            access.allows(OperatorCapability::Audit)
+            access.allows(OperatorCapability::Audit),
+            owner
         ],
         |row| {
             total = row.get("matches")?;

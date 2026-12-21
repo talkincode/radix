@@ -20,6 +20,17 @@ impl From<rusqlite::Error> for EnrollmentError {
 
 type Result<T> = std::result::Result<T, EnrollmentError>;
 
+/// Non-secret metadata for an active one-time self-enrollment link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfEnrollmentInfo {
+    pub device_id: String,
+    pub display_name: Option<String>,
+    pub device_type: Option<String>,
+    pub owner_username: String,
+    pub vlan: u16,
+    pub expires_at: i64,
+}
+
 /// The trusted signer supplies the DER leaf and its matching metadata.
 pub struct IssuedCertificate {
     /// Unsigned serial magnitude without DER sign padding.
@@ -44,20 +55,24 @@ struct Invitation {
     recovery: bool,
 }
 
-fn all_certificates_expired_unrevoked(tx: &Transaction<'_>, device: &str) -> Result<bool> {
+fn all_certificates_expired_unrevoked(
+    tx: &Transaction<'_>,
+    device: &str,
+    user: &str,
+) -> Result<bool> {
     tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM certificates WHERE device_id=?1)
+        "SELECT EXISTS (SELECT 1 FROM certificates WHERE device_id=?1 AND user_id=?2)
             AND NOT EXISTS (
                 SELECT 1 FROM certificates c
                 JOIN certificate_revocations r ON r.cert_id=c.id
-                WHERE c.device_id=?1
+                WHERE c.device_id=?1 AND c.user_id=?2
             )
             AND NOT EXISTS (
                 SELECT 1 FROM certificates c
                 LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id
-                WHERE c.device_id=?1 AND (f.cert_id IS NULL OR unixepoch()<=c.not_after)
+                WHERE c.device_id=?1 AND c.user_id=?2 AND (f.cert_id IS NULL OR unixepoch()<=c.not_after)
             )",
-        [device],
+        params![device, user],
         |row| row.get(0),
     )
     .map_err(Into::into)
@@ -77,8 +92,8 @@ impl Invitation {
              JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
              JOIN users u ON u.id=i.user_id AND u.status='active'
              JOIN device_policies p ON p.device_id=i.device_id
-             WHERE i.token_hash=?1 AND i.csr_hash=?2 AND i.renewal=?3
-               AND (NOT ?3 OR i.recovery=0)
+             WHERE i.token_hash=?1 AND (i.csr_hash=?2 OR i.csr_hash IS NULL) AND i.renewal=?3
+               AND (NOT ?3 OR (i.recovery=0 AND i.csr_hash IS NOT NULL))
                AND i.created_at<=unixepoch() AND unixepoch()<i.expires_at
                AND NOT EXISTS (SELECT 1 FROM certificate_issuances
                                WHERE csr_hash=?2 AND token_hash<>?1)",
@@ -125,14 +140,15 @@ impl Invitation {
         &self,
         tx: &Transaction<'_>,
         token_hash: &[u8],
+        csr_hash: &[u8; 32],
         issuer_id: &str,
         prior: Option<&str>,
     ) -> Result<Option<Vec<u8>>> {
         // A spent invitation never falls back to signing, including when the
-        // old result has expired, was revoked or belongs to another issuer.
+        // old result has expired, was revoked, used a different CSR or belongs to another issuer.
         let receipt = tx
             .query_row(
-                "SELECT i.der, f.fingerprint, i.prior_cert_id IS ?2 AND c.issuer_id=?3
+                "SELECT i.der, f.fingerprint, i.csr_hash=?7 AND i.prior_cert_id IS ?2 AND c.issuer_id=?3
                    AND c.device_id=?4 AND c.user_id=?5 AND unixepoch()<?6
                    AND c.not_before<=unixepoch() AND unixepoch()<c.not_after
                    AND NOT EXISTS (SELECT 1 FROM certificate_revocations WHERE cert_id=c.id)
@@ -146,7 +162,8 @@ impl Invitation {
                     issuer_id,
                     self.device,
                     self.user,
-                    self.expires_at
+                    self.expires_at,
+                    csr_hash
                 ],
                 |row| {
                     Ok((
@@ -198,7 +215,7 @@ impl Store {
         token: &[u8; 32],
         ttl_secs: u32,
     ) -> Result<()> {
-        self.invite_with_mode_as(auth, device, csr_hash, token, ttl_secs, false)
+        self.invite_with_mode_as(auth, device, Some(csr_hash), token, ttl_secs, false)
     }
 
     /// Authorize re-enrollment for an active device whose prior certificates
@@ -211,14 +228,59 @@ impl Store {
         token: &[u8; 32],
         ttl_secs: u32,
     ) -> Result<()> {
-        self.invite_with_mode_as(auth, device, csr_hash, token, ttl_secs, true)
+        self.invite_with_mode_as(auth, device, Some(csr_hash), token, ttl_secs, true)
+    }
+
+    /// Issue a one-time self-service enrollment ticket without a pre-supplied CSR.
+    /// The client generates its own ECDSA P-256 key and CSR during redemption.
+    /// Permitted only for initial enrollment or explicit expired-certificate recovery.
+    pub fn invite_ticket_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        device: &str,
+        token: &[u8; 32],
+        ttl_secs: u32,
+        allow_expired_recovery: bool,
+    ) -> Result<()> {
+        self.invite_with_mode_as(auth, device, None, token, ttl_secs, allow_expired_recovery)
+    }
+
+    /// Look up non-secret metadata for an active, unspent one-time self-enrollment ticket.
+    pub fn lookup_self_enrollment(&self, token: &[u8; 32]) -> Result<SelfEnrollmentInfo> {
+        let tx = self.0.unchecked_transaction()?;
+        let token_hash = Sha256::digest(token);
+        tx.query_row(
+            "SELECT i.device_id, pr.display_name, pr.device_type, u.username, p.vlan_id, i.expires_at
+             FROM enrollment_invitations i
+             JOIN local_operators a ON a.id=i.actor AND a.role='admin' AND a.enabled
+             JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
+             JOIN users u ON u.id=i.user_id AND u.status='active'
+             JOIN device_policies p ON p.device_id=i.device_id
+             LEFT JOIN device_profiles pr ON pr.device_id=d.id
+             WHERE i.token_hash=?1 AND i.csr_hash IS NULL AND i.renewal=0
+               AND i.created_at<=unixepoch() AND unixepoch()<i.expires_at
+               AND NOT EXISTS (SELECT 1 FROM certificate_issuances WHERE token_hash=?1)",
+            [&token_hash[..]],
+            |row| {
+                Ok(SelfEnrollmentInfo {
+                    device_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    device_type: row.get(2)?,
+                    owner_username: row.get(3)?,
+                    vlan: row.get(4)?,
+                    expires_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Forbidden)
     }
 
     fn invite_with_mode_as(
         &mut self,
         auth: OperatorAuth<'_>,
         device: &str,
-        csr_hash: &[u8; 32],
+        csr_hash: Option<&[u8; 32]>,
         token: &[u8; 32],
         ttl_secs: u32,
         allow_expired_recovery: bool,
@@ -233,22 +295,30 @@ impl Store {
         }
         let (user, has_cert): (String, bool) = tx
             .query_row(
-                "SELECT d.user_id, EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id)
+                "SELECT d.user_id,
+                        EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id AND user_id=d.user_id)
                  FROM devices d
                  JOIN users u ON u.id=d.user_id AND u.status='active'
                  JOIN device_policies p ON p.device_id=d.id
                  WHERE d.id=?1 AND d.status='active'
-                   AND NOT EXISTS (SELECT 1 FROM certificate_issuances WHERE csr_hash=?2)",
-                params![device, csr_hash],
+                   AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM certificate_issuances WHERE csr_hash=?2))",
+                params![device, csr_hash.map(|h| &h[..])],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or(Forbidden)?;
         let (renewal, recovery) = if allow_expired_recovery {
-            if !all_certificates_expired_unrevoked(&tx, device)? {
+            if !all_certificates_expired_unrevoked(&tx, device, &user)? {
                 return Err(Forbidden);
             }
             (false, true)
+        } else if csr_hash.is_none() {
+            // Self-service tickets without pre-approved CSR only cover initial enrollment
+            // (or explicit expired recovery above); mTLS renewal still requires a pinned CSR.
+            if has_cert {
+                return Err(Forbidden);
+            }
+            (false, false)
         } else {
             (has_cert, false)
         };
@@ -258,7 +328,7 @@ impl Store {
              VALUES (?1,?2,?3,?4,?5,?6,?7,unixepoch(),unixepoch()+?8)",
             params![
                 &Sha256::digest(token)[..],
-                csr_hash,
+                csr_hash.map(|h| &h[..]),
                 device,
                 user,
                 actor,
@@ -268,9 +338,15 @@ impl Store {
             ],
         )?)?;
         let reason = if recovery {
-            "recovery"
+            if csr_hash.is_none() {
+                "self_recovery"
+            } else {
+                "recovery"
+            }
         } else if renewal {
             "renewal"
+        } else if csr_hash.is_none() {
+            "self_initial"
         } else {
             "initial"
         };
@@ -300,17 +376,17 @@ impl Store {
         let token_hash = Sha256::digest(token);
         let mut invite = Invitation::authorize(&tx, &token_hash, csr_hash, current.is_some())?;
         let prior = current.map(|peer| invite.prior(&tx, peer)).transpose()?;
-        if let Some(der) = invite.replay(&tx, &token_hash, issuer_id, prior.as_deref())? {
+        if let Some(der) = invite.replay(&tx, &token_hash, csr_hash, issuer_id, prior.as_deref())? {
             return Ok(der);
         }
         if prior.is_none() {
             if invite.recovery {
-                if !all_certificates_expired_unrevoked(&tx, &invite.device)? {
+                if !all_certificates_expired_unrevoked(&tx, &invite.device, &invite.user)? {
                     return Err(Forbidden);
                 }
             } else if tx
-                .prepare("SELECT 1 FROM certificates WHERE device_id=?1")?
-                .exists([&invite.device])?
+                .prepare("SELECT 1 FROM certificates WHERE device_id=?1 AND user_id=?2")?
+                .exists(params![&invite.device, &invite.user])?
             {
                 return Err(Forbidden);
             }
@@ -394,6 +470,7 @@ mod tests {
         crate::migrate_v11(&mut db)?;
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
+        crate::migrate_v14(&mut db)?;
         let store = Store(db);
         store.0.execute_batch(
             "INSERT INTO users VALUES ('u','user','active');

@@ -604,7 +604,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        14
+        15
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -770,6 +770,7 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
          DROP TRIGGER keep_enforcement_observation;
          DROP TRIGGER fixed_enforcement_observation;
          DROP TABLE enforcement_observations;
+         DROP TRIGGER check_issuance_csr;
          DROP TRIGGER fixed_invitation_recovery;
          DROP TABLE enrollment_invitations;
          ALTER TABLE old_invitations RENAME TO enrollment_invitations;
@@ -783,7 +784,7 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        14
+        15
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -826,9 +827,157 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        14
+        15
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn device_reassignment_revokes_former_owner_and_allows_self_service_reenrollment() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!(
+        "radix-reassign-self-enroll-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [1u8; 32];
+    let viewer = [2u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    store
+        .create_user_as(OperatorAuth::Token(&admin), "alice", "Alice Lin")
+        .unwrap();
+    store
+        .create_user_as(OperatorAuth::Token(&admin), "bob", "Bob Chen")
+        .unwrap();
+    store
+        .create_device_as(
+            OperatorAuth::Token(&admin),
+            "laptop-1",
+            "alice",
+            10,
+            Some("Shared Laptop"),
+            Some("laptop"),
+        )
+        .unwrap();
+
+    let ticket_a = [0x11u8; 32];
+    assert_eq!(
+        store.invite_ticket_as(
+            OperatorAuth::Token(&viewer),
+            "laptop-1",
+            &ticket_a,
+            600,
+            false
+        ),
+        Err(EnrollmentError::Forbidden)
+    );
+    assert_eq!(
+        store.reassign_device_as(OperatorAuth::Token(&viewer), "laptop-1", "bob"),
+        Err(ConsoleError::Forbidden)
+    );
+
+    store
+        .invite_ticket_as(
+            OperatorAuth::Token(&admin),
+            "laptop-1",
+            &ticket_a,
+            600,
+            false,
+        )
+        .unwrap();
+    let info = store.lookup_self_enrollment(&ticket_a).unwrap();
+    assert_eq!(info.device_id, "laptop-1");
+    assert_eq!(info.owner_username, "Alice Lin");
+    assert_eq!(info.vlan, 10);
+
+    let csr_1 = [0xAAu8; 32];
+    let der_1 = vec![0x30; 48];
+    let issued_1 = store
+        .issue(&ticket_a, &csr_1, "issuer-a", None, || {
+            Ok(IssuedCertificate {
+                serial: vec![1],
+                der: der_1.clone(),
+                not_before: 0,
+                not_after: i64::MAX,
+            })
+        })
+        .unwrap();
+    assert_eq!(issued_1, der_1);
+
+    assert_eq!(
+        store.lookup_self_enrollment(&ticket_a),
+        Err(EnrollmentError::Forbidden)
+    );
+    let csr_2 = [0xBBu8; 32];
+    assert_eq!(
+        store.issue(&ticket_a, &csr_2, "issuer-a", None, || unreachable!()),
+        Err(EnrollmentError::Forbidden)
+    );
+    assert_eq!(
+        store
+            .issue(&ticket_a, &csr_1, "issuer-a", None, || unreachable!())
+            .unwrap(),
+        der_1
+    );
+
+    let revoked_count = store
+        .reassign_device_as(OperatorAuth::Token(&admin), "laptop-1", "bob")
+        .unwrap();
+    assert_eq!(revoked_count, 1);
+
+    let hist_owner: String = store.0.query_row(
+        "SELECT user_id FROM certificates WHERE device_id='laptop-1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hist_owner, "alice");
+    let dev = store
+        .console_devices(OperatorAuth::Token(&admin), None, Some("laptop-1"), 10)
+        .unwrap();
+    assert_eq!(dev[0].owner_id, "bob");
+    assert_eq!(dev[0].readiness, ConsoleReadiness::NoCertificate);
+
+    let ticket_b = [0x22u8; 32];
+    store
+        .invite_ticket_as(
+            OperatorAuth::Token(&admin),
+            "laptop-1",
+            &ticket_b,
+            600,
+            false,
+        )
+        .unwrap();
+    let der_2 = vec![0x31; 48];
+    let issued_2 = store
+        .issue(&ticket_b, &csr_2, "issuer-a", None, || {
+            Ok(IssuedCertificate {
+                serial: vec![2],
+                der: der_2.clone(),
+                not_before: 0,
+                not_after: i64::MAX,
+            })
+        })
+        .unwrap();
+    assert_eq!(issued_2, der_2);
+
+    let bob_devs = store
+        .console_owner_devices_page(OperatorAuth::Token(&admin), "bob", ConsolePage::first(10))
+        .unwrap();
+    assert_eq!(bob_devs.data.len(), 1);
+    assert_eq!(bob_devs.data[0].readiness, ConsoleReadiness::Ready);
+    let alice_devs = store
+        .console_owner_devices_page(OperatorAuth::Token(&admin), "alice", ConsolePage::first(10))
+        .unwrap();
+    assert!(alice_devs.data.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
     Ok(())
 }
