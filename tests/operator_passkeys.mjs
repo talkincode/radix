@@ -208,9 +208,17 @@ async function capture(name) {
 }
 
 async function accessTicket(width, mobile) {
+  const ticketLayout = async (page) => {
+    await layout(width, page);
+    const wrapped = await inBrowser(() => [...document.querySelectorAll('html[lang="zh-CN"] .rx-panel-head h2')]
+      .filter((heading) => heading.checkVisibility() && heading.innerText.trim().length <= 10
+        && heading.getBoundingClientRect().height > parseFloat(getComputedStyle(heading).lineHeight) + 1)
+      .map((heading) => heading.innerText));
+    assert.deepEqual(wrapped, [], `${page} short headings stay on one line at ${width}px`);
+  };
   await viewport(width, mobile ? 844 : 940, mobile);
   await navigate("/console/", "[data-access-filters]");
-  await layout(width, "Access overview");
+  await ticketLayout("Access overview");
   await capture(`overview-${width}`);
   const toggle = '[data-access-toggle="12"]';
   const target = "#access-inline-12";
@@ -225,7 +233,7 @@ async function accessTicket(width, mobile) {
         && document.querySelector(trigger).getAttribute("aria-expanded") === "true";
     }, toggle, target);
     assert.ok(expanded, "Inspect a rejection without leaving the list or suggesting an unverified owner");
-    await layout(width, page);
+    await ticketLayout(page);
     if (page === "diagnostics") break;
     const minute = await inBrowser((trigger) => {
       const toggle = document.querySelector(trigger);
@@ -239,6 +247,13 @@ async function accessTicket(width, mobile) {
       range.value = "custom";
       range.dispatchEvent(new Event("change"));
       from.value = time.textContent.replace(" ", "T").slice(0, 16);
+      for (const input of [from, to]) {
+        const field = input.closest("label").getBoundingClientRect();
+        const bounds = input.getBoundingClientRect();
+        if (!bounds.width || bounds.left < field.left - 1 || bounds.right > field.right + 1) {
+          throw new Error(`Custom time input ${input.name} must fit its field at ${innerWidth}px`);
+        }
+      }
       form.requestSubmit();
       return time.dateTime.slice(0, 16);
     }, toggle);
@@ -271,7 +286,7 @@ async function accessTicket(width, mobile) {
   });
   assert.ok(search);
   await pageAt("/console/devices", ".rx-device-grid", "verified device in the same minute");
-  await layout(width, "Device overview");
+  await ticketLayout("Device overview");
   assert.ok(await inBrowser(() => {
     const grid = document.querySelector(".rx-device-grid");
     return grid.querySelectorAll(".rx-panel").length === 4

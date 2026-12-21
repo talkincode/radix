@@ -259,8 +259,17 @@ a:not([class*="rx-button"]):hover { text-decoration: underline; text-underline-o
 .rx-pagehead p { margin-top: 3px; color: var(--rx-muted); }
 .rx-panel { min-width: 0; padding: 13px 15px; border: 1px solid var(--rx-line-strong); border-radius: 8px; background: var(--rx-panel); }
 .rx-panel-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.rx-panel-head h2 { display: flex; align-items: center; gap: 8px; }
-.rx-panel-head h2::before { content: ""; flex: 0 0 3px; height: 1em; border-radius: 2px; background: var(--rx-accent); }
+.rx-panel-head h2 { position: relative; padding-inline-start: 11px; max-width: 100%; overflow-wrap: anywhere; }
+.rx-panel-head h2::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: .25em;
+  width: 3px;
+  height: 1em;
+  border-radius: 2px;
+  background: var(--rx-accent);
+}
 .rx-panel-head p { margin-top: 4px; color: var(--rx-muted); font-size: 12px; }
 .rx-panel.rx-stack > .rx-panel-head { margin-bottom: 0; }
 .rx-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
@@ -484,6 +493,13 @@ details[open] > summary { margin-bottom: 8px; }
 @media (pointer: coarse) {
   :is(.rx-button, .rx-input, .rx-select, .rx-nav a, .rx-account-trigger) { min-height: 44px; }
   :is(.rx-input, .rx-select) { font-size: 16px; }
+  /* Let the field track size the native picker, including its padding on iOS. */
+  .rx-field input[type="datetime-local"] {
+    appearance: none;
+    inline-size: auto;
+    justify-self: stretch;
+    box-sizing: border-box;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
