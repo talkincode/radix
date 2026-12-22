@@ -605,6 +605,42 @@ fn compute_checkpoint(conn: &Connection) -> Result<RecoveryCheckpoint, RecoveryE
                     .map_err(|_| RecoveryError::InvalidBackup)?,
             );
         }
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id,user_kind,department,contact,expires_at,profile_version
+                 FROM user_profiles ORDER BY user_id",
+            )
+            .map_err(|_| RecoveryError::InvalidBackup)?;
+        let mut rows = stmt.query([]).map_err(|_| RecoveryError::InvalidBackup)?;
+        while let Some(r) = rows.next().map_err(|_| RecoveryError::InvalidBackup)? {
+            w.feed_str(
+                &r.get::<_, String>(0)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_str(
+                &r.get::<_, String>(1)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+            w.feed_opt_str(
+                r.get::<_, Option<String>>(2)
+                    .map_err(|_| RecoveryError::InvalidBackup)?
+                    .as_deref(),
+            );
+            w.feed_opt_str(
+                r.get::<_, Option<String>>(3)
+                    .map_err(|_| RecoveryError::InvalidBackup)?
+                    .as_deref(),
+            );
+            w.feed_i64(
+                r.get::<_, Option<i64>>(4)
+                    .map_err(|_| RecoveryError::InvalidBackup)?
+                    .unwrap_or(-1),
+            );
+            w.feed_i64(
+                r.get::<_, i64>(5)
+                    .map_err(|_| RecoveryError::InvalidBackup)?,
+            );
+        }
         (history_count, w.finish())
     };
 

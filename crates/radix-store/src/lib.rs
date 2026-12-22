@@ -48,7 +48,7 @@ pub use eap::{EapTrace, Identity, PolicySnapshot};
 mod enrollment;
 pub use enrollment::{EnrollmentError, IssuedCertificate, SelfEnrollmentInfo};
 mod lifecycle;
-pub use lifecycle::ConsoleUser;
+pub use lifecycle::{ConsoleUser, UserKind, UserProfileInput};
 mod maintenance;
 pub use maintenance::{
     RecoveryCheckpoint, RecoveryError, RetentionPolicy, RetentionReport, TraceSequence,
@@ -69,7 +69,8 @@ const MIGRATION_012: &str = include_str!("../migrations/012_recovery_reenrollmen
 const MIGRATION_013: &str = include_str!("../migrations/013_enforcement_observations.sql");
 const MIGRATION_014: &str = include_str!("../migrations/014_external_events.sql");
 const MIGRATION_015: &str = include_str!("../migrations/015_reassignment_and_self_enroll.sql");
-const SCHEMA_VERSION: i64 = 15;
+const MIGRATION_016: &str = include_str!("../migrations/016_user_profiles.sql");
+const SCHEMA_VERSION: i64 = 16;
 
 pub struct Store(Connection);
 
@@ -250,6 +251,10 @@ fn migrate_v14(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
 }
 
+fn migrate_v15(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_016)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -343,6 +348,9 @@ impl Store {
             if current_schema <= 14 {
                 tx.execute_batch(MIGRATION_015)?;
             }
+            if current_schema <= 15 {
+                tx.execute_batch(MIGRATION_016)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -418,6 +426,9 @@ impl Store {
         if version < 15 {
             migrate_v14(&mut db)?;
         }
+        if version < 16 {
+            migrate_v15(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -444,6 +455,7 @@ impl Store {
             "SELECT id,operator_id,label,material,created_at FROM operator_passkeys LIMIT 0",
         )?;
         db.prepare("SELECT device_id,display_name,device_type,profile_version FROM device_profiles LIMIT 0")?;
+        db.prepare("SELECT user_id,user_kind,department,contact,expires_at,profile_version FROM user_profiles LIMIT 0")?;
         db.prepare(
             "SELECT id,cert_id,device_id,nas_id,grant_id,kind,outcome,transport,source,detail,actor,observed_at,recorded_at FROM enforcement_observations LIMIT 0",
         )?;

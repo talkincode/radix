@@ -895,6 +895,35 @@ pub(super) fn chinese(message: &str) -> &str {
         "Revoke old certificates & issue new link" => "确认作废旧证并生成新链接",
         "Previous certificates revoked" => "已自动吊销的旧证书数",
         "Credential replaced after loss" => "已作废旧证并补发领证链接",
+        "Employee" => "员工",
+        "Guest" => "访客",
+        "Contractor" => "外包 / 驻场",
+        "Service account" => "公共 / 哑终端",
+        "All kinds" => "全部类型",
+        "Owner kind" => "持有人类型",
+        "Department" => "部门",
+        "Contact" => "联系方式",
+        "Account validity" => "账号有效期",
+        "Account validity (optional for guests)" => "账号有效期（访客可选填）",
+        "Keep current expiration" => "保持当前到期时间",
+        "No expiration" => "长期有效（无到期）",
+        "24 hours" => "24 小时",
+        "3 days" => "3 天",
+        "7 days" => "7 天",
+        "30 days" => "30 天",
+        "e.g. R&D / Finance" => "例如：研发部 / 财务部",
+        "Phone, email, or extension" => "手机、邮箱或分机号",
+        "Owner name, ID, or department" => "持有人姓名、编号或部门",
+        "One owner can hold multiple devices. Disabling or expiring an owner blocks future access for all of their devices." => {
+            "一位持有人可名下挂多台终端设备；停用或到期后，其名下所有终端均无法继续认证。"
+        }
+        "Create an employee, guest, contractor, or service account before assigning devices." => {
+            "可创建员工、访客、外包或公共账号，并按需设置部门、联系方式和访客有效期。"
+        }
+        "Edit owner profile" => "编辑持有人档案",
+        "Save profile" => "保存档案",
+        "Owner profile saved." => "持有人档案已保存。",
+        "Owner profile updated" => "已更新持有人档案",
         "Device provisioned" => "已开通设备",
         "Storage retention pruned" => "已执行存储留存清理",
         "Enforcement observation recorded" => "已记录执行观测证据",

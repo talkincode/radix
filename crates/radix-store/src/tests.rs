@@ -572,7 +572,12 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
     let approved = store.approve_tls(&token, 0, &digest).unwrap();
     store.0.execute_batch(
         "DROP INDEX trace_access_time;
+         DROP VIEW eap_enrollments;
+         DROP TRIGGER require_active_binding;
+         DROP TABLE user_profiles;
+         CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
          DROP TABLE device_profiles;
+         CREATE VIEW eap_enrollments AS SELECT c.id AS cert_id, c.issuer_id, c.serial, f.fingerprint, c.not_before, c.not_after, u.status='active' AS user_enabled, d.status='active' AS device_enabled, r.cert_id IS NOT NULL AS revoked, p.vlan_id, p.policy_version FROM certificates c JOIN users u ON u.id=c.user_id JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id LEFT JOIN certificate_revocations r ON r.cert_id=c.id LEFT JOIN device_policies p ON p.device_id=c.device_id;
          DROP TABLE operator_passkeys;
          DROP TABLE browser_operators;
          DROP TRIGGER keep_external_event;
@@ -604,7 +609,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        15
+        16
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -686,7 +691,12 @@ fn v10_device_profile_migration_is_atomic_and_preserves_credentials() -> Result<
          INSERT INTO browser_operators VALUES
            ('browser/admin','admin','$argon2id$fixture-password',zeroblob(16),11,0,'admin',31);
          INSERT INTO operator_passkeys VALUES (X'01','browser/admin','Lab key','{}',7);
+         DROP VIEW eap_enrollments;
+         DROP TRIGGER require_active_binding;
+         DROP TABLE user_profiles;
+         CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
          DROP TABLE device_profiles;
+         CREATE VIEW eap_enrollments AS SELECT c.id AS cert_id, c.issuer_id, c.serial, f.fingerprint, c.not_before, c.not_after, u.status='active' AS user_enabled, d.status='active' AS device_enabled, r.cert_id IS NOT NULL AS revoked, p.vlan_id, p.policy_version FROM certificates c JOIN users u ON u.id=c.user_id JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id LEFT JOIN certificate_revocations r ON r.cert_id=c.id LEFT JOIN device_policies p ON p.device_id=c.device_id;
          DROP INDEX trace_access_time;
          CREATE INDEX trace_access_time ON auth_traces(id);
          DROP TRIGGER keep_external_event;
@@ -764,6 +774,11 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
             FOREIGN KEY (device_id,user_id) REFERENCES devices(id,user_id),
             UNIQUE (token_hash,csr_hash)
          ) STRICT;
+         DROP VIEW eap_enrollments;
+         DROP TRIGGER require_active_binding;
+         DROP TABLE user_profiles;
+         CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
+         CREATE VIEW eap_enrollments AS SELECT c.id AS cert_id, c.issuer_id, c.serial, f.fingerprint, c.not_before, c.not_after, u.status='active' AS user_enabled, d.status='active' AS device_enabled, r.cert_id IS NOT NULL AS revoked, p.vlan_id, p.policy_version FROM certificates c JOIN users u ON u.id=c.user_id JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id LEFT JOIN certificate_revocations r ON r.cert_id=c.id LEFT JOIN device_policies p ON p.device_id=c.device_id;
          DROP TRIGGER keep_external_event;
          DROP TRIGGER fixed_external_event;
          DROP TABLE external_events;
@@ -784,7 +799,7 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        15
+        16
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -811,7 +826,8 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
     )?;
     let approval = store.approve_tls(&token, 0, &digest).unwrap();
     store.0.execute_batch(
-        "DROP TRIGGER keep_external_event;
+        "DROP TABLE user_profiles;
+         DROP TRIGGER keep_external_event;
          DROP TRIGGER fixed_external_event;
          DROP TABLE external_events;
          DROP TRIGGER keep_enforcement_observation;
@@ -827,7 +843,7 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        15
+        16
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -976,6 +992,217 @@ fn device_reassignment_revokes_former_owner_and_allows_self_service_reenrollment
         .console_owner_devices_page(OperatorAuth::Token(&admin), "alice", ConsolePage::first(10))
         .unwrap();
     assert!(alice_devs.data.is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn user_profiles_enforce_guest_expiry_pii_redaction_and_rollback() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!("radix-user-profiles-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [1u8; 32];
+    let viewer = [2u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+
+    let now: i64 = store.0.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let guest_exp = now + 3600;
+    let secret_contact = "guest-phone-555-0199@example.com";
+
+    // Reject control characters in department/contact.
+    assert_eq!(
+        store.create_user_with_profile_as(
+            OperatorAuth::Token(&admin),
+            "bad-guest",
+            "Bad Guest",
+            &UserProfileInput {
+                kind: UserKind::Guest,
+                department: Some("Lobby\nBad"),
+                contact: Some(secret_contact),
+                expires_at: Some(guest_exp),
+            },
+        ),
+        Err(ConsoleError::Invalid)
+    );
+
+    // Create a time-bounded guest owner.
+    store
+        .create_user_with_profile_as(
+            OperatorAuth::Token(&admin),
+            "guest-1",
+            "Guest Visitor",
+            &UserProfileInput {
+                kind: UserKind::Guest,
+                department: Some("Partner Team"),
+                contact: Some(secret_contact),
+                expires_at: Some(guest_exp),
+            },
+        )
+        .unwrap();
+
+    // Viewer cannot mutate profile and receives redacted contact=None.
+    assert_eq!(
+        store.update_user_profile_as(
+            OperatorAuth::Token(&viewer),
+            "guest-1",
+            1,
+            &UserProfileInput {
+                kind: UserKind::Employee,
+                department: Some("R&D"),
+                contact: None,
+                expires_at: None,
+            },
+        ),
+        Err(ConsoleError::Forbidden)
+    );
+    let viewer_view = store
+        .console_user_detail(OperatorAuth::Token(&viewer), "guest-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(viewer_view.kind, UserKind::Guest);
+    assert_eq!(viewer_view.department.as_deref(), Some("Partner Team"));
+    assert_eq!(viewer_view.contact, None);
+
+    let admin_view = store
+        .console_user_detail(OperatorAuth::Token(&admin), "guest-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(admin_view.contact.as_deref(), Some(secret_contact));
+    assert_eq!(admin_view.profile_version, 1);
+
+    // Audit log must never contain raw contact PII.
+    let audit_leak: i64 = store.0.query_row(
+        "SELECT count(*) FROM audit_logs WHERE instr(reason, ?1) > 0",
+        [secret_contact],
+        |r| r.get(0),
+    )?;
+    assert_eq!(audit_leak, 0);
+
+    // Stale expected_version fails with Conflict.
+    assert_eq!(
+        store.update_user_profile_as(
+            OperatorAuth::Token(&admin),
+            "guest-1",
+            0,
+            &UserProfileInput::default(),
+        ),
+        Err(ConsoleError::Conflict)
+    );
+
+    // Provision device and verify issuance clamps/enforces guest expiry.
+    store
+        .create_device_as(
+            OperatorAuth::Token(&admin),
+            "guest-laptop",
+            "guest-1",
+            99,
+            Some("Visitor Laptop"),
+            Some("laptop"),
+        )
+        .unwrap();
+    let ticket = [0x55u8; 32];
+    store
+        .invite_ticket_as(
+            OperatorAuth::Token(&admin),
+            "guest-laptop",
+            &ticket,
+            600,
+            false,
+        )
+        .unwrap();
+    let info = store.lookup_self_enrollment(&ticket).unwrap();
+    assert_eq!(info.owner_kind, UserKind::Guest);
+    assert_eq!(info.owner_department.as_deref(), Some("Partner Team"));
+    assert_eq!(info.owner_expires_at, Some(guest_exp));
+
+    // Reject a certificate whose not_after exceeds guest expires_at.
+    let csr = [0x66u8; 32];
+    assert_eq!(
+        store.issue_with_owner_cap(&ticket, &csr, "ca", None, |_| {
+            Ok(IssuedCertificate {
+                serial: vec![1],
+                der: vec![0x30; 48],
+                not_before: now - 10,
+                not_after: guest_exp + 3600,
+            })
+        }),
+        Err(EnrollmentError::Forbidden)
+    );
+
+    // Accept when clamped to guest expires_at.
+    let leaf = store
+        .issue_with_owner_cap(&ticket, &csr, "ca", None, |cap| {
+            assert_eq!(cap, Some(guest_exp));
+            Ok(IssuedCertificate {
+                serial: vec![1],
+                der: vec![0x30; 48],
+                not_before: now - 10,
+                not_after: cap.unwrap(),
+            })
+        })
+        .unwrap();
+    let ident = Identity {
+        issuer_id: "ca",
+        serial: &[1],
+        fingerprint: &Sha256::digest(&leaf),
+    };
+    assert!(store.check_identity(&ident)?.is_ok());
+
+    // After guest expires_at passes, EAP admission immediately denies the certificate.
+    store
+        .update_user_profile_as(
+            OperatorAuth::Token(&admin),
+            "guest-1",
+            1,
+            &UserProfileInput {
+                kind: UserKind::Guest,
+                department: Some("Partner Team"),
+                contact: Some(secret_contact),
+                expires_at: Some(now - 60),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.check_identity(&ident)?, Err("reject_disabled"));
+    let devs = store
+        .console_devices(OperatorAuth::Token(&admin), None, Some("guest-laptop"), 1)
+        .unwrap();
+    assert!(!devs[0].owner_active);
+    assert_eq!(devs[0].owner_kind, UserKind::Guest);
+
+    // Audit failure rolls back profile update cleanly.
+    store.0.execute_batch(
+        "CREATE TEMP TRIGGER skip_up_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action='user_profile_updated'
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    assert_eq!(
+        store.update_user_profile_as(
+            OperatorAuth::Token(&admin),
+            "guest-1",
+            2,
+            &UserProfileInput {
+                kind: UserKind::Employee,
+                department: Some("R&D"),
+                contact: None,
+                expires_at: None,
+            },
+        ),
+        Err(ConsoleError::Storage)
+    );
+    store.0.execute_batch("DROP TRIGGER skip_up_audit")?;
+    let still_guest = store
+        .console_user_detail(OperatorAuth::Token(&admin), "guest-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_guest.kind, UserKind::Guest);
+    assert_eq!(still_guest.profile_version, 2);
 
     drop(store);
     let _ = std::fs::remove_file(&path);

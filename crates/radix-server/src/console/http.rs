@@ -65,6 +65,7 @@ pub(super) enum Endpoint {
 pub(super) enum InventoryRoute {
     CreateUser,
     UserStatus,
+    UserProfile,
     CreateDevice,
     ReassignDevice,
 }
@@ -255,6 +256,7 @@ impl Request {
                 "/console/devices/users/status" | "/console/owners/status" => {
                     Endpoint::Inventory(InventoryRoute::UserStatus)
                 }
+                "/console/owners/profile" => Endpoint::Inventory(InventoryRoute::UserProfile),
                 "/enroll/info" => Endpoint::EnrollInfo,
                 "/enroll/redeem" => Endpoint::EnrollRedeem,
                 "/console/policies/review" => Endpoint::Review(Page::Policies),

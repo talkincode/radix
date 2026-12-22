@@ -83,7 +83,14 @@ def exercise(binary, root, ips):
         ["provision-user", "--database", test.path, "--id", "alice", "--username", "Alice"],
         admin_token,
     ))
-    assert owner == {"id": "alice", "username": "Alice", "status": "active"}
+    assert owner == {
+        "id": "alice",
+        "username": "Alice",
+        "status": "active",
+        "kind": "employee",
+        "department": None,
+        "expires_at": None,
+    }
 
     device_id = "native-laptop-a"
     device = json.loads(must_cli(

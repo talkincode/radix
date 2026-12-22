@@ -1,5 +1,76 @@
 use super::*;
-use radix_store::{ConsoleDeviceAccess, ConsoleEndpoint, ConsoleUser, OperatorLevel};
+use radix_store::{ConsoleDeviceAccess, ConsoleEndpoint, ConsoleUser, OperatorLevel, UserKind};
+
+fn owner_kind_badge(kind: UserKind, expires_at: Option<i64>, locale: Locale) -> String {
+    let tone = match kind {
+        UserKind::Employee => Tone::Neutral,
+        UserKind::Guest => Tone::Warn,
+        UserKind::Contractor => Tone::Info,
+        UserKind::Service => Tone::Neutral,
+    };
+    let mut html = locale.badge(kind.label(), tone);
+    if let Some(exp) = expires_at {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        if exp <= now {
+            let _ = write!(html, " {}", locale.badge("Expired", Tone::Bad));
+        } else {
+            let _ = write!(
+                html,
+                r#"<br><span class="rx-muted">{}</span>"#,
+                record_time(exp, locale)
+            );
+        }
+    }
+    html
+}
+
+fn kind_select(name: &str, current: UserKind, locale: Locale) -> String {
+    let opts: String = UserKind::ALL
+        .into_iter()
+        .map(|k| {
+            let sel = if k == current { " selected" } else { "" };
+            format!(
+                r#"<option value="{}"{sel}>{}</option>"#,
+                k.as_str(),
+                escape(locale.text(k.label()))
+            )
+        })
+        .collect();
+    format!(r#"<select class="rx-input" name="{name}">{opts}</select>"#)
+}
+
+fn expiry_select(current_expires_at: Option<i64>, locale: Locale) -> String {
+    let keep = current_expires_at.map_or_else(String::new, |_| {
+        format!(
+            r#"<option value="keep" selected>{}</option>"#,
+            escape(locale.text("Keep current expiration"))
+        )
+    });
+    let none_sel = if current_expires_at.is_none() {
+        " selected"
+    } else {
+        ""
+    };
+    format!(
+        r#"<select class="rx-input" name="expires_in_secs">
+            {keep}
+            <option value="none"{none_sel}>{no_exp}</option>
+            <option value="86400">{d1}</option>
+            <option value="259200">{d3}</option>
+            <option value="604800">{d7}</option>
+            <option value="2592000">{d30}</option>
+        </select>"#,
+        no_exp = escape(locale.text("No expiration")),
+        d1 = escape(locale.text("24 hours")),
+        d3 = escape(locale.text("3 days")),
+        d7 = escape(locale.text("7 days")),
+        d30 = escape(locale.text("30 days")),
+    )
+}
 
 pub(super) fn owners(
     rows: &[ConsoleUser],
@@ -12,18 +83,58 @@ pub(super) fn owners(
     }
     let locale = context.preferences.locale;
     let is_admin = context.actor.access.level() == OperatorLevel::Admin;
+    let show_contact = context.actor.access.level() != OperatorLevel::Viewer;
     let csrf = context.csrf();
+    let kind_filter_bar = {
+        let current = context.filters.kind;
+        let chip = |val: Option<&str>, label: &str| {
+            let active = current == val;
+            let href = match val {
+                Some(v) => url(Page::Owners, &[("kind", v)]),
+                None => Page::Owners.path().to_owned(),
+            };
+            let class = if active {
+                "rx-button rx-primary"
+            } else {
+                "rx-button rx-quiet"
+            };
+            link(&href, locale.text(label), class)
+        };
+        format!(
+            r#"<div class="rx-actions">{}{}{}{}{}</div>"#,
+            chip(None, "All kinds"),
+            chip(Some("employee"), "Employee"),
+            chip(Some("guest"), "Guest"),
+            chip(Some("contractor"), "Contractor"),
+            chip(Some("service"), "Service account"),
+        )
+    };
     let filter = search_form(
         context,
         Page::Owners,
-        "Owner name or ID",
-        rows.iter()
-            .flat_map(|user| [user.username.as_str(), user.id.as_str()]),
+        "Owner name, ID, or department",
+        rows.iter().flat_map(|user| {
+            [
+                Some(user.username.as_str()),
+                Some(user.id.as_str()),
+                user.department.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+        }),
     );
     let table_html = if is_admin {
         table(
             locale,
-            &["Owner", "Owner ID", "Status", "Devices", "Action"],
+            &[
+                "Owner",
+                "Owner kind",
+                "Department",
+                "Contact",
+                "Status",
+                "Devices",
+                "Action",
+            ],
             rows.iter().map(|user| {
                 let href = context.drill_to(Page::Owners, Page::Owners, ("owner", &user.id));
                 let next = if user.active { "disabled" } else { "active" };
@@ -32,9 +143,20 @@ pub(super) fn owners(
                     r#"<form method="post" action="/console/owners/status" data-console-submit-once>{csrf}<input type="hidden" name="user_id" value="{}"><input type="hidden" name="status" value="{next}"><button class="rx-button rx-quiet" type="submit">{button}</button></form>"#,
                     escape(&user.id),
                 );
-                vec![
+                let owner_cell = format!(
+                    r#"{}<br><span class="rx-muted">{}</span>"#,
                     link(&href, &user.username, ""),
                     code(&user.id),
+                );
+                vec![
+                    owner_cell,
+                    owner_kind_badge(user.kind, user.expires_at, locale),
+                    user.department
+                        .as_deref()
+                        .map_or_else(|| "—".to_owned(), escape),
+                    user.contact
+                        .as_deref()
+                        .map_or_else(|| "—".to_owned(), escape),
                     current::enabled(user.active, locale),
                     user.device_count.to_string(),
                     action,
@@ -42,15 +164,56 @@ pub(super) fn owners(
             }),
             "No owners match this filter.",
         )
+    } else if show_contact {
+        table(
+            locale,
+            &[
+                "Owner",
+                "Owner kind",
+                "Department",
+                "Contact",
+                "Status",
+                "Devices",
+            ],
+            rows.iter().map(|user| {
+                let href = context.drill_to(Page::Owners, Page::Owners, ("owner", &user.id));
+                let owner_cell = format!(
+                    r#"{}<br><span class="rx-muted">{}</span>"#,
+                    link(&href, &user.username, ""),
+                    code(&user.id),
+                );
+                vec![
+                    owner_cell,
+                    owner_kind_badge(user.kind, user.expires_at, locale),
+                    user.department
+                        .as_deref()
+                        .map_or_else(|| "—".to_owned(), escape),
+                    user.contact
+                        .as_deref()
+                        .map_or_else(|| "—".to_owned(), escape),
+                    current::enabled(user.active, locale),
+                    user.device_count.to_string(),
+                ]
+            }),
+            "No owners match this filter.",
+        )
     } else {
         table(
             locale,
-            &["Owner", "Owner ID", "Status", "Devices"],
+            &["Owner", "Owner kind", "Department", "Status", "Devices"],
             rows.iter().map(|user| {
                 let href = context.drill_to(Page::Owners, Page::Owners, ("owner", &user.id));
-                vec![
+                let owner_cell = format!(
+                    r#"{}<br><span class="rx-muted">{}</span>"#,
                     link(&href, &user.username, ""),
                     code(&user.id),
+                );
+                vec![
+                    owner_cell,
+                    owner_kind_badge(user.kind, user.expires_at, locale),
+                    user.department
+                        .as_deref()
+                        .map_or_else(|| "—".to_owned(), escape),
                     current::enabled(user.active, locale),
                     user.device_count.to_string(),
                 ]
@@ -61,8 +224,11 @@ pub(super) fn owners(
     let list_panel = panel(
         locale,
         "Registered owners",
-        "One owner can hold multiple devices. Disabling an owner blocks future access for all of their devices.",
-        &format!("{filter}{table_html}{}", context.pager()),
+        "One owner can hold multiple devices. Disabling or expiring an owner blocks future access for all of their devices.",
+        &format!(
+            r#"<div class="rx-stack">{kind_filter_bar}{filter}{table_html}{}</div>"#,
+            context.pager()
+        ),
     );
     if !is_admin {
         return list_panel;
@@ -72,16 +238,30 @@ pub(super) fn owners(
         <div class="rx-grid">
           <label class="rx-field"><span>{id_label}</span><input class="rx-input rx-code" name="user_id" maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. alice" required></label>
           <label class="rx-field"><span>{name_label}</span><input class="rx-input" name="username" maxlength="128" autocomplete="off" spellcheck="false" placeholder="e.g. Alice Lin" required></label>
+          <label class="rx-field"><span>{kind_label}</span>{kind_field}</label>
+        </div>
+        <div class="rx-grid">
+          <label class="rx-field"><span>{dept_label}</span><input class="rx-input" name="department" maxlength="80" autocomplete="off" placeholder="{dept_ph}"></label>
+          <label class="rx-field"><span>{contact_label}</span><input class="rx-input" name="contact" maxlength="128" autocomplete="off" placeholder="{contact_ph}"></label>
+          <label class="rx-field"><span>{exp_label}</span>{exp_field}</label>
         </div>
         <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form></div>"#,
         id_label = locale.text("Owner ID"),
         name_label = locale.text("Owner name"),
+        kind_label = locale.text("Owner kind"),
+        kind_field = kind_select("kind", UserKind::Employee, locale),
+        dept_label = locale.text("Department"),
+        dept_ph = escape(locale.text("e.g. R&D / Finance")),
+        contact_label = locale.text("Contact"),
+        contact_ph = escape(locale.text("Phone, email, or extension")),
+        exp_label = locale.text("Account validity (optional for guests)"),
+        exp_field = expiry_select(None, locale),
         submit = locale.text("Create owner"),
     );
     let create_panel = panel(
         locale,
         "Add an owner",
-        "Create a person or account before assigning devices to them.",
+        "Create an employee, guest, contractor, or service account before assigning devices.",
         &create_form,
     );
     format!(r#"<div class="rx-stack">{list_panel}{create_panel}</div>"#)
@@ -90,16 +270,35 @@ pub(super) fn owners(
 fn owner_details(owner: &ConsoleUser, devices: &[ConsoleDevice], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let is_admin = context.actor.access.level() == OperatorLevel::Admin;
+    let show_contact = context.actor.access.level() != OperatorLevel::Viewer;
     let csrf = context.csrf();
-    let summary = facts(
-        locale,
-        &[
-            ("Owner name", escape(&owner.username)),
-            ("Owner ID", code(&owner.id)),
-            ("Status", current::enabled(owner.active, locale)),
-            ("Assigned devices", owner.device_count.to_string()),
-        ],
-    );
+    let mut info_rows = vec![
+        ("Owner name", escape(&owner.username)),
+        ("Owner ID", code(&owner.id)),
+        (
+            "Owner kind",
+            owner_kind_badge(owner.kind, owner.expires_at, locale),
+        ),
+        (
+            "Department",
+            owner
+                .department
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), escape),
+        ),
+    ];
+    if show_contact {
+        info_rows.push((
+            "Contact",
+            owner
+                .contact
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), escape),
+        ));
+    }
+    info_rows.push(("Status", current::enabled(owner.active, locale)));
+    info_rows.push(("Assigned devices", owner.device_count.to_string()));
+    let summary = facts(locale, &info_rows);
     let status_action = if is_admin {
         let next = if owner.active { "disabled" } else { "active" };
         let button = locale.text(if owner.active {
@@ -114,11 +313,45 @@ fn owner_details(owner: &ConsoleUser, devices: &[ConsoleDevice], context: &Conte
     } else {
         String::new()
     };
+    let edit_profile = if is_admin {
+        let keep_exp = owner
+            .expires_at
+            .map_or_else(String::new, |ts| hidden("expires_at", &ts.to_string()));
+        format!(
+            r#"<details><summary>{title}</summary><form class="rx-stack" method="post" action="/console/owners/profile" data-console-submit-once>{csrf}
+            <input type="hidden" name="user_id" value="{uid}">
+            <input type="hidden" name="expected_version" value="{ver}">
+            {keep_exp}
+            <div class="rx-grid">
+              <label class="rx-field"><span>{kind_label}</span>{kind_field}</label>
+              <label class="rx-field"><span>{dept_label}</span><input class="rx-input" name="department" maxlength="80" value="{dept}"></label>
+              <label class="rx-field"><span>{contact_label}</span><input class="rx-input" name="contact" maxlength="128" value="{contact}"></label>
+            </div>
+            <div class="rx-grid">
+              <label class="rx-field"><span>{exp_label}</span>{exp_field}</label>
+            </div>
+            <div class="rx-actions"><button class="rx-button rx-primary" type="submit">{submit}</button></div></form></details>"#,
+            title = locale.text("Edit owner profile"),
+            uid = escape(&owner.id),
+            ver = owner.profile_version,
+            kind_label = locale.text("Owner kind"),
+            kind_field = kind_select("kind", owner.kind, locale),
+            dept_label = locale.text("Department"),
+            dept = escape(owner.department.as_deref().unwrap_or("")),
+            contact_label = locale.text("Contact"),
+            contact = escape(owner.contact.as_deref().unwrap_or("")),
+            exp_label = locale.text("Account validity"),
+            exp_field = expiry_select(owner.expires_at, locale),
+            submit = locale.text("Save profile"),
+        )
+    } else {
+        String::new()
+    };
     let info_panel = panel(
         locale,
         "Owner details",
         "Disabling an owner blocks future access without clearing existing revocations.",
-        &format!(r#"<div class="rx-stack">{summary}{status_action}</div>"#),
+        &format!(r#"<div class="rx-stack">{summary}{status_action}{edit_profile}</div>"#),
     );
     let dev_table = table(
         locale,
@@ -215,10 +448,15 @@ pub(super) fn devices(
             let href = context.drill_to(Page::Devices, Page::Devices, ("device", &device.id));
             let owner_href =
                 context.drill_to(Page::Devices, Page::Owners, ("owner", &device.owner_id));
+            let dept_tag = device
+                .owner_department
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" · {}", escape(d)));
             let owner_cell = format!(
-                r#"{} <span class="rx-muted">({})</span><br>{}"#,
+                r#"{} <span class="rx-muted">({}{dept_tag})</span><br>{} {}"#,
                 link(&owner_href, &device.owner_username, ""),
                 code(&device.owner_id),
+                owner_kind_badge(device.owner_kind, None, locale),
                 current::enabled(device.owner_active, locale),
             );
             vec![

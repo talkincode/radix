@@ -30,6 +30,7 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("local_operator_rotated", "Local operator rotated"),
     ("local_operator_status", "Local operator updated"),
     ("user_created", "Owner created"),
+    ("user_profile_updated", "Owner profile updated"),
     ("user_enabled", "Owner enabled"),
     ("user_disabled", "Owner deactivated"),
     ("device_created", "Device provisioned"),

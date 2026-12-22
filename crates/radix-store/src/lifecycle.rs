@@ -1,10 +1,62 @@
 //! Audited lifecycle management for local operator tokens, owners and devices.
 use crate::{
-    ConsoleError, ConsolePage, ConsoleRole, OperatorAuth, Paged, Store, administrator_as,
+    ConsoleError, ConsolePage, ConsoleRole, OperatorAuth, OperatorLevel, Paged, Store,
+    administrator_as,
     console::{check_text, list, profile_field},
 };
 use rusqlite::{ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+
+/// Organizational classification of a device owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserKind {
+    #[default]
+    Employee,
+    Guest,
+    Contractor,
+    Service,
+}
+
+impl UserKind {
+    pub const ALL: [Self; 4] = [Self::Employee, Self::Guest, Self::Contractor, Self::Service];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Employee => "employee",
+            Self::Guest => "guest",
+            Self::Contractor => "contractor",
+            Self::Service => "service",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Employee => "Employee",
+            Self::Guest => "Guest",
+            Self::Contractor => "Contractor",
+            Self::Service => "Service account",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "employee" => Some(Self::Employee),
+            "guest" => Some(Self::Guest),
+            "contractor" => Some(Self::Contractor),
+            "service" => Some(Self::Service),
+            _ => None,
+        }
+    }
+}
+
+/// Optional profile fields supplied when creating or updating a device owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserProfileInput<'a> {
+    pub kind: UserKind,
+    pub department: Option<&'a str>,
+    pub contact: Option<&'a str>,
+    pub expires_at: Option<i64>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleUser {
@@ -12,6 +64,53 @@ pub struct ConsoleUser {
     pub username: String,
     pub active: bool,
     pub device_count: i64,
+    pub kind: UserKind,
+    pub department: Option<String>,
+    /// Populated only for non-Viewer callers to limit PII exposure.
+    pub contact: Option<String>,
+    pub expires_at: Option<i64>,
+    pub profile_version: i64,
+}
+
+struct ValidatedProfile<'a> {
+    department: Option<&'a str>,
+    contact: Option<&'a str>,
+    expires_at: Option<i64>,
+}
+
+fn validate_profile_input<'a>(
+    input: &UserProfileInput<'a>,
+) -> Result<ValidatedProfile<'a>, ConsoleError> {
+    let department = input
+        .department
+        .map(|v| profile_field(v, 80))
+        .transpose()?
+        .flatten();
+    let contact = input
+        .contact
+        .map(|v| profile_field(v, 128))
+        .transpose()?
+        .flatten();
+    if let Some(exp) = input.expires_at
+        && exp <= 0
+    {
+        return Err(ConsoleError::Invalid);
+    }
+    Ok(ValidatedProfile {
+        department,
+        contact,
+        expires_at: input.expires_at,
+    })
+}
+
+fn profile_audit_reason(kind: UserKind, version: i64, expires_at: Option<i64>) -> String {
+    let exp = expires_at.map_or_else(|| "none".to_owned(), |ts| ts.to_string());
+    format!(
+        "kind={} version={} expires_at={}",
+        kind.as_str(),
+        version,
+        exp
+    )
 }
 
 fn valid_id(value: &str, max: usize) -> Result<&str, ConsoleError> {
@@ -207,12 +306,24 @@ impl Store {
         Ok(())
     }
 
-    /// Create an active device owner account.
+    /// Create an active device owner account with default employee profile.
     pub fn create_user_as(
         &mut self,
         auth: OperatorAuth<'_>,
         user_id: &str,
         username: &str,
+    ) -> Result<(), ConsoleError> {
+        self.create_user_with_profile_as(auth, user_id, username, &UserProfileInput::default())
+    }
+
+    /// Create an active device owner account with optional organizational profile metadata.
+    /// Raw contact PII is never written to `audit_logs`.
+    pub fn create_user_with_profile_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        user_id: &str,
+        username: &str,
+        profile: &UserProfileInput<'_>,
     ) -> Result<(), ConsoleError> {
         let tx = self
             .0
@@ -220,6 +331,11 @@ impl Store {
         let actor = administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
         let user_id = valid_id(user_id, 64)?;
         let username = valid_id(username, 128)?;
+        let ValidatedProfile {
+            department,
+            contact,
+            expires_at,
+        } = validate_profile_input(profile)?;
         let inserted = tx.execute(
             "INSERT INTO users(id,username,status) VALUES (?1,?2,'active') ON CONFLICT DO NOTHING",
             params![user_id, username],
@@ -227,9 +343,101 @@ impl Store {
         if inserted != 1 {
             return Err(ConsoleError::Conflict);
         }
-        audit(&tx, &actor, "user_created", user_id, "active")?;
+        let has_extra = profile.kind != UserKind::Employee
+            || department.is_some()
+            || contact.is_some()
+            || expires_at.is_some();
+        if has_extra {
+            tx.execute(
+                "INSERT INTO user_profiles(user_id,user_kind,department,contact,expires_at,profile_version)
+                 VALUES (?1,?2,?3,?4,?5,1)",
+                params![user_id, profile.kind.as_str(), department, contact, expires_at],
+            )?;
+        }
+        audit(&tx, &actor, "user_created", user_id, profile.kind.as_str())?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Update an owner's organizational profile using optimistic concurrency (`expected_version`).
+    /// Raw contact PII is never written to `audit_logs`.
+    pub fn update_user_profile_as(
+        &mut self,
+        auth: OperatorAuth<'_>,
+        user_id: &str,
+        expected_version: i64,
+        profile: &UserProfileInput<'_>,
+    ) -> Result<i64, ConsoleError> {
+        if expected_version < 0 {
+            return Err(ConsoleError::Invalid);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = administrator_as(&tx, auth)?.ok_or(ConsoleError::Forbidden)?;
+        let user_id = valid_id(user_id, 64)?;
+        let ValidatedProfile {
+            department,
+            contact,
+            expires_at,
+        } = validate_profile_input(profile)?;
+        let current_version: i64 = tx
+            .query_row(
+                "SELECT coalesce(p.profile_version,0)
+                 FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id
+                 WHERE u.id=?1",
+                [user_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ConsoleError::Conflict)?;
+        if current_version != expected_version {
+            return Err(ConsoleError::Conflict);
+        }
+        let next_version = current_version
+            .checked_add(1)
+            .ok_or(ConsoleError::Conflict)?;
+        let changed = if current_version == 0 {
+            tx.execute(
+                "INSERT INTO user_profiles(user_id,user_kind,department,contact,expires_at,profile_version)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    user_id,
+                    profile.kind.as_str(),
+                    department,
+                    contact,
+                    expires_at,
+                    next_version
+                ],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE user_profiles
+                 SET user_kind=?2,department=?3,contact=?4,expires_at=?5,profile_version=?6
+                 WHERE user_id=?1 AND profile_version=?7",
+                params![
+                    user_id,
+                    profile.kind.as_str(),
+                    department,
+                    contact,
+                    expires_at,
+                    next_version,
+                    expected_version
+                ],
+            )?
+        };
+        if changed != 1 {
+            return Err(ConsoleError::Conflict);
+        }
+        audit(
+            &tx,
+            &actor,
+            "user_profile_updated",
+            user_id,
+            &profile_audit_reason(profile.kind, next_version, expires_at),
+        )?;
+        tx.commit()?;
+        Ok(next_version)
     }
 
     /// Disable or re-enable a device owner. Disabling blocks new grants without altering revocations.
@@ -298,15 +506,17 @@ impl Store {
             .map(|value| profile_field(value, 40))
             .transpose()?
             .flatten();
-        let owner_active: bool = tx
+        let owner_usable: bool = tx
             .query_row(
-                "SELECT status='active' FROM users WHERE id=?1",
+                "SELECT u.status='active' AND (up.expires_at IS NULL OR unixepoch()<=up.expires_at)
+                 FROM users u LEFT JOIN user_profiles up ON up.user_id=u.id
+                 WHERE u.id=?1",
                 [user_id],
                 |row| row.get(0),
             )
             .optional()?
             .ok_or(ConsoleError::Conflict)?;
-        if !owner_active {
+        if !owner_usable {
             return Err(ConsoleError::Conflict);
         }
         if tx.execute(
@@ -423,29 +633,42 @@ impl Store {
         Ok(revoked)
     }
 
-    /// Fetch one owner record by exact ID.
+    /// Fetch one owner record by exact ID. Redacts contact PII for read-only Viewer callers.
     pub fn console_user_detail<'a>(
         &self,
         auth: impl Into<OperatorAuth<'a>>,
         user_id: &str,
     ) -> Result<Option<ConsoleUser>, ConsoleError> {
         let tx = self.0.unchecked_transaction()?;
-        let _operator =
+        let operator =
             crate::operators::resolve_operator(&tx, auth.into())?.ok_or(ConsoleError::Forbidden)?;
+        let show_contact = operator.access.level() != OperatorLevel::Viewer;
         check_text(Some(user_id))?;
         let row = tx
             .query_row(
-                "SELECT u.id,u.username,u.status='active',count(d.id)
-                 FROM users u LEFT JOIN devices d ON d.user_id=u.id
+                "SELECT u.id,u.username,u.status='active',count(d.id),
+                        coalesce(up.user_kind,'employee'),up.department,
+                        CASE WHEN ?2 THEN up.contact ELSE NULL END,
+                        up.expires_at,coalesce(up.profile_version,0)
+                 FROM users u
+                 LEFT JOIN user_profiles up ON up.user_id=u.id
+                 LEFT JOIN devices d ON d.user_id=u.id
                  WHERE u.id=?1
                  GROUP BY u.id",
-                [user_id],
+                params![user_id, show_contact],
                 |row| {
+                    let kind_str: String = row.get(4)?;
+                    let kind = UserKind::parse(&kind_str).ok_or(rusqlite::Error::InvalidQuery)?;
                     Ok(ConsoleUser {
                         id: row.get(0)?,
                         username: row.get(1)?,
                         active: row.get(2)?,
                         device_count: row.get(3)?,
+                        kind,
+                        department: row.get(5)?,
+                        contact: row.get(6)?,
+                        expires_at: row.get(7)?,
+                        profile_version: row.get(8)?,
                     })
                 },
             )
@@ -461,26 +684,54 @@ impl Store {
         query: Option<&str>,
         window: ConsolePage,
     ) -> Result<Paged<Vec<ConsoleUser>>, ConsoleError> {
+        self.console_users_filtered_page(auth, query, None, window)
+    }
+
+    /// Page registered device owners with optional kind filter. Redacts contact PII for Viewer callers.
+    pub fn console_users_filtered_page<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+        query: Option<&str>,
+        kind_filter: Option<UserKind>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<ConsoleUser>>, ConsoleError> {
         let tx = self.0.unchecked_transaction()?;
-        let _operator =
+        let operator =
             crate::operators::resolve_operator(&tx, auth.into())?.ok_or(ConsoleError::Forbidden)?;
+        let show_contact = operator.access.level() != OperatorLevel::Viewer;
         let (limit, offset) = window.sql()?;
         check_text(query)?;
+        let kind_str = kind_filter.map(UserKind::as_str);
         let rows = list(
             &tx,
-            "SELECT u.id,u.username,u.status='active',count(d.id)
-             FROM users u LEFT JOIN devices d ON d.user_id=u.id
-             WHERE ?1 IS NULL OR instr(lower(u.id),lower(?1))>0
-                OR instr(lower(u.username),lower(?1))>0
+            "SELECT u.id,u.username,u.status='active',count(d.id),
+                    coalesce(up.user_kind,'employee'),up.department,
+                    CASE WHEN ?5 THEN up.contact ELSE NULL END,
+                    up.expires_at,coalesce(up.profile_version,0)
+             FROM users u
+             LEFT JOIN user_profiles up ON up.user_id=u.id
+             LEFT JOIN devices d ON d.user_id=u.id
+             WHERE (?4 IS NULL OR coalesce(up.user_kind,'employee')=?4)
+               AND (?1 IS NULL OR instr(lower(u.id),lower(?1))>0
+                    OR instr(lower(u.username),lower(?1))>0
+                    OR instr(lower(coalesce(up.department,'')),lower(?1))>0
+                    OR (?5 AND instr(lower(coalesce(up.contact,'')),lower(?1))>0))
              GROUP BY u.id
              ORDER BY u.username COLLATE NOCASE,u.id LIMIT ?2 OFFSET ?3",
-            params![query, limit, offset],
+            params![query, limit, offset, kind_str, show_contact],
             |row| {
+                let kind_str: String = row.get(4)?;
+                let kind = UserKind::parse(&kind_str).ok_or(rusqlite::Error::InvalidQuery)?;
                 Ok(ConsoleUser {
                     id: row.get(0)?,
                     username: row.get(1)?,
                     active: row.get(2)?,
                     device_count: row.get(3)?,
+                    kind,
+                    department: row.get(5)?,
+                    contact: row.get(6)?,
+                    expires_at: row.get(7)?,
+                    profile_version: row.get(8)?,
                 })
             },
         )?;
@@ -516,6 +767,7 @@ mod tests {
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
         crate::migrate_v14(&mut db)?;
+        crate::migrate_v15(&mut db)?;
         Ok(Store(db))
     }
 

@@ -1,6 +1,8 @@
 //! Enrollment binds an approved CSR to a device. The HTTPS layer verifies the
 //! CSR signature and, for renewal, the TLS client identity before calling issue.
-use crate::{Identity, OperatorAuth, OperatorCapability, Store, operator_with_capability};
+use crate::{
+    Identity, OperatorAuth, OperatorCapability, Store, UserKind, operator_with_capability,
+};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -27,6 +29,9 @@ pub struct SelfEnrollmentInfo {
     pub display_name: Option<String>,
     pub device_type: Option<String>,
     pub owner_username: String,
+    pub owner_kind: UserKind,
+    pub owner_department: Option<String>,
+    pub owner_expires_at: Option<i64>,
     pub vlan: u16,
     pub expires_at: i64,
 }
@@ -52,6 +57,7 @@ struct Invitation {
     user: String,
     actor: String,
     expires_at: i64,
+    owner_expires_at: Option<i64>,
     recovery: bool,
     self_service: bool,
 }
@@ -104,15 +110,17 @@ impl Invitation {
         renewal: bool,
     ) -> Result<Self> {
         tx.query_row(
-            "SELECT i.device_id,i.user_id,i.actor,i.expires_at,i.recovery,i.csr_hash IS NULL
+            "SELECT i.device_id,i.user_id,i.actor,i.expires_at,up.expires_at,i.recovery,i.csr_hash IS NULL
              FROM enrollment_invitations i
              JOIN local_operators a ON a.id=i.actor AND a.role='admin' AND a.enabled
              JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
              JOIN users u ON u.id=i.user_id AND u.status='active'
+             LEFT JOIN user_profiles up ON up.user_id=u.id
              JOIN device_policies p ON p.device_id=i.device_id
              WHERE i.token_hash=?1 AND (i.csr_hash=?2 OR i.csr_hash IS NULL) AND i.renewal=?3
                AND (NOT ?3 OR (i.recovery=0 AND i.csr_hash IS NOT NULL))
                AND i.created_at<=unixepoch() AND unixepoch()<i.expires_at
+               AND (up.expires_at IS NULL OR unixepoch()<up.expires_at)
                AND NOT EXISTS (SELECT 1 FROM certificate_issuances
                                WHERE csr_hash=?2 AND token_hash<>?1)",
             params![token_hash, csr_hash, renewal],
@@ -122,8 +130,9 @@ impl Invitation {
                     user: row.get(1)?,
                     actor: row.get(2)?,
                     expires_at: row.get(3)?,
-                    recovery: row.get(4)?,
-                    self_service: row.get(5)?,
+                    owner_expires_at: row.get(4)?,
+                    recovery: row.get(5)?,
+                    self_service: row.get(6)?,
                 })
             },
         )
@@ -294,8 +303,10 @@ impl Store {
                 "SELECT d.user_id
                  FROM devices d
                  JOIN users u ON u.id=d.user_id AND u.status='active'
+                 LEFT JOIN user_profiles up ON up.user_id=u.id
                  JOIN device_policies p ON p.device_id=d.id
                  WHERE d.id=?1 AND d.status='active'
+                   AND (up.expires_at IS NULL OR unixepoch()<up.expires_at)
                    AND EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id AND user_id=d.user_id)",
                 [device],
                 |row| row.get(0),
@@ -345,25 +356,34 @@ impl Store {
         let tx = self.0.unchecked_transaction()?;
         let token_hash = Sha256::digest(token);
         tx.query_row(
-            "SELECT i.device_id, pr.display_name, pr.device_type, u.username, p.vlan_id, i.expires_at
+            "SELECT i.device_id, pr.display_name, pr.device_type, u.username,
+                    coalesce(up.user_kind,'employee'), up.department, up.expires_at,
+                    p.vlan_id, i.expires_at
              FROM enrollment_invitations i
              JOIN local_operators a ON a.id=i.actor AND a.role='admin' AND a.enabled
              JOIN devices d ON d.id=i.device_id AND d.user_id=i.user_id AND d.status='active'
              JOIN users u ON u.id=i.user_id AND u.status='active'
-             JOIN device_policies p ON p.device_id=i.device_id
+             LEFT JOIN user_profiles up ON up.user_id=u.id
+             JOIN device_policies p ON p.device_id=d.id
              LEFT JOIN device_profiles pr ON pr.device_id=d.id
              WHERE i.token_hash=?1 AND i.csr_hash IS NULL AND i.renewal=0
                AND i.created_at<=unixepoch() AND unixepoch()<i.expires_at
+               AND (up.expires_at IS NULL OR unixepoch()<up.expires_at)
                AND NOT EXISTS (SELECT 1 FROM certificate_issuances WHERE token_hash=?1)",
             [&token_hash[..]],
             |row| {
+                let kind_str: String = row.get(4)?;
+                let owner_kind = UserKind::parse(&kind_str).ok_or(rusqlite::Error::InvalidQuery)?;
                 Ok(SelfEnrollmentInfo {
                     device_id: row.get(0)?,
                     display_name: row.get(1)?,
                     device_type: row.get(2)?,
                     owner_username: row.get(3)?,
-                    vlan: row.get(4)?,
-                    expires_at: row.get(5)?,
+                    owner_kind,
+                    owner_department: row.get(5)?,
+                    owner_expires_at: row.get(6)?,
+                    vlan: row.get(7)?,
+                    expires_at: row.get(8)?,
                 })
             },
         )
@@ -394,8 +414,10 @@ impl Store {
                         EXISTS (SELECT 1 FROM certificates WHERE device_id=d.id AND user_id=d.user_id)
                  FROM devices d
                  JOIN users u ON u.id=d.user_id AND u.status='active'
+                 LEFT JOIN user_profiles up ON up.user_id=u.id
                  JOIN device_policies p ON p.device_id=d.id
                  WHERE d.id=?1 AND d.status='active'
+                   AND (up.expires_at IS NULL OR unixepoch()<up.expires_at)
                    AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM certificate_issuances WHERE csr_hash=?2))",
                 params![device, csr_hash.map(|h| &h[..])],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -465,6 +487,19 @@ impl Store {
         current: Option<&Identity<'_>>,
         sign: impl FnOnce() -> Result<IssuedCertificate>,
     ) -> Result<Vec<u8>> {
+        self.issue_with_owner_cap(token, csr_hash, issuer_id, current, |_| sign())
+    }
+
+    /// Variant of [`Self::issue`] that passes any owner `expires_at` timestamp to
+    /// the signer so guest certificates can be clamped to the owner's access window.
+    pub fn issue_with_owner_cap(
+        &mut self,
+        token: &[u8; 32],
+        csr_hash: &[u8; 32],
+        issuer_id: &str,
+        current: Option<&Identity<'_>>,
+        sign: impl FnOnce(Option<i64>) -> Result<IssuedCertificate>,
+    ) -> Result<Vec<u8>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -492,9 +527,14 @@ impl Store {
             }
         }
 
-        let leaf = sign()?;
+        let leaf = sign(invite.owner_expires_at)?;
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         if now >= invite.expires_at {
+            return Err(Forbidden);
+        }
+        if let Some(owner_exp) = invite.owner_expires_at
+            && (now >= owner_exp || leaf.not_after > owner_exp)
+        {
             return Err(Forbidden);
         }
         if issuer_id.is_empty() || !(leaf.not_before..leaf.not_after).contains(&now) {
@@ -571,6 +611,7 @@ mod tests {
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
         crate::migrate_v14(&mut db)?;
+        crate::migrate_v15(&mut db)?;
         let store = Store(db);
         store.0.execute_batch(
             "INSERT INTO users VALUES ('u','user','active');

@@ -1,8 +1,8 @@
 //! Public extension surface for downstream editions (idempotent offboarding events
 //! and paginated read-only compliance evidence snapshots).
 use crate::{
-    ConsoleError, EnforcementSummary, OperatorAuth, OperatorCapability, Store, lifecycle::audit,
-    operator_with_capability,
+    ConsoleError, EnforcementSummary, OperatorAuth, OperatorCapability, Store, UserKind,
+    lifecycle::audit, operator_with_capability,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -56,6 +56,8 @@ pub struct EvidenceSnapshotItem {
     pub cursor_id: i64,
     pub device_id: String,
     pub cert_id: String,
+    pub owner_kind: UserKind,
+    pub owner_department: Option<String>,
     pub revoked_at: i64,
     pub reason: String,
     pub outbox_queued_at: Option<i64>,
@@ -257,9 +259,11 @@ impl Store {
 
         let fetch = i64::from(cursor.limit) + 1;
         let mut stmt = tx.prepare(
-            "SELECT r.rowid, c.device_id, r.cert_id, r.revoked_at, r.reason, o.queued_at
+            "SELECT r.rowid, c.device_id, r.cert_id, r.revoked_at, r.reason, o.queued_at,
+                    coalesce(up.user_kind,'employee'), up.department
              FROM certificate_revocations r
              JOIN certificates c ON c.id=r.cert_id
+             LEFT JOIN user_profiles up ON up.user_id=c.user_id
              LEFT JOIN revocation_outbox o ON o.cert_id=r.cert_id
              WHERE r.rowid > ?1
                AND (?2 IS NULL OR c.device_id=?2)
@@ -268,7 +272,17 @@ impl Store {
              ORDER BY r.rowid ASC
              LIMIT ?5",
         )?;
-        let rows: Vec<(i64, String, String, i64, String, Option<i64>)> = stmt
+        struct EvidenceRow {
+            rowid: i64,
+            device_id: String,
+            cert_id: String,
+            revoked_at: i64,
+            reason: String,
+            outbox_queued_at: Option<i64>,
+            owner_kind_str: String,
+            owner_department: Option<String>,
+        }
+        let rows: Vec<EvidenceRow> = stmt
             .query_map(
                 params![
                     cursor.after_id,
@@ -278,14 +292,16 @@ impl Store {
                     fetch
                 ],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
+                    Ok(EvidenceRow {
+                        rowid: r.get(0)?,
+                        device_id: r.get(1)?,
+                        cert_id: r.get(2)?,
+                        revoked_at: r.get(3)?,
+                        reason: r.get(4)?,
+                        outbox_queued_at: r.get(5)?,
+                        owner_kind_str: r.get(6)?,
+                        owner_department: r.get(7)?,
+                    })
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -293,17 +309,18 @@ impl Store {
 
         let has_next = rows.len() > usize::from(cursor.limit);
         let mut items = Vec::with_capacity(rows.len().min(usize::from(cursor.limit)));
-        for (rowid, dev_id, cert_id, revoked_at, reason, outbox_queued_at) in
-            rows.into_iter().take(usize::from(cursor.limit))
-        {
-            let observations = crate::enforcement_obs::latest_for_device(&tx, &dev_id)?;
+        for row in rows.into_iter().take(usize::from(cursor.limit)) {
+            let owner_kind = UserKind::parse(&row.owner_kind_str).ok_or(ConsoleError::Storage)?;
+            let observations = crate::enforcement_obs::latest_for_device(&tx, &row.device_id)?;
             items.push(EvidenceSnapshotItem {
-                cursor_id: rowid,
-                device_id: dev_id,
-                cert_id,
-                revoked_at,
-                reason,
-                outbox_queued_at,
+                cursor_id: row.rowid,
+                device_id: row.device_id,
+                cert_id: row.cert_id,
+                owner_kind,
+                owner_department: row.owner_department,
+                revoked_at: row.revoked_at,
+                reason: row.reason,
+                outbox_queued_at: row.outbox_queued_at,
                 observations,
             });
         }

@@ -283,13 +283,23 @@ impl Issuer {
         &self.id
     }
 
-    pub(crate) fn issue(&self, csr: &[u8]) -> Result<IssuedCertificate, EnrollmentError> {
+    pub(crate) fn issue_with_cap(
+        &self,
+        csr: &[u8],
+        not_after_cap: Option<i64>,
+    ) -> Result<IssuedCertificate, EnrollmentError> {
         let key = verify_csr(csr)?;
         let now = UnixTime::now();
         let start = now.as_secs();
-        let end = (start + LIFETIME).min(self.validity.not_after.to_unix_duration().as_secs());
+        let mut end = (start + LIFETIME).min(self.validity.not_after.to_unix_duration().as_secs());
+        if let Some(cap) = not_after_cap {
+            if cap <= 0 {
+                return Err(Forbidden);
+            }
+            end = end.min(cap as u64);
+        }
         if start < self.validity.not_before.to_unix_duration().as_secs() || start >= end {
-            return Err(Storage);
+            return Err(Forbidden);
         }
         // Fixed-width positive serial with no DER sign padding or leading zeros.
         let mut serial = vec![0; 20];

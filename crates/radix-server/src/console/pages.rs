@@ -18,6 +18,7 @@ mod operators;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Filters<'a> {
     pub(super) owner: Option<&'a str>,
+    pub(super) kind: Option<&'a str>,
     pub(super) device: Option<&'a str>,
     pub(super) session: Option<i64>,
     pub(super) nas: Option<&'a str>,
@@ -44,6 +45,7 @@ impl Filters<'_> {
         let snapshot = self.snapshot.map(|snapshot| snapshot.to_string());
         let fields = [
             ("owner", self.owner),
+            ("kind", self.kind),
             ("device", self.device),
             ("session", session.as_deref()),
             ("nas", self.nas),
@@ -632,7 +634,7 @@ fn code(value: &str) -> String {
     format!("<code class=\"rx-code\">{}</code>", escape(value))
 }
 
-fn url(page: Page, entries: &[(&str, &str)]) -> String {
+pub(super) fn url(page: Page, entries: &[(&str, &str)]) -> String {
     let mut href = page.path().to_owned();
     for (index, (name, value)) in entries.iter().enumerate() {
         href.push(if index == 0 { '?' } else { '&' });
@@ -836,6 +838,9 @@ mod tests {
                     id: "Devices<&>".to_owned(),
                     owner_id: "owner-1".to_owned(),
                     owner_username: "alice".to_owned(),
+                    owner_kind: radix_store::UserKind::Employee,
+                    owner_department: None,
+                    owner_expires_at: None,
                     display_name: None,
                     device_type: None,
                     profile_version: 0,

@@ -291,6 +291,18 @@ enum Action {
     CreateUser {
         user_id: String,
         username: String,
+        kind: radix_store::UserKind,
+        department: Option<String>,
+        contact: Option<String>,
+        expires_at: Option<i64>,
+    },
+    UserProfile {
+        user_id: String,
+        expected_version: i64,
+        kind: radix_store::UserKind,
+        department: Option<String>,
+        contact: Option<String>,
+        expires_at: Option<i64>,
     },
     UserStatus {
         user_id: String,
@@ -316,7 +328,9 @@ enum Action {
 impl Action {
     fn page(&self) -> Page {
         match self {
-            Self::CreateUser { .. } | Self::UserStatus { .. } => Page::Owners,
+            Self::CreateUser { .. } | Self::UserStatus { .. } | Self::UserProfile { .. } => {
+                Page::Owners
+            }
             Self::DeviceProfile { .. }
             | Self::CreateDevice { .. }
             | Self::ReassignDevice { .. } => Page::Devices,
@@ -330,6 +344,7 @@ impl Action {
 enum Applied {
     DeviceProfile(String),
     UserCreated,
+    UserProfileUpdated(String),
     UserStatus(bool),
     DeviceCreated(String),
     DeviceReassigned(String, u64),
@@ -369,8 +384,8 @@ impl SelfEnrollJob {
             })?;
         let csr_hash: [u8; 32] = Sha256::digest(&self.csr_der).into();
         let der = db
-            .issue(&self.token, &csr_hash, self.issuer.id(), None, || {
-                self.issuer.issue(&self.csr_der)
+            .issue_with_owner_cap(&self.token, &csr_hash, self.issuer.id(), None, |cap| {
+                self.issuer.issue_with_cap(&self.csr_der, cap)
             })
             .map_err(|err| match err {
                 EnrollmentError::Forbidden => Error::Forbidden,
@@ -531,9 +546,47 @@ impl Job {
                     replaced_revoked: Some(revoked),
                 })
             }
-            Action::CreateUser { user_id, username } => {
-                db.create_user_as(identity.auth(), user_id, username)?;
+            Action::CreateUser {
+                user_id,
+                username,
+                kind,
+                department,
+                contact,
+                expires_at,
+            } => {
+                db.create_user_with_profile_as(
+                    identity.auth(),
+                    user_id,
+                    username,
+                    &radix_store::UserProfileInput {
+                        kind: *kind,
+                        department: department.as_deref(),
+                        contact: contact.as_deref(),
+                        expires_at: *expires_at,
+                    },
+                )?;
                 Ok(Applied::UserCreated)
+            }
+            Action::UserProfile {
+                user_id,
+                expected_version,
+                kind,
+                department,
+                contact,
+                expires_at,
+            } => {
+                db.update_user_profile_as(
+                    identity.auth(),
+                    user_id,
+                    *expected_version,
+                    &radix_store::UserProfileInput {
+                        kind: *kind,
+                        department: department.as_deref(),
+                        contact: contact.as_deref(),
+                        expires_at: *expires_at,
+                    },
+                )?;
+                Ok(Applied::UserProfileUpdated(user_id.clone()))
             }
             Action::UserStatus { user_id, active } => {
                 db.set_user_status_as(identity.auth(), user_id, *active)?;
@@ -1150,6 +1203,16 @@ impl Console {
                         );
                         Ok(Response::redirect(Page::Owners.path().to_owned()))
                     }
+                    Ok(Applied::UserProfileUpdated(owner_id)) => {
+                        self.sessions().set_notice(
+                            &proof,
+                            Page::Owners,
+                            String::new(),
+                            "Owner profile saved.",
+                        );
+                        let target = pages::url(Page::Owners, &[("owner", &owner_id)]);
+                        Ok(Response::redirect(target))
+                    }
                     Ok(Applied::UserStatus(active)) => {
                         let message = if active {
                             "Owner enabled."
@@ -1262,6 +1325,9 @@ impl Console {
                     "display_name": info.display_name,
                     "device_type": info.device_type,
                     "owner_username": info.owner_username,
+                    "owner_kind": info.owner_kind.as_str(),
+                    "owner_department": info.owner_department,
+                    "owner_expires_at": info.owner_expires_at,
                     "vlan": info.vlan,
                     "expires_at": info.expires_at,
                 }),
@@ -1562,8 +1628,13 @@ impl Console {
                     })
                 }
                 Page::Owners => {
-                    let rows =
-                        db.console_users_page(identity.auth(), query.q.as_deref(), window)?;
+                    let kind_filter = query.kind.as_deref().and_then(radix_store::UserKind::parse);
+                    let rows = db.console_users_filtered_page(
+                        identity.auth(),
+                        query.q.as_deref(),
+                        kind_filter,
+                        window,
+                    )?;
                     let (selected, devices) = if let Some(owner_id) = query.owner.as_deref() {
                         let owner = db
                             .console_user_detail(identity.auth(), owner_id)?
@@ -2080,10 +2151,68 @@ fn device_profile_action(form: &Fields) -> Result<Action> {
     })
 }
 
+fn parse_owner_kind(raw: Option<&str>) -> Result<radix_store::UserKind> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(radix_store::UserKind::Employee),
+        Some(v) => radix_store::UserKind::parse(v).ok_or(Error::Invalid),
+    }
+}
+
+fn optional_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_owner_expiry(expires_in: Option<&str>, expires_at: Option<&str>) -> Result<Option<i64>> {
+    if let Some(raw) = expires_in.map(str::trim).filter(|v| !v.is_empty()) {
+        return match raw {
+            "none" => Ok(None),
+            "keep" => expires_at
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.parse::<i64>()
+                        .ok()
+                        .filter(|ts| *ts > 0)
+                        .ok_or(Error::Invalid)
+                })
+                .transpose(),
+            secs_str => {
+                let secs: u64 = secs_str.parse().map_err(|_| Error::Invalid)?;
+                if !(60..=365 * 86_400).contains(&secs) {
+                    return Err(Error::Invalid);
+                }
+                let now = UnixTime::now().as_secs();
+                Ok(Some((now + secs) as i64))
+            }
+        };
+    }
+    expires_at
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<i64>()
+                .ok()
+                .filter(|ts| *ts > 0)
+                .ok_or(Error::Invalid)
+        })
+        .transpose()
+}
+
 fn inventory_action(route: InventoryRoute, form: &Fields) -> Result<Action> {
     match route {
         InventoryRoute::CreateUser => {
-            if !form.only(&["csrf", "user_id", "username"]) {
+            if !form.only(&[
+                "csrf",
+                "user_id",
+                "username",
+                "kind",
+                "department",
+                "contact",
+                "expires_in_secs",
+                "expires_at",
+            ]) {
                 return Err(Error::Invalid);
             }
             let user_id = form
@@ -2098,7 +2227,57 @@ fn inventory_action(route: InventoryRoute, form: &Fields) -> Result<Action> {
                 .filter(|value| !value.is_empty())
                 .ok_or(Error::Invalid)?
                 .to_owned();
-            Ok(Action::CreateUser { user_id, username })
+            let kind = parse_owner_kind(form.get("kind"))?;
+            let department = optional_trimmed(form.get("department"));
+            let contact = optional_trimmed(form.get("contact"));
+            let expires_at =
+                parse_owner_expiry(form.get("expires_in_secs"), form.get("expires_at"))?;
+            Ok(Action::CreateUser {
+                user_id,
+                username,
+                kind,
+                department,
+                contact,
+                expires_at,
+            })
+        }
+        InventoryRoute::UserProfile => {
+            if !form.only(&[
+                "csrf",
+                "user_id",
+                "expected_version",
+                "kind",
+                "department",
+                "contact",
+                "expires_in_secs",
+                "expires_at",
+            ]) {
+                return Err(Error::Invalid);
+            }
+            let user_id = form
+                .get("user_id")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            let expected_version = form
+                .get("expected_version")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|v| *v >= 0)
+                .ok_or(Error::Invalid)?;
+            let kind = parse_owner_kind(form.get("kind"))?;
+            let department = optional_trimmed(form.get("department"));
+            let contact = optional_trimmed(form.get("contact"));
+            let expires_at =
+                parse_owner_expiry(form.get("expires_in_secs"), form.get("expires_at"))?;
+            Ok(Action::UserProfile {
+                user_id,
+                expected_version,
+                kind,
+                department,
+                contact,
+                expires_at,
+            })
         }
         InventoryRoute::UserStatus => {
             if !form.only(&["csrf", "user_id", "status"]) {
@@ -2243,6 +2422,7 @@ impl AuditMinute {
 #[derive(Clone, Default)]
 struct Query {
     owner: Option<String>,
+    kind: Option<String>,
     device: Option<String>,
     session: Option<i64>,
     nas: Option<String>,
@@ -2264,7 +2444,7 @@ impl Query {
     fn parse(page: Page, fields: &Fields) -> Result<Self> {
         if !fields.only(match page {
             Page::Overview => &["limit", "back"],
-            Page::Owners => &["owner", "q", "limit", "page", "back"],
+            Page::Owners => &["owner", "kind", "q", "limit", "page", "back"],
             Page::Devices => &["device", "q", "status", "limit", "page", "back"],
             Page::Sessions => &[
                 "device",
@@ -2343,8 +2523,13 @@ impl Query {
                     .ok_or(Error::Invalid)
             })
             .transpose()?;
+        let kind = field_id(fields.get("kind"))?;
+        if kind.is_some_and(|k| page != Page::Owners || radix_store::UserKind::parse(k).is_none()) {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             owner: field_id(fields.get("owner"))?.map(str::to_owned),
+            kind: kind.map(str::to_owned),
             device: field_id(fields.get("device"))?.map(str::to_owned),
             session,
             nas: field_id(if page == Page::Diagnostics {
@@ -2383,6 +2568,7 @@ impl Query {
     fn filters(&self) -> Filters<'_> {
         Filters {
             owner: self.owner.as_deref(),
+            kind: self.kind.as_deref(),
             device: self.device.as_deref(),
             session: self.session,
             nas: self.nas.as_deref(),
@@ -2610,6 +2796,9 @@ mod tests {
             active: true,
             owner_id: "u1".to_owned(),
             owner_username: "Alice".to_owned(),
+            owner_kind: radix_store::UserKind::Employee,
+            owner_department: None,
+            owner_expires_at: None,
             owner_active: true,
             vlan: Some(10),
             policy_version: Some(1),
@@ -2640,7 +2829,8 @@ mod tests {
         let create_user = Fields::decode(b"user_id=u1&username=Alice").unwrap();
         assert!(matches!(
             inventory_action(InventoryRoute::CreateUser, &create_user),
-            Ok(Action::CreateUser { user_id, username }) if user_id == "u1" && username == "Alice"
+            Ok(Action::CreateUser { user_id, username, kind: radix_store::UserKind::Employee, .. })
+                if user_id == "u1" && username == "Alice"
         ));
         let bad_vlan = Fields::decode(b"device=d1&user_id=u1&vlan=0").unwrap();
         assert!(matches!(

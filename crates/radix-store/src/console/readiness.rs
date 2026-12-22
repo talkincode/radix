@@ -97,11 +97,17 @@ pub(super) fn certificates(
 }
 
 fn device(row: &Row<'_>) -> rusqlite::Result<ConsoleDevice> {
+    let owner_kind_str: String = row.get("owner_kind")?;
+    let owner_kind =
+        crate::UserKind::parse(&owner_kind_str).ok_or(rusqlite::Error::InvalidQuery)?;
     Ok(ConsoleDevice {
         id: row.get("id")?,
         active: row.get("active")?,
         owner_id: row.get("owner_id")?,
         owner_username: row.get("owner_username")?,
+        owner_kind,
+        owner_department: row.get("owner_department")?,
+        owner_expires_at: row.get("owner_expires_at")?,
         owner_active: row.get("owner_active")?,
         vlan: row.get("vlan_id")?,
         policy_version: row.get("policy_version")?,
@@ -159,7 +165,11 @@ pub(super) fn devices(
         &format!(
             "WITH {CLOCK}, {CERTIFICATES},
              inventory AS (
-                SELECT d.id,d.status='active' AS active,u.id AS owner_id,u.username AS owner_username,u.status='active' AS owner_active,
+                SELECT d.id,d.status='active' AS active,u.id AS owner_id,u.username AS owner_username,
+                       coalesce(up.user_kind,'employee') AS owner_kind,
+                       up.department AS owner_department,
+                       up.expires_at AS owner_expires_at,
+                       (u.status='active' AND (up.expires_at IS NULL OR checked_at<=up.expires_at)) AS owner_active,
                        p.vlan_id,p.policy_version,profile.display_name,profile.device_type,
                        coalesce(profile.profile_version,0) AS profile_version,
                        count(c.cert_rowid) AS total,
@@ -173,6 +183,8 @@ pub(super) fn devices(
                        min(c.not_before) FILTER (WHERE state='pending') AS next_valid_at,
                        max(c.not_after) FILTER (WHERE state IN ('valid','expiring')) AS usable_until
                 FROM devices d JOIN users u ON u.id=d.user_id
+                CROSS JOIN clock
+                LEFT JOIN user_profiles up ON up.user_id=u.id
                 LEFT JOIN device_policies p ON p.device_id=d.id
                 LEFT JOIN device_profiles profile ON profile.device_id=d.id
                 LEFT JOIN records c ON c.device_id=d.id AND c.user_id=d.user_id
@@ -181,6 +193,7 @@ pub(super) fn devices(
                   AND (?2 IS NULL OR instr(lower(d.id),lower(?2))>0
                        OR instr(lower(u.username),lower(?2))>0
                        OR instr(lower(u.id),lower(?2))>0
+                       OR instr(lower(coalesce(up.department,'')),lower(?2))>0
                        OR instr(lower(profile.display_name),lower(?2))>0
                        OR instr(lower(profile.device_type),lower(?2))>0)
                 GROUP BY d.id

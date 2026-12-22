@@ -1198,6 +1198,66 @@ def test_console_provisioning_and_recovery(fixture, ip):
         m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert_2, expected_vlan=15)
         m1.authenticate(fixture.root, db, ip, "TLS1.3", cert=frank_cert, expected="reject_revoked")
 
+        # Verify owner profiles: guest kind, department, contact PII redaction for Viewer,
+        # kind filter, optimistic profile update, and no contact leak in /enroll/info.
+        guest_contact = "visitor-555-0199@example.com"
+        admin.post(
+            "/console/owners/create",
+            user_id="guest-grace",
+            username="Grace Visitor",
+            kind="guest",
+            department="Partner Lobby",
+            contact=guest_contact,
+            expires_in_secs=86400,
+        )
+        _, owners_guest = admin.request("/console/owners?kind=guest")
+        assert "Grace Visitor" in owners_guest and "Partner Lobby" in owners_guest
+        assert guest_contact in owners_guest and "Eve" not in owners_guest
+        _, viewer_owners = viewer.request("/console/owners?kind=guest")
+        assert "Grace Visitor" in viewer_owners and guest_contact not in viewer_owners
+        viewer.post(
+            "/console/owners/profile",
+            user_id="guest-grace",
+            expected_version=1,
+            kind="employee",
+            department="R&D",
+            contact="",
+            expires_in_secs="none",
+            expect=403,
+        )
+        admin.post(
+            "/console/owners/profile",
+            user_id="guest-grace",
+            expected_version=0,
+            kind="employee",
+            department="R&D",
+            contact="",
+            expires_in_secs="none",
+            expect=409,
+        )
+        admin.post(
+            "/console/owners/profile",
+            user_id="guest-grace",
+            expected_version=1,
+            kind="contractor",
+            department="Field Ops",
+            contact=guest_contact,
+            expires_in_secs="keep",
+            expires_at=int(time.time()) + 172800,
+        )
+        _, grace_detail = admin.request("/console/owners?owner=guest-grace")
+        assert "Contractor" in grace_detail and "Field Ops" in grace_detail
+
+        # Provision device for time-bounded owner and verify /enroll/info omits contact PII.
+        admin.post("/console/devices/create", device="grace-tablet", user_id="guest-grace", vlan=99)
+        _, g_rev = admin.post("/console/credentials/review", device="grace-tablet", mode="ticket", ttl_secs=900, expect=200)
+        _, g_iss = admin.post("/console/credentials/apply", confirmation=console.field(g_rev, "confirmation"), expect=200)
+        g_tok = re.search(r"/enroll#([a-f0-9]{64})", g_iss)[1]
+        _, g_info_raw = anon.request("/enroll/info", json_body={"token": g_tok})
+        g_info = json.loads(g_info_raw)
+        assert g_info["owner_kind"] == "contractor" and g_info["owner_department"] == "Field Ops"
+        assert g_info["owner_expires_at"] is not None and guest_contact not in g_info_raw
+
         # Revoke eve-laptop and verify independent enforcement observations render in Console.
         revoke_review = admin.review("enforcement", device="eve-laptop", reason="lost")
         admin.apply("enforcement", revoke_review, expect=303)

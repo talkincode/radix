@@ -120,6 +120,9 @@ pub struct ConsoleDevice {
     pub active: bool,
     pub owner_id: String,
     pub owner_username: String,
+    pub owner_kind: crate::UserKind,
+    pub owner_department: Option<String>,
+    pub owner_expires_at: Option<i64>,
     pub owner_active: bool,
     /// Configured value, including on disabled devices.
     pub vlan: Option<u16>,
@@ -366,7 +369,7 @@ fn audit(
                     'operator_password_reset','operator_password_changed','operator_passkey_added',
                     'operator_passkey_removed','operator_signed_in','device_profile_updated',
                     'local_operator_bootstrapped','local_operator_created','local_operator_rotated',
-                    'local_operator_status','user_created','user_enabled','user_disabled','device_created',
+                    'local_operator_status','user_created','user_enabled','user_disabled','user_profile_updated','device_created',
                     'device_reassigned','credential_replaced','retention_pruned','enforcement_observed','external_event_applied')
          )
          SELECT id,actor,action,target,reason,created_at FROM projected
@@ -1058,6 +1061,7 @@ mod tests {
         crate::migrate_v12(&mut db)?;
         crate::migrate_v13(&mut db)?;
         crate::migrate_v14(&mut db)?;
+        crate::migrate_v15(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",

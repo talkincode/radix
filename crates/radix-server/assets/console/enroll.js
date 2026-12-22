@@ -530,12 +530,28 @@ const RadixEnroll = (() => {
       activeInfo = info;
       const exp = new Date(info.expires_at * 1000).toLocaleString();
       deviceFacts.replaceChildren();
+      const kindLabels = {
+        employee: t("Employee", "员工"),
+        guest: t("Guest", "访客"),
+        contractor: t("Contractor", "外包 / 驻场"),
+        service: t("Service account", "公共 / 哑终端"),
+      };
+      const kindLabel = kindLabels[info.owner_kind] || info.owner_kind || "";
+      const ownerText = [info.owner_username, kindLabel, info.owner_department]
+        .filter(Boolean)
+        .join(" · ");
       const rows = [
         [t("Device", "终端设备"), info.display_name ? `${info.display_name} (${info.device_id})` : info.device_id],
-        [t("Owner", "持有人"), info.owner_username],
+        [t("Owner", "持有人"), ownerText],
         [t("Network VLAN", "分配网络"), `VLAN ${info.vlan}`],
         [t("Link expires", "链接有效期至"), exp],
       ];
+      if (info.owner_expires_at) {
+        rows.push([
+          t("Account valid until", "账号有效期至"),
+          new Date(info.owner_expires_at * 1000).toLocaleString(),
+        ]);
+      }
       for (const [k, v] of rows) {
         const dt = document.createElement("dt");
         dt.textContent = k;

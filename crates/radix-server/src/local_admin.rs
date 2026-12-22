@@ -15,7 +15,7 @@ pub const CREATE_LOCAL: &str = "local-operator-create --database PATH --id ID --
 pub const ROTATE_LOCAL: &str = "local-operator-rotate --database PATH --id ID";
 pub const STATUS_LOCAL: &str =
     "local-operator-status --database PATH --id ID --status enabled|disabled";
-pub const PROVISION_USER: &str = "provision-user --database PATH --id ID --username NAME";
+pub const PROVISION_USER: &str = "provision-user --database PATH --id ID --username NAME [--kind employee|guest|contractor|service] [--department TEXT] [--contact TEXT] [--expires-at UNIX_SECS]";
 pub const USER_STATUS: &str = "user-status --database PATH --id ID --status active|disabled";
 pub const PROVISION_DEVICE: &str = "provision-device --database PATH --id ID --user USER_ID --vlan VLAN [--name NAME] [--type TYPE]";
 
@@ -200,7 +200,18 @@ fn run_status_local(args: &[OsString]) -> ExitCode {
 }
 
 fn run_provision_user(args: &[OsString]) -> ExitCode {
-    let Ok(pairs) = parse_pair_args(args, &["--database", "--id", "--username"]) else {
+    let Ok(pairs) = parse_pair_args(
+        args,
+        &[
+            "--database",
+            "--id",
+            "--username",
+            "--kind",
+            "--department",
+            "--contact",
+            "--expires-at",
+        ],
+    ) else {
         eprintln!("Usage: {PROVISION_USER}");
         return ExitCode::from(2);
     };
@@ -212,16 +223,78 @@ fn run_provision_user(args: &[OsString]) -> ExitCode {
         eprintln!("Usage: {PROVISION_USER}");
         return ExitCode::from(2);
     };
+    let kind = match get(&pairs, "--kind").map(|v| v.to_str()) {
+        None => radix_store::UserKind::Employee,
+        Some(Some(raw)) => match radix_store::UserKind::parse(raw) {
+            Some(parsed) => parsed,
+            None => {
+                eprintln!("Usage: {PROVISION_USER}");
+                return ExitCode::from(2);
+            }
+        },
+        Some(None) => {
+            eprintln!("Usage: {PROVISION_USER}");
+            return ExitCode::from(2);
+        }
+    };
+    let department = match get(&pairs, "--department") {
+        None => None,
+        Some(raw) => match require_non_control(raw) {
+            Some(text) => Some(text),
+            None => {
+                eprintln!("Usage: {PROVISION_USER}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let contact = match get(&pairs, "--contact") {
+        None => None,
+        Some(raw) => match require_non_control(raw) {
+            Some(text) => Some(text),
+            None => {
+                eprintln!("Usage: {PROVISION_USER}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let expires_at = match get(&pairs, "--expires-at") {
+        None => None,
+        Some(raw) => match raw.to_str().and_then(|s| s.parse::<i64>().ok()) {
+            Some(ts) if ts > 0 => Some(ts),
+            _ => {
+                eprintln!("Usage: {PROVISION_USER}");
+                return ExitCode::from(2);
+            }
+        },
+    };
     let result = (|| -> Result<(), &'static str> {
         let admin = operator_token()?;
         let mut store =
             Store::open_existing(Path::new(path)).map_err(|_| "current database unavailable")?;
         store
-            .create_user_as(OperatorAuth::Token(&admin), id, username)
+            .create_user_with_profile_as(
+                OperatorAuth::Token(&admin),
+                id,
+                username,
+                &radix_store::UserProfileInput {
+                    kind,
+                    department,
+                    contact,
+                    expires_at,
+                },
+            )
             .map_err(map_error)?;
+        // Never echo raw contact PII to CLI stdout.
         println!(
             "{}",
-            json!({ "id": id, "username": username, "status": "active" })
+            json!({
+                "id": id,
+                "username": username,
+                "status": "active",
+                "kind": kind.as_str(),
+                "department": department,
+                "expires_at": expires_at,
+            })
         );
         Ok(())
     })();

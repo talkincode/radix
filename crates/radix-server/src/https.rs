@@ -305,12 +305,12 @@ impl ApiJob {
             fingerprint: &peer.fingerprint,
         });
         let csr = &self.request.body;
-        match db.issue(
+        match db.issue_with_owner_cap(
             &self.request.token,
             &Sha256::digest(csr).into(),
             issuer.id(),
             identity.as_ref(),
-            || issuer.issue(csr),
+            |cap| issuer.issue_with_cap(csr, cap),
         ) {
             Ok(der) => Response::Certificate(der),
             Err(EnrollmentError::Forbidden) => Response::Denied,
