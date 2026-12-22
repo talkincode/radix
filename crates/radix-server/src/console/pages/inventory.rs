@@ -591,15 +591,21 @@ fn device_details(
     let mut fields = vec![
         ("Device type", escape(device_type(device, locale))),
         ("Device ID", code(&device.id)),
-        (
-            "Owner account",
+        ("Owner account", {
+            let dept = device
+                .owner_department
+                .as_deref()
+                .map(|d| format!(r#" <span class="rx-muted">{}</span>"#, escape(d)))
+                .unwrap_or_default();
             format!(
-                r#"{} <span class="rx-muted">({})</span> {}"#,
+                r#"{} <span class="rx-muted">({})</span> {} {}{}"#,
                 link(&owner_href, &device.owner_username, ""),
                 code(&device.owner_id),
+                owner_kind_badge(device.owner_kind, device.owner_expires_at, locale),
                 current::enabled(device.owner_active, locale),
-            ),
-        ),
+                dept,
+            )
+        }),
         ("Open bindings", device.open_bindings.to_string()),
     ];
     if let Some(reason) = &device.disabled_reason {
