@@ -1,0 +1,15 @@
+[book]
+title = "Radix Documentation"
+authors = ["talkincode"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/talkincode/radix"
+edit-url-template = "https://github.com/talkincode/radix/edit/main/{path}"

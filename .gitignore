@@ -21,3 +21,7 @@ __pycache__/
 .DS_Store
 /radix.toml
 /loc-memary/
+
+# Generated docs & release artifacts
+/book/
+/dist/

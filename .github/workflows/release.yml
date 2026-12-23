@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - name: Verify tag matches workspace version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "$TAG" = "$VER"
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        run: cargo build --release --locked --bin radix-server
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          ARCHIVE="dist/radix-server-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -C target/release -czf "$ARCHIVE" radix-server
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

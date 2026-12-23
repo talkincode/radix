@@ -1601,11 +1601,11 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radix-policy"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 
 [[package]]
 name = "radix-radius"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "hmac 0.12.1",
  "md-5",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "radix-server"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
  "aws-lc-rs",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "radix-store"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 dependencies = [
  "radix-policy",
  "rusqlite",
