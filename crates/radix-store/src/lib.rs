@@ -39,7 +39,8 @@ pub use enforcement_obs::{
 mod extensions;
 pub use extensions::{
     EvidenceCursor, EvidenceFilter, EvidenceSnapshotItem, EvidenceSnapshotPage, ExternalEventInput,
-    ExternalEventKind, ExternalEventOutcome,
+    ExternalEventKind, ExternalEventOutcome, FleetCertificateRecord, FleetDeviceRecord,
+    FleetRevocationRecord, FleetSyncOutcome, FleetSyncSnapshot, FleetUserRecord,
 };
 mod revocation;
 pub use revocation::{Revocation, RevocationReason, RevokeError};

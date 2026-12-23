@@ -334,6 +334,447 @@ impl Store {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetUserRecord {
+    pub id: String,
+    pub username: String,
+    pub active: bool,
+    pub kind: UserKind,
+    pub department: Option<String>,
+    pub expires_at: Option<i64>,
+    pub profile_version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetDeviceRecord {
+    pub id: String,
+    pub user_id: String,
+    pub active: bool,
+    pub vlan_id: Option<u16>,
+    pub policy_version: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetCertificateRecord {
+    pub id: String,
+    pub issuer_id: String,
+    pub serial: Vec<u8>,
+    pub user_id: String,
+    pub device_id: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub fingerprint: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetRevocationRecord {
+    pub cert_id: String,
+    pub actor: String,
+    pub reason: String,
+    pub revoked_at: i64,
+}
+
+/// Public-key-only identity, device, certificate, and revocation snapshot for
+/// autonomous branch synchronization. Contains no private keys, invitations,
+/// issuance receipts, or raw contact PII.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FleetSyncSnapshot {
+    pub users: Vec<FleetUserRecord>,
+    pub devices: Vec<FleetDeviceRecord>,
+    pub certificates: Vec<FleetCertificateRecord>,
+    pub revocations: Vec<FleetRevocationRecord>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetSyncOutcome {
+    pub users_upserted: u64,
+    pub devices_upserted: u64,
+    pub certs_inserted: u64,
+    pub revocations_applied: u64,
+    pub already_revoked: u64,
+    pub revoked_protected: u64,
+}
+
+impl Store {
+    /// Export a read-only public-key-only snapshot of users (without contact PII),
+    /// devices, certificates/fingerprints, and revocations for branch sync.
+    pub fn export_fleet_snapshot_as<'a>(
+        &self,
+        auth: impl Into<OperatorAuth<'a>>,
+    ) -> Result<FleetSyncSnapshot, ConsoleError> {
+        let tx = self.0.unchecked_transaction()?;
+        operator_with_capability(&tx, auth.into(), OperatorCapability::Audit)?
+            .ok_or(ConsoleError::Forbidden)?;
+
+        let mut users = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT u.id, u.username, u.status='active',
+                        coalesce(up.user_kind,'employee'), up.department,
+                        up.expires_at, coalesce(up.profile_version,1)
+                 FROM users u
+                 LEFT JOIN user_profiles up ON up.user_id=u.id
+                 ORDER BY u.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, username, active, kind_s, department, expires_at, profile_version) = row?;
+                let kind = UserKind::parse(&kind_s).ok_or(ConsoleError::Storage)?;
+                users.push(FleetUserRecord {
+                    id,
+                    username,
+                    active,
+                    kind,
+                    department,
+                    expires_at,
+                    profile_version,
+                });
+            }
+        }
+
+        let mut devices = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT d.id, d.user_id, d.status='active', p.vlan_id, p.policy_version
+                 FROM devices d
+                 LEFT JOIN device_policies p ON p.device_id=d.id
+                 ORDER BY d.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(FleetDeviceRecord {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    active: r.get(2)?,
+                    vlan_id: r.get(3)?,
+                    policy_version: r.get(4)?,
+                })
+            })?;
+            for row in rows {
+                devices.push(row?);
+            }
+        }
+
+        let mut certificates = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT c.id, c.issuer_id, c.serial, c.user_id, c.device_id,
+                        c.not_before, c.not_after, f.fingerprint
+                 FROM certificates c
+                 JOIN certificate_fingerprints f ON f.cert_id=c.id
+                 ORDER BY c.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(FleetCertificateRecord {
+                    id: r.get(0)?,
+                    issuer_id: r.get(1)?,
+                    serial: r.get(2)?,
+                    user_id: r.get(3)?,
+                    device_id: r.get(4)?,
+                    not_before: r.get(5)?,
+                    not_after: r.get(6)?,
+                    fingerprint: r.get(7)?,
+                })
+            })?;
+            for row in rows {
+                certificates.push(row?);
+            }
+        }
+
+        let mut revocations = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT cert_id, actor, reason, revoked_at
+                 FROM certificate_revocations
+                 ORDER BY cert_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(FleetRevocationRecord {
+                    cert_id: r.get(0)?,
+                    actor: r.get(1)?,
+                    reason: r.get(2)?,
+                    revoked_at: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                revocations.push(row?);
+            }
+        }
+
+        Ok(FleetSyncSnapshot {
+            users,
+            devices,
+            certificates,
+            revocations,
+        })
+    }
+
+    /// Atomically import a public-key-only fleet snapshot into an autonomous
+    /// branch store. Enforces monotonic tombstones: already-disabled users or
+    /// devices and already-revoked certificates can never be re-enabled by a
+    /// stale or replayed snapshot.
+    pub fn import_fleet_snapshot_as<'a>(
+        &mut self,
+        auth: impl Into<OperatorAuth<'a>>,
+        snapshot: &FleetSyncSnapshot,
+        default_vlan: Option<u16>,
+    ) -> Result<FleetSyncOutcome, ConsoleError> {
+        if let Some(vlan) = default_vlan
+            && !(1..=4094).contains(&vlan)
+        {
+            return Err(ConsoleError::Invalid);
+        }
+        let caller = auth.into();
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = operator_with_capability(&tx, caller, OperatorCapability::RevokeDevice)?
+            .ok_or(ConsoleError::Forbidden)?;
+        if operator_with_capability(&tx, caller, OperatorCapability::ChangePolicy)?.is_none() {
+            return Err(ConsoleError::Forbidden);
+        }
+
+        let mut outcome = FleetSyncOutcome::default();
+
+        for user in &snapshot.users {
+            valid_text(&user.id, 128)?;
+            valid_text(&user.username, 128)?;
+            if user.profile_version <= 0 {
+                return Err(ConsoleError::Invalid);
+            }
+            if let Some(dept) = user.department.as_deref() {
+                valid_text(dept, 80)?;
+            }
+            if user.expires_at.is_some_and(|ts| ts <= 0) {
+                return Err(ConsoleError::Invalid);
+            }
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT username, status FROM users WHERE id=?1",
+                    [&user.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((existing_name, existing_status)) => {
+                    if existing_name != user.username {
+                        return Err(ConsoleError::Conflict);
+                    }
+                    // Monotonic disablement: never re-enable a locally disabled user.
+                    if existing_status == "disabled" && user.active {
+                        outcome.revoked_protected += 1;
+                    } else if existing_status == "active" && !user.active {
+                        tx.execute(
+                            "UPDATE users SET status='disabled' WHERE id=?1",
+                            [&user.id],
+                        )?;
+                        outcome.users_upserted += 1;
+                    }
+                }
+                None => {
+                    let status = if user.active { "active" } else { "disabled" };
+                    tx.execute(
+                        "INSERT INTO users(id,username,status) VALUES (?1,?2,?3)",
+                        params![user.id, user.username, status],
+                    )?;
+                    outcome.users_upserted += 1;
+                }
+            }
+            let existing_ver: Option<i64> = tx
+                .query_row(
+                    "SELECT profile_version FROM user_profiles WHERE user_id=?1",
+                    [&user.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_ver.is_none_or(|v| user.profile_version > v) {
+                tx.execute(
+                    "INSERT INTO user_profiles(user_id,user_kind,department,contact,expires_at,profile_version)
+                     VALUES (?1,?2,?3,NULL,?4,?5)
+                     ON CONFLICT(user_id) DO UPDATE SET
+                        user_kind=excluded.user_kind,
+                        department=excluded.department,
+                        expires_at=excluded.expires_at,
+                        profile_version=excluded.profile_version",
+                    params![
+                        user.id,
+                        user.kind.as_str(),
+                        user.department,
+                        user.expires_at,
+                        user.profile_version
+                    ],
+                )?;
+            }
+        }
+
+        for device in &snapshot.devices {
+            valid_text(&device.id, 128)?;
+            valid_text(&device.user_id, 128)?;
+            if let Some(vlan) = device.vlan_id
+                && !(1..=4094).contains(&vlan)
+            {
+                return Err(ConsoleError::Invalid);
+            }
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT user_id, status FROM devices WHERE id=?1",
+                    [&device.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((existing_owner, existing_status)) => {
+                    if existing_owner != device.user_id {
+                        return Err(ConsoleError::Conflict);
+                    }
+                    // Monotonic disablement: never re-enable a locally disabled device.
+                    if existing_status == "disabled" && device.active {
+                        outcome.revoked_protected += 1;
+                    } else if existing_status == "active" && !device.active {
+                        tx.execute(
+                            "UPDATE devices SET status='disabled' WHERE id=?1",
+                            [&device.id],
+                        )?;
+                        outcome.devices_upserted += 1;
+                    }
+                }
+                None => {
+                    let status = if device.active { "active" } else { "disabled" };
+                    tx.execute(
+                        "INSERT INTO devices(id,user_id,status) VALUES (?1,?2,?3)",
+                        params![device.id, device.user_id, status],
+                    )?;
+                    outcome.devices_upserted += 1;
+                    if let Some(vlan) = device.vlan_id.or(default_vlan) {
+                        let ver = device.policy_version.unwrap_or(1).max(1);
+                        tx.execute(
+                            "INSERT INTO device_policies(device_id,vlan_id,policy_version)
+                             VALUES (?1,?2,?3)",
+                            params![device.id, vlan, ver],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO policy_history(device_id,policy_version,vlan_id)
+                             VALUES (?1,?2,?3)",
+                            params![device.id, ver, vlan],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        for cert in &snapshot.certificates {
+            valid_text(&cert.id, 128)?;
+            valid_text(&cert.issuer_id, 128)?;
+            valid_text(&cert.user_id, 128)?;
+            valid_text(&cert.device_id, 128)?;
+            if cert.serial.is_empty()
+                || cert.serial.len() > 20
+                || cert.serial[0] == 0
+                || cert.not_after <= cert.not_before
+            {
+                return Err(ConsoleError::Invalid);
+            }
+            let existing: Option<FleetCertificateRecord> = tx
+                .query_row(
+                    "SELECT c.id, c.issuer_id, c.serial, c.user_id, c.device_id,
+                            c.not_before, c.not_after, f.fingerprint
+                     FROM certificates c
+                     JOIN certificate_fingerprints f ON f.cert_id=c.id
+                     WHERE c.id=?1",
+                    [&cert.id],
+                    |r| {
+                        Ok(FleetCertificateRecord {
+                            id: r.get(0)?,
+                            issuer_id: r.get(1)?,
+                            serial: r.get(2)?,
+                            user_id: r.get(3)?,
+                            device_id: r.get(4)?,
+                            not_before: r.get(5)?,
+                            not_after: r.get(6)?,
+                            fingerprint: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            match existing {
+                Some(current) => {
+                    if current != *cert {
+                        return Err(ConsoleError::Conflict);
+                    }
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO certificates(id,issuer_id,serial,user_id,device_id,not_before,not_after)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![
+                            cert.id,
+                            cert.issuer_id,
+                            cert.serial,
+                            cert.user_id,
+                            cert.device_id,
+                            cert.not_before,
+                            cert.not_after
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO certificate_fingerprints(cert_id,fingerprint)
+                         VALUES (?1,?2)",
+                        params![cert.id, cert.fingerprint],
+                    )?;
+                    outcome.certs_inserted += 1;
+                }
+            }
+        }
+
+        for rev in &snapshot.revocations {
+            valid_text(&rev.cert_id, 128)?;
+            valid_text(&rev.actor, 128)?;
+            valid_text(&rev.reason, 256)?;
+            if rev.revoked_at <= 0 {
+                return Err(ConsoleError::Invalid);
+            }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM certificate_revocations WHERE cert_id=?1)",
+                [&rev.cert_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                outcome.already_revoked += 1;
+            } else {
+                tx.execute(
+                    "INSERT INTO certificate_revocations(cert_id,actor,reason,revoked_at)
+                     VALUES (?1,?2,?3,?4)",
+                    params![rev.cert_id, rev.actor, rev.reason, rev.revoked_at],
+                )?;
+                outcome.revocations_applied += 1;
+            }
+        }
+
+        let summary = format!(
+            "users={},devices={},certs={},revoked={},already_revoked={},protected={}",
+            outcome.users_upserted,
+            outcome.devices_upserted,
+            outcome.certs_inserted,
+            outcome.revocations_applied,
+            outcome.already_revoked,
+            outcome.revoked_protected
+        );
+        audit(&tx, &actor, "fleet_snapshot_imported", "fleet", &summary)?;
+
+        tx.commit()?;
+        Ok(outcome)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +1026,148 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audit_page.items.len(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fleet_sync_is_keyless_idempotent_monotonic_and_atomic() {
+        let dir = std::env::temp_dir().join(format!("radix-fleet-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let admin = [0x11; 32];
+        let viewer = [0x22; 32];
+        let mut hub = Store::open(&dir.join("hub.db")).unwrap();
+        let mut branch = Store::open(&dir.join("branch.db")).unwrap();
+        for store in [&mut hub, &mut branch] {
+            store.bootstrap_local_operator("admin-1", &admin).unwrap();
+            store
+                .create_local_operator_as(
+                    OperatorAuth::Token(&admin),
+                    "viewer-1",
+                    ConsoleRole::Viewer,
+                    &viewer,
+                )
+                .unwrap();
+        }
+        hub.create_user_as(OperatorAuth::Token(&admin), "alice", "Alice")
+            .unwrap();
+        hub.create_device_as(
+            OperatorAuth::Token(&admin),
+            "dev-a",
+            "alice",
+            20,
+            None,
+            None,
+        )
+        .unwrap();
+        let now: i64 = hub
+            .0
+            .query_row("SELECT unixepoch()", [], |r| r.get(0))
+            .unwrap();
+        hub.0
+            .execute_batch(&format!(
+                "INSERT INTO certificates VALUES ('c1','ca',X'01','alice','dev-a',{}, {});
+                 INSERT INTO certificate_fingerprints VALUES ('c1', X'{:02x}');",
+                now - 600,
+                now + 3600,
+                0xabu8
+            )
+            .replace(
+                &format!("X'{:02x}'", 0xabu8),
+                &format!("X'{}'", "ab".repeat(32)),
+            ))
+            .unwrap();
+
+        // Viewer can export (Audit) but cannot import (requires RevokeDevice + ChangePolicy).
+        let initial = hub
+            .export_fleet_snapshot_as(OperatorAuth::Token(&viewer))
+            .unwrap();
+        assert_eq!(initial.users.len(), 1);
+        assert_eq!(initial.certificates.len(), 1);
+        assert_eq!(
+            branch.import_fleet_snapshot_as(OperatorAuth::Token(&viewer), &initial, None),
+            Err(ConsoleError::Forbidden)
+        );
+
+        let first = branch
+            .import_fleet_snapshot_as(OperatorAuth::Token(&admin), &initial, None)
+            .unwrap();
+        assert_eq!(first.users_upserted, 1);
+        assert_eq!(first.devices_upserted, 1);
+        assert_eq!(first.certs_inserted, 1);
+
+        // Replaying the same snapshot is idempotent.
+        let replay = branch
+            .import_fleet_snapshot_as(OperatorAuth::Token(&admin), &initial, None)
+            .unwrap();
+        assert_eq!(replay.users_upserted, 0);
+        assert_eq!(replay.certs_inserted, 0);
+
+        // Revoke on hub, export updated snapshot, import into branch.
+        hub.apply_external_event_as(
+            OperatorAuth::Token(&admin),
+            &ExternalEventInput {
+                source: "idp",
+                event_id: "evt-1",
+                sequence: 1,
+                kind: ExternalEventKind::DisableUser,
+                target_id: "alice",
+                reason: "offboarded",
+            },
+        )
+        .unwrap();
+        let revoked_snap = hub
+            .export_fleet_snapshot_as(OperatorAuth::Token(&admin))
+            .unwrap();
+        assert_eq!(revoked_snap.revocations.len(), 1);
+        let applied = branch
+            .import_fleet_snapshot_as(OperatorAuth::Token(&admin), &revoked_snap, None)
+            .unwrap();
+        assert_eq!(applied.revocations_applied, 1);
+
+        // Stale snapshot claiming active user/device must NEVER re-enable them.
+        let protected = branch
+            .import_fleet_snapshot_as(OperatorAuth::Token(&admin), &initial, None)
+            .unwrap();
+        assert!(protected.revoked_protected >= 1);
+        let alice_status: String = branch
+            .0
+            .query_row("SELECT status FROM users WHERE id='alice'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(alice_status, "disabled");
+
+        // Audit failure rolls back import cleanly.
+        let mut bad_snap = revoked_snap.clone();
+        bad_snap.users.push(FleetUserRecord {
+            id: "bob".into(),
+            username: "Bob".into(),
+            active: true,
+            kind: UserKind::Employee,
+            department: None,
+            expires_at: None,
+            profile_version: 1,
+        });
+        branch
+            .0
+            .execute_batch(
+                "CREATE TEMP TRIGGER abort_fleet_audit BEFORE INSERT ON audit_logs
+                 WHEN NEW.action='fleet_snapshot_imported'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            branch.import_fleet_snapshot_as(OperatorAuth::Token(&admin), &bad_snap, None),
+            Err(ConsoleError::Storage)
+        );
+        let bob_exists: bool = branch
+            .0
+            .query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id='bob')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!bob_exists);
 
         let _ = std::fs::remove_dir_all(dir);
     }
