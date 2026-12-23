@@ -1062,6 +1062,7 @@ mod tests {
         crate::migrate_v13(&mut db)?;
         crate::migrate_v14(&mut db)?;
         crate::migrate_v15(&mut db)?;
+        crate::migrate_v16(&mut db)?;
         for (id, role, token) in [("operator", "admin", ADMIN), ("observer", "viewer", VIEWER)] {
             db.execute(
                 "INSERT INTO local_operators VALUES (?1,?2,?3,1)",

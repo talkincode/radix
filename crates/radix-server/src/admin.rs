@@ -13,7 +13,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const MCP: &str = "mcp-stdio --database PATH --token-file PATH";
-pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N";
+pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N [--nas ID]";
 pub const INVITE: &str = "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS [--allow-expired]";
 pub const REVOKE: &str =
     "revoke-device --database PATH --device ID --reason lost|compromised|retired";
@@ -118,8 +118,17 @@ pub fn audit(args: &[OsString]) -> ExitCode {
         eprintln!("Usage: {AUDIT}");
         ExitCode::from(2)
     };
-    let [database, path, address, input, count, n] = args else {
-        return usage();
+    let (database, path, address, input, count, n, nas_id) = match args {
+        [database, path, address, input, count, n] => {
+            (database, path, address, input, count, n, None)
+        }
+        [database, path, address, input, count, n, nas_flag, nas_val] if nas_flag == "--nas" => {
+            let Some(nas) = nas_val.to_str() else {
+                return usage();
+            };
+            (database, path, address, input, count, n, Some(nas))
+        }
+        _ => return usage(),
     };
     if database != "--database" || path.is_empty() || address != "--address" || count != "--limit" {
         return usage();
@@ -131,11 +140,13 @@ pub fn audit(args: &[OsString]) -> ExitCode {
         return usage();
     };
     let result = operator_token().and_then(|token| {
-        crate::management::search(Path::new(path), &token, filter, limit).map_err(|err| match err {
-            AuditError::Forbidden => "permission denied",
-            AuditError::Invalid => "invalid search",
-            AuditError::Storage => "current database unavailable",
-        })
+        crate::management::search_with_nas(Path::new(path), &token, filter, nas_id, limit).map_err(
+            |err| match err {
+                AuditError::Forbidden => "permission denied",
+                AuditError::Invalid => "invalid search",
+                AuditError::Storage => "current database unavailable",
+            },
+        )
     });
     match result {
         Ok(value) => {

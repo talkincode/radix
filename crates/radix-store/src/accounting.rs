@@ -238,6 +238,7 @@ mod tests {
     fn fixture() -> Result<Store> {
         let mut store = legacy()?;
         crate::migrate_v3(&mut store.0)?;
+        crate::migrate_v16(&mut store.0)?;
         Ok(store)
     }
 

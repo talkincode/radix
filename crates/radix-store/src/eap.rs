@@ -36,13 +36,23 @@ struct Policy {
 
 type Decision<T> = std::result::Result<T, &'static str>;
 
-fn policy(db: &Connection, identity: &Identity<'_>) -> Result<Decision<Policy>> {
+fn policy_for_nas(
+    db: &Connection,
+    nas_id: Option<&str>,
+    identity: &Identity<'_>,
+) -> Result<Decision<Policy>> {
     let decision = db
         .query_row(
-            "SELECT cert_id, fingerprint, unixepoch()<not_before, unixepoch()>not_after,
-                user_enabled, device_enabled, revoked, vlan_id, policy_version
-         FROM eap_enrollments WHERE issuer_id=?1 AND serial=?2",
-            params![identity.issuer_id, identity.serial],
+            "SELECT e.cert_id, e.fingerprint, unixepoch()<e.not_before, unixepoch()>e.not_after,
+                e.user_enabled, e.device_enabled, e.revoked,
+                COALESCE(np.vlan_id, e.vlan_id),
+                COALESCE(np.policy_version, e.policy_version)
+         FROM eap_enrollments e
+         JOIN certificates c ON c.id = e.cert_id
+         LEFT JOIN nas_device_policies np
+           ON ?3 IS NOT NULL AND np.nas_id = ?3 AND np.device_id = c.device_id
+         WHERE e.issuer_id=?1 AND e.serial=?2",
+            params![identity.issuer_id, identity.serial, nas_id],
             |row| {
                 let Some(pin) = row.get::<_, Option<Vec<u8>>>(1)? else {
                     return Ok(Err("reject_unregistered"));
@@ -134,7 +144,17 @@ impl Store {
     /// Select the attributes for a pending reply. Pass this snapshot to
     /// `admit_checked` before releasing the reply to the NAS.
     pub fn policy_snapshot(&self, id: &Identity<'_>) -> Result<Decision<PolicySnapshot>> {
-        Ok(policy(&self.0, id)?.map(|p| p.snapshot))
+        Ok(policy_for_nas(&self.0, None, id)?.map(|p| p.snapshot))
+    }
+
+    /// Select the attributes for a pending reply on a specific NAS, applying
+    /// any per-NAS roaming VLAN override before falling back to device_policies.
+    pub fn policy_snapshot_for_nas(
+        &self,
+        nas_id: &str,
+        id: &Identity<'_>,
+    ) -> Result<Decision<PolicySnapshot>> {
+        Ok(policy_for_nas(&self.0, Some(nas_id), id)?.map(|p| p.snapshot))
     }
 
     /// Re-evaluate the credential under the same write lock that commits the
@@ -185,7 +205,7 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let policy = match policy(&tx, id)? {
+        let policy = match policy_for_nas(&tx, Some(t.nas_id), id)? {
             Ok(policy) => policy,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -222,11 +242,14 @@ impl Store {
              JOIN nas_devices n ON n.id=g.nas_id
              JOIN auth_traces t ON t.id=CAST(g.trace_id AS INTEGER) AND t.nas_id=g.nas_id
              JOIN eap_enrollments e ON e.cert_id=g.cert_id
+             JOIN certificates c ON c.id=g.cert_id
+             LEFT JOIN nas_device_policies np ON np.nas_id=g.nas_id AND np.device_id=c.device_id
              WHERE g.nas_id=?1 AND g.id=?2 AND n.enabled AND t.decision='accept'
                AND CAST(t.id AS TEXT)=g.trace_id
                AND e.fingerprint IS NOT NULL AND e.user_enabled AND e.device_enabled
                AND NOT e.revoked AND unixepoch() BETWEEN e.not_before AND e.not_after
-               AND e.policy_version=g.policy_version AND e.vlan_id=g.vlan_id
+               AND COALESCE(np.policy_version, e.policy_version)=g.policy_version
+               AND COALESCE(np.vlan_id, e.vlan_id)=g.vlan_id
                AND NOT EXISTS (SELECT 1 FROM accounting_bindings b
                    WHERE b.grant_id=g.id AND b.closed_at IS NOT NULL)",
             )?
@@ -245,6 +268,7 @@ mod tests {
         crate::migrate_v1(&mut db)?;
         crate::migrate_v2(&mut db)?;
         crate::migrate_v3(&mut db)?;
+        crate::migrate_v16(&mut db)?;
         db.execute_batch(
             "INSERT INTO nas_devices VALUES ('nas',1);
              INSERT INTO users VALUES ('u','user','active');

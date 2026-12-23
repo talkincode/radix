@@ -108,6 +108,7 @@ mod tests {
         crate::migrate_v4(&mut db)?;
         crate::migrate_v5(&mut db)?;
         crate::migrate_v6(&mut db)?;
+        crate::migrate_v16(&mut db)?;
         db.execute_batch(
             "INSERT INTO nas_devices VALUES ('nas',1),('other',1);
              INSERT INTO users VALUES ('u','user','active');

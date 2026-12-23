@@ -106,6 +106,7 @@ impl Store {
         self.search_as(
             OperatorAuth::Token(token),
             filter,
+            None,
             ConsolePage::first(limit),
             false,
         )
@@ -122,19 +123,48 @@ impl Store {
             .map(|page| page.data)
     }
 
+    /// Search redacted acceptance history optionally scoped to one exact NAS ID.
+    /// Useful on hub nodes serving multiple branches with overlapping IPv4 space.
+    pub fn audit_search_for_nas(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        nas_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        if let Some(nas) = nas_id
+            && (nas.is_empty()
+                || nas.len() > 64
+                || !nas
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)))
+        {
+            return Err(AuditError::Invalid);
+        }
+        self.search_as(
+            OperatorAuth::Token(token),
+            filter,
+            nas_id,
+            ConsolePage::first(limit),
+            true,
+        )
+        .map(|page| page.data)
+    }
+
     pub fn audit_search_page_as(
         &self,
         auth: OperatorAuth<'_>,
         filter: AuditFilter,
         window: ConsolePage,
     ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
-        self.search_as(auth, filter, window, true)
+        self.search_as(auth, filter, None, window, true)
     }
 
     fn search_as(
         &self,
         auth: OperatorAuth<'_>,
         filter: AuditFilter,
+        nas_id: Option<&str>,
         window: ConsolePage,
         allow_admin: bool,
     ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
@@ -149,7 +179,7 @@ impl Store {
             return Err(AuditError::Forbidden);
         }
         let (take, skip) = window.sql().map_err(|_| AuditError::Invalid)?;
-        let events = filter.search(&tx, usize::from(take), skip)?;
+        let events = filter.search(&tx, nas_id, usize::from(take), skip)?;
         tx.commit()?;
         Ok(window.finish(events))
     }
@@ -170,6 +200,7 @@ impl AuditFilter {
     fn search(
         self,
         tx: &Transaction<'_>,
+        nas_id: Option<&str>,
         limit: usize,
         mut offset: i64,
     ) -> Result<Vec<AuditEvent>, AuditError> {
@@ -185,9 +216,10 @@ impl AuditFilter {
              CROSS JOIN session_addresses a ON a.grant_id=g.id AND a.family=?1
              LEFT JOIN accounting_bindings b ON b.grant_id=g.id AND b.accept_trace_id=t.id
              LEFT JOIN certificate_revocations r ON r.cert_id=g.cert_id
-             WHERE t.decision='accept' ORDER BY t.id DESC",
+             WHERE t.decision='accept' AND (?2 IS NULL OR t.nas_id=?2)
+             ORDER BY t.id DESC",
         )?;
-        let mut rows = stmt.query([family])?;
+        let mut rows = stmt.query(rusqlite::params![family, nas_id])?;
         let mut events = Vec::<AuditEvent>::with_capacity(limit);
         let mut previous_match = None;
         while let Some(row) = rows.next()? {

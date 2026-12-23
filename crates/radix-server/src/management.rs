@@ -13,8 +13,18 @@ pub(crate) fn search(
     address: AuditFilter,
     limit: u16,
 ) -> Result<Value, AuditError> {
+    search_with_nas(database, token, address, None, limit)
+}
+
+pub(crate) fn search_with_nas(
+    database: &Path,
+    token: &[u8; 32],
+    address: AuditFilter,
+    nas_id: Option<&str>,
+    limit: u16,
+) -> Result<Value, AuditError> {
     let store = Store::open_readonly(database)?;
-    let events = store.audit_search(token, address, limit)?;
+    let events = store.audit_search_for_nas(token, address, nas_id, limit)?;
     Ok(project(events, true))
 }
 

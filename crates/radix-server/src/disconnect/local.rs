@@ -83,49 +83,54 @@ pub(crate) fn start_control(
     config: &Config,
     transport: Option<Arc<Transport>>,
 ) -> Result<(), &'static str> {
-    let Some(target) = &config.radsec_disconnect else {
+    if config.radsec_disconnect.is_empty() {
         return Ok(());
-    };
-    let server = Arc::new(Server {
-        database: config.database.clone(),
-        target: target.clone(),
-        secret: Zeroizing::new(
-            config
-                .nas_secret(&target.nas)
-                .ok_or("missing NAS secret")?
-                .to_vec(),
-        ),
-        transport: transport.ok_or("missing RadSec listener")?,
-    });
-    let path = socket_path(&target.socket)?;
-    let listener = UnixListener::bind(&path).map_err(|_| "RadSec Disconnect socket unavailable")?;
-    let meta = fs::symlink_metadata(&path).map_err(|_| "RadSec Disconnect socket unavailable")?;
-    let socket = SocketFile::new(path, &meta);
-    fs::set_permissions(&socket.path, Permissions::from_mode(0o600))
-        .map_err(|_| "RadSec Disconnect socket unavailable")?;
-    listeners.spawn(async move {
-        let _socket = socket;
-        let capacity = Arc::new(Semaphore::new(LOCAL_LIMIT));
-        let mut sessions = JoinSet::new();
-        loop {
-            let stream = tokio::select! {
-                _=sessions.join_next(), if !sessions.is_empty()=>continue,
-                stream=listener.accept()=>stream?.0,
-            };
-            if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(meta.uid()) {
-                continue;
+    }
+    let transport = transport.ok_or("missing RadSec listener")?;
+    for target in &config.radsec_disconnect {
+        let server = Arc::new(Server {
+            database: config.database.clone(),
+            target: target.clone(),
+            secret: Zeroizing::new(
+                config
+                    .nas_secret(&target.nas)
+                    .ok_or("missing NAS secret")?
+                    .to_vec(),
+            ),
+            transport: transport.clone(),
+        });
+        let path = socket_path(&target.socket)?;
+        let listener =
+            UnixListener::bind(&path).map_err(|_| "RadSec Disconnect socket unavailable")?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|_| "RadSec Disconnect socket unavailable")?;
+        let socket = SocketFile::new(path, &meta);
+        fs::set_permissions(&socket.path, Permissions::from_mode(0o600))
+            .map_err(|_| "RadSec Disconnect socket unavailable")?;
+        listeners.spawn(async move {
+            let _socket = socket;
+            let capacity = Arc::new(Semaphore::new(LOCAL_LIMIT));
+            let mut sessions = JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    _=sessions.join_next(), if !sessions.is_empty()=>continue,
+                    stream=listener.accept()=>stream?.0,
+                };
+                if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(meta.uid()) {
+                    continue;
+                }
+                let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let server = server.clone();
+                let runtime = Handle::current();
+                sessions.spawn_blocking(move || {
+                    let _permit = permit;
+                    serve(stream, &server, &runtime);
+                });
             }
-            let Ok(permit) = capacity.clone().try_acquire_owned() else {
-                continue;
-            };
-            let server = server.clone();
-            let runtime = Handle::current();
-            sessions.spawn_blocking(move || {
-                let _permit = permit;
-                serve(stream, &server, &runtime);
-            });
-        }
-    });
+        });
+    }
     Ok(())
 }
 
@@ -176,6 +181,7 @@ fn dispatch(
     runtime: &Handle,
     conn: &mut AsyncReader<UnixStream>,
 ) -> Result<&'static str, &'static str> {
+    let attempt: Attempt = parse(runtime.block_on(exchange(conn, None))?)?;
     let Prepared {
         key,
         request,
@@ -190,6 +196,7 @@ fn dispatch(
             wire: Wire::RadSec,
         },
         &server.secret,
+        attempt,
         |event| runtime.block_on(exchange(conn, event)),
     )?;
     let database = server.database.clone();
@@ -201,13 +208,25 @@ fn dispatch(
         .map(outcome)
 }
 
-async fn relay(path: &Path, frames: &Frames) -> Result<Value, &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "unavailable")?;
+async fn relay(
+    targets: &[RadSecDisconnectConfig],
+    frames: &Frames,
+) -> Result<Value, &'static str> {
+    let first = frames
+        .recv_timeout(OBSERVATION_TIMEOUT)
+        .map_err(|_| "unknown")?;
+    let attempt: Attempt = parse(first.clone())?;
+    let target = targets
+        .iter()
+        .find(|t| t.nas == attempt.nas)
+        .ok_or("ineligible")?;
+    let path = socket_path(&target.socket)?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| "unavailable")?;
     let uid = effective_uid().map_err(|_| "unavailable")?;
     if !meta.file_type().is_socket() || meta.mode() & 0o7777 != 0o600 || meta.uid() != uid {
         return Err("unavailable");
     }
-    let stream = timeout(OBSERVATION_TIMEOUT, UnixStream::connect(path))
+    let stream = timeout(OBSERVATION_TIMEOUT, UnixStream::connect(&path))
         .await
         .map_err(|_| "unavailable")?
         .map_err(|_| "unavailable")?;
@@ -215,9 +234,6 @@ async fn relay(path: &Path, frames: &Frames) -> Result<Value, &'static str> {
         return Err("unavailable");
     }
     let mut conn = AsyncReader::new(stream);
-    let first = frames
-        .recv_timeout(OBSERVATION_TIMEOUT)
-        .map_err(|_| "unknown")?;
     timeout(OBSERVATION_TIMEOUT, conn.get_mut().write_all(&first))
         .await
         .map_err(|_| "unknown")?
@@ -238,10 +254,10 @@ async fn relay(path: &Path, frames: &Frames) -> Result<Value, &'static str> {
 }
 
 pub(super) fn run(config: &Config) -> ExitCode {
-    let Some(target) = &config.radsec_disconnect else {
+    if config.radsec_disconnect.is_empty() {
         eprintln!("RadSec Disconnect requires explicit configuration");
         return ExitCode::FAILURE;
-    };
+    }
     let runtime = match Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -253,10 +269,7 @@ pub(super) fn run(config: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(async {
-        let path = socket_path(&target.socket)?;
-        relay(&path, &frames()).await
-    });
+    let result = runtime.block_on(relay(&config.radsec_disconnect, &frames()));
     let result = match result {
         Ok(event) if event["event"] == "result" => event,
         Ok(_) => result_event("unknown"),

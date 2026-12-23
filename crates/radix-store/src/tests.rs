@@ -145,6 +145,7 @@ fn lab_store() -> Store {
     migrate_v1(&mut db).unwrap();
     migrate_v2(&mut db).unwrap();
     migrate_v3(&mut db).unwrap();
+    migrate_v16(&mut db).unwrap();
     db.execute_batch(
         "INSERT INTO certificates VALUES
            ('a','issuer-a',x'01','u','d',0,unixepoch()+3600),
@@ -574,6 +575,8 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         "DROP INDEX trace_access_time;
          DROP VIEW eap_enrollments;
          DROP TRIGGER require_active_binding;
+         DROP TABLE nas_policy_history;
+         DROP TABLE nas_device_policies;
          DROP TABLE user_profiles;
          CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
          DROP TABLE device_profiles;
@@ -609,7 +612,7 @@ fn approved_tls_service_upgrades_v8_only_with_matching_digest() -> Result<()> {
         upgraded
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        16
+        17
     );
     drop(upgraded);
     std::fs::remove_dir_all(root).unwrap();
@@ -693,6 +696,8 @@ fn v10_device_profile_migration_is_atomic_and_preserves_credentials() -> Result<
          INSERT INTO operator_passkeys VALUES (X'01','browser/admin','Lab key','{}',7);
          DROP VIEW eap_enrollments;
          DROP TRIGGER require_active_binding;
+         DROP TABLE nas_policy_history;
+         DROP TABLE nas_device_policies;
          DROP TABLE user_profiles;
          CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
          DROP TABLE device_profiles;
@@ -776,6 +781,8 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
          ) STRICT;
          DROP VIEW eap_enrollments;
          DROP TRIGGER require_active_binding;
+         DROP TABLE nas_policy_history;
+         DROP TABLE nas_device_policies;
          DROP TABLE user_profiles;
          CREATE TRIGGER require_active_binding BEFORE INSERT ON grants WHEN NOT EXISTS (SELECT 1 FROM certificates c JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id JOIN users u ON u.id=c.user_id JOIN nas_devices n ON n.id=NEW.nas_id WHERE c.id=NEW.cert_id AND u.status='active' AND d.status='active' AND n.enabled=1 AND NEW.issued_at BETWEEN c.not_before AND c.not_after AND NOT EXISTS (SELECT 1 FROM certificate_revocations r WHERE r.cert_id=c.id)) BEGIN SELECT RAISE(ABORT, 'inactive enrollment or NAS'); END;
          CREATE VIEW eap_enrollments AS SELECT c.id AS cert_id, c.issuer_id, c.serial, f.fingerprint, c.not_before, c.not_after, u.status='active' AS user_enabled, d.status='active' AS device_enabled, r.cert_id IS NOT NULL AS revoked, p.vlan_id, p.policy_version FROM certificates c JOIN users u ON u.id=c.user_id JOIN devices d ON d.id=c.device_id AND d.user_id=c.user_id LEFT JOIN certificate_fingerprints f ON f.cert_id=c.id LEFT JOIN certificate_revocations r ON r.cert_id=c.id LEFT JOIN device_policies p ON p.device_id=c.device_id;
@@ -799,7 +806,7 @@ fn v11_recovery_migration_is_atomic_and_preserves_credentials() -> Result<()> {
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        16
+        17
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -826,7 +833,9 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
     )?;
     let approval = store.approve_tls(&token, 0, &digest).unwrap();
     store.0.execute_batch(
-        "DROP TABLE user_profiles;
+        "DROP TABLE nas_policy_history;
+         DROP TABLE nas_device_policies;
+         DROP TABLE user_profiles;
          DROP TRIGGER keep_external_event;
          DROP TRIGGER fixed_external_event;
          DROP TABLE external_events;
@@ -843,7 +852,7 @@ fn v12_enforcement_observation_migration_is_atomic_and_preserves_credentials() -
         store
             .0
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        16
+        17
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -1203,6 +1212,189 @@ fn user_profiles_enforce_guest_expiry_pii_redaction_and_rollback() -> Result<()>
         .unwrap();
     assert_eq!(still_guest.kind, UserKind::Guest);
     assert_eq!(still_guest.profile_version, 2);
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!("radix-v17-nas-policy-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [0x11u8; 32];
+    let viewer = [0x22u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    store.configure(&[
+        Nas {
+            id: "hq".to_owned(),
+            enabled: true,
+            endpoints: vec!["127.0.0.1".parse().unwrap()],
+        },
+        Nas {
+            id: "branch-a".to_owned(),
+            enabled: true,
+            endpoints: vec!["127.0.0.2".parse().unwrap()],
+        },
+        Nas {
+            id: "branch-b".to_owned(),
+            enabled: true,
+            endpoints: vec!["::1".parse().unwrap()],
+        },
+    ])?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u1','alice','active');
+         INSERT INTO devices VALUES ('d1','u1','active');
+         INSERT INTO certificates VALUES ('c1','ca',x'01','u1','d1',0,unixepoch()+3600);
+         INSERT INTO certificate_fingerprints VALUES ('c1',zeroblob(32));
+         INSERT INTO device_policies VALUES ('d1',20,1);",
+    )?;
+
+    let id = Identity {
+        issuer_id: "ca",
+        serial: &[1],
+        fingerprint: &[0; 32],
+    };
+    // Default fallback before any per-NAS override.
+    assert_eq!(
+        store.policy_snapshot_for_nas("hq", &id)?,
+        Ok(PolicySnapshot {
+            vlan: 20,
+            version: 1
+        })
+    );
+    assert_eq!(
+        store.policy_snapshot_for_nas("branch-a", &id)?,
+        Ok(PolicySnapshot {
+            vlan: 20,
+            version: 1
+        })
+    );
+
+    // Viewer cannot write per-NAS overrides; admin creates override for branch-a.
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&viewer), "branch-a", "d1", 0, 120),
+        Err(PolicyError::Forbidden)
+    );
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 0, 120),
+        Ok(PolicySnapshot {
+            vlan: 120,
+            version: 1
+        })
+    );
+    // Duplicate initial creation fails with Conflict.
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 0, 130),
+        Err(PolicyError::Conflict)
+    );
+    // Unknown NAS or invalid VLAN rejected.
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "missing", "d1", 0, 120),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 1, 0),
+        Err(PolicyError::Invalid)
+    );
+
+    // Roaming resolution: branch-a gets override 120, hq keeps default 20.
+    let snap_a = store.policy_snapshot_for_nas("branch-a", &id)?.unwrap();
+    let snap_hq = store.policy_snapshot_for_nas("hq", &id)?.unwrap();
+    assert_eq!(snap_a.vlan, 120);
+    assert_eq!(snap_hq.vlan, 20);
+
+    // Audit failure rolls back NAS override update cleanly.
+    store.0.execute_batch(
+        "CREATE TEMP TRIGGER abort_nas_policy_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action='nas_policy_set'
+         BEGIN SELECT RAISE(ABORT, 'audit full'); END;",
+    )?;
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 1, 140),
+        Err(PolicyError::Storage)
+    );
+    store.0.execute_batch("DROP TRIGGER abort_nas_policy_audit")?;
+    assert_eq!(
+        store.nas_policy_for_device_as(OperatorAuth::Token(&viewer), "branch-a", "d1"),
+        Ok(Some(PolicySnapshot {
+            vlan: 120,
+            version: 1
+        }))
+    );
+
+    // Admit grants on branch-a and branch-b with overlapping IPv4 192.168.10.5.
+    let trace_a = EapTrace {
+        nas_id: "branch-a",
+        family: 4,
+        identifier: 1,
+        tls_version: Some("TLS1.3"),
+        tls_group: Some("X25519MLKEM768"),
+        mode: "preferred",
+    };
+    let trace_b = EapTrace {
+        nas_id: "branch-b",
+        family: 4,
+        identifier: 2,
+        tls_version: Some("TLS1.3"),
+        tls_group: Some("X25519MLKEM768"),
+        mode: "preferred",
+    };
+    assert!(store.admit_checked_over(&trace_a, &id, "grant-a", snap_a, Transport::Udp)?.is_ok());
+    assert!(store.admit_checked_over(&trace_b, &id, "grant-b", snap_hq, Transport::Udp)?.is_ok());
+    assert!(store.grant_valid("branch-a", "grant-a")?);
+    assert!(store.grant_valid("branch-b", "grant-b")?);
+
+    // Updating branch-a override invalidates replay of grant-a while leaving grant-b valid.
+    assert_eq!(
+        store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 1, 125),
+        Ok(PolicySnapshot {
+            vlan: 125,
+            version: 2
+        })
+    );
+    assert!(!store.grant_valid("branch-a", "grant-a")?);
+    assert!(store.grant_valid("branch-b", "grant-b")?);
+
+    // Default device_policies change remains unaffected by branch-a override grants.
+    assert_eq!(
+        store.change_policy_as(OperatorAuth::Token(&admin), "d1", 1, PolicyAction::Set(25)),
+        Ok(PolicySnapshot {
+            vlan: 25,
+            version: 2
+        })
+    );
+
+    // Record identical IPv4 192.168.10.5 on both branches and verify --nas scoping.
+    store.0.execute_batch(
+        "INSERT INTO session_addresses VALUES ('grant-a',4,x'c0a80a05',32,'acct',100,100,NULL);
+         INSERT INTO session_addresses VALUES ('grant-b',4,x'c0a80a05',32,'acct',100,100,NULL);",
+    )?;
+    let filter: AuditFilter = "192.168.10.0/24".parse().unwrap();
+    let both = store.audit_search_for_nas(&viewer, filter, None, 10).unwrap();
+    assert_eq!(both.len(), 2);
+    let only_a = store
+        .audit_search_for_nas(&viewer, filter, Some("branch-a"), 10)
+        .unwrap();
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].nas_id, "branch-a");
+    assert_eq!(only_a[0].vlan, 120);
+    let only_b = store
+        .audit_search_for_nas(&viewer, filter, Some("branch-b"), 10)
+        .unwrap();
+    assert_eq!(only_b.len(), 1);
+    assert_eq!(only_b[0].nas_id, "branch-b");
+    assert_eq!(only_b[0].vlan, 20);
+    assert_eq!(
+        store.audit_search_for_nas(&viewer, filter, Some("bad nas"), 10),
+        Err(AuditError::Invalid)
+    );
 
     drop(store);
     let _ = std::fs::remove_file(&path);

@@ -510,7 +510,7 @@ async fn serve(config: Config) -> Result<(), &'static str> {
         start_listeners(
             &mut listeners,
             &config.radsec.as_ref().unwrap().bind,
-            TcpService::RadSec(transport.clone(), tx, config.radsec_disconnect.is_some()),
+            TcpService::RadSec(transport.clone(), tx, !config.radsec_disconnect.is_empty()),
             64,
         )?;
     }

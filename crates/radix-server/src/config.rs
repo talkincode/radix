@@ -7,6 +7,22 @@ use std::{
 };
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(item) => vec![item],
+            Self::Many(items) => items,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
@@ -20,8 +36,8 @@ struct File {
     enrollment: Option<EnrollmentConfig>,
     management: Option<MutualTlsConfig>,
     console: Option<ConsoleConfig>,
-    udp_disconnect: Option<UdpDisconnectConfig>,
-    radsec_disconnect: Option<RadSecDisconnectConfig>,
+    udp_disconnect: Option<OneOrMany<UdpDisconnectConfig>>,
+    radsec_disconnect: Option<OneOrMany<RadSecDisconnectConfig>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -180,7 +196,7 @@ pub struct Config {
     pub management: Option<MutualTlsConfig>,
     pub console: Option<ConsoleConfig>,
     pub radsec_pins: HashMap<[u8; 32], String>,
-    pub(crate) radsec_disconnect: Option<RadSecDisconnectConfig>,
+    pub(crate) radsec_disconnect: Vec<RadSecDisconnectConfig>,
     sources: HashMap<IpAddr, usize>,
     secrets: HashMap<String, String>,
 }
@@ -203,7 +219,7 @@ impl Config {
 
     pub(crate) fn load_with_disconnect(
         path: &Path,
-    ) -> Result<(Self, Option<UdpDisconnectConfig>), &'static str> {
+    ) -> Result<(Self, Vec<UdpDisconnectConfig>), &'static str> {
         let text = std::fs::read_to_string(path).map_err(|_| "cannot read configuration")?;
         Self::parse(&text, path.parent().unwrap_or(Path::new(".")), |key| {
             std::env::var(key).ok()
@@ -214,7 +230,7 @@ impl Config {
         text: &str,
         base: &Path,
         secret_value: impl Fn(&str) -> Option<String>,
-    ) -> Result<(Self, Option<UdpDisconnectConfig>), &'static str> {
+    ) -> Result<(Self, Vec<UdpDisconnectConfig>), &'static str> {
         // Do not include TOML fragments, environment names or values in errors.
         let mut file: File =
             toml::from_str(text).map_err(|_| "invalid TOML or configuration fields")?;
@@ -381,11 +397,17 @@ impl Config {
         if file.radsec.is_some() && radsec_pins.is_empty() {
             return Err("RadSec requires an enabled pinned NAS");
         }
-        if let Some(opts) = &file.udp_disconnect {
+        let udp_disconnect = file
+            .udp_disconnect
+            .map(OneOrMany::into_vec)
+            .unwrap_or_default();
+        let mut udp_disconnect_nas = HashSet::new();
+        for opts in &udp_disconnect {
             let registered = sources
                 .get(&opts.endpoint.ip())
                 .is_some_and(|&i| devices[i].id == opts.nas && devices[i].enabled);
             if !registered
+                || !udp_disconnect_nas.insert(opts.nas.as_str())
                 || !valid_source(opts.bind.ip())
                 || opts.endpoint.port() == 0
                 || opts.endpoint == opts.bind
@@ -399,9 +421,16 @@ impl Config {
                 return Err("invalid UDP Disconnect settings");
             }
         }
-        if let Some(opts) = &mut file.radsec_disconnect {
+        let mut radsec_disconnect = file
+            .radsec_disconnect
+            .map(OneOrMany::into_vec)
+            .unwrap_or_default();
+        let mut radsec_disconnect_nas = HashSet::new();
+        let mut radsec_disconnect_sockets = HashSet::new();
+        for opts in &mut radsec_disconnect {
             if !cfg!(unix)
                 || !radsec_pins.values().any(|nas| nas == &opts.nas)
+                || !radsec_disconnect_nas.insert(opts.nas.as_str())
                 || !(1..=253).contains(&opts.nas_identifier.len())
                 || opts.nas_identifier.chars().any(char::is_control)
                 || opts.socket.file_name().is_none()
@@ -409,6 +438,9 @@ impl Config {
                 return Err("invalid RadSec Disconnect settings");
             }
             opts.socket = base.join(&opts.socket);
+            if !radsec_disconnect_sockets.insert(opts.socket.clone()) {
+                return Err("invalid RadSec Disconnect settings");
+            }
         }
         let config = Self {
             require_tls_approval: file.require_tls_approval,
@@ -418,7 +450,7 @@ impl Config {
             management: file.management,
             console: file.console,
             radsec_pins,
-            radsec_disconnect: file.radsec_disconnect,
+            radsec_disconnect,
             auth_bind: file.auth_bind,
             acct_bind: file.acct_bind,
             database: base.join(file.database),
@@ -426,7 +458,7 @@ impl Config {
             sources,
             secrets,
         };
-        Ok((config, file.udp_disconnect))
+        Ok((config, udp_disconnect))
     }
 }
 
@@ -465,7 +497,7 @@ key_file = "web.key"
 
     fn parse_with_disconnect(
         text: &str,
-    ) -> Result<(Config, Option<UdpDisconnectConfig>), &'static str> {
+    ) -> Result<(Config, Vec<UdpDisconnectConfig>), &'static str> {
         Config::parse(text, Path::new("lab"), |name| {
             (name == "TEST_SECRET").then(|| "synthetic-lab-value".to_string())
         })
@@ -525,21 +557,16 @@ radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
     fn disconnect_requires_a_concrete_endpoint_for_the_configured_enabled_nas() {
         let udp =
             include_str!("../../../radix.example.toml").replace("RADIX_LAB_SECRET", "TEST_SECRET");
-        assert!(parse_with_disconnect(&udp).unwrap().1.is_none());
+        assert!(parse_with_disconnect(&udp).unwrap().1.is_empty());
         let valid = format!(
             "{udp}\n[udp_disconnect]\nnas='lab'\nnas_identifier='Router'\nbind='[::1]:0'\nendpoint='[::1]:3799'"
         );
-        let control = parse_with_disconnect(&valid).unwrap().1.unwrap();
-        assert_eq!(control.endpoint, "[::1]:3799".parse().unwrap());
-        assert!(!control.require_accounting_selectors);
+        let controls = parse_with_disconnect(&valid).unwrap().1;
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0].endpoint, "[::1]:3799".parse().unwrap());
+        assert!(!controls[0].require_accounting_selectors);
         let enhanced = format!("{valid}\nrequire_accounting_selectors=true");
-        assert!(
-            parse_with_disconnect(&enhanced)
-                .unwrap()
-                .1
-                .unwrap()
-                .require_accounting_selectors
-        );
+        assert!(parse_with_disconnect(&enhanced).unwrap().1[0].require_accounting_selectors);
         for invalid in [
             valid.replace("nas='lab'", "nas='other'"),
             valid.replace("enabled = true", "enabled = false"),
@@ -554,6 +581,48 @@ radsec_fingerprint = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
                 Some("invalid UDP Disconnect settings")
             );
         }
+    }
+
+    #[test]
+    fn multi_nas_udp_disconnect_routes_and_rejects_duplicates() {
+        let base = r#"
+database = "state.db"
+auth_bind = ["127.0.0.1:1812", "[::1]:1812"]
+acct_bind = ["127.0.0.1:1813", "[::1]:1813"]
+[[nas]]
+id = "branch-a"
+enabled = true
+endpoints = ["127.0.0.1"]
+secret_env = "TEST_SECRET"
+[[nas]]
+id = "branch-b"
+enabled = true
+endpoints = ["::1"]
+secret_env = "TEST_SECRET"
+[[udp_disconnect]]
+nas = "branch-a"
+nas_identifier = "BranchA"
+bind = "127.0.0.1:0"
+endpoint = "127.0.0.1:3799"
+require_accounting_selectors = true
+[[udp_disconnect]]
+nas = "branch-b"
+nas_identifier = "BranchB"
+bind = "[::1]:0"
+endpoint = "[::1]:3799"
+"#;
+        let (_, controls) = parse_with_disconnect(base).unwrap();
+        assert_eq!(controls.len(), 2);
+        assert_eq!(controls[0].nas, "branch-a");
+        assert!(controls[0].require_accounting_selectors);
+        assert_eq!(controls[1].nas, "branch-b");
+        assert!(!controls[1].require_accounting_selectors);
+
+        let dup = base.replace(
+            "nas = \"branch-b\"\nnas_identifier = \"BranchB\"\nbind = \"[::1]:0\"\nendpoint = \"[::1]:3799\"",
+            "nas = \"branch-a\"\nnas_identifier = \"BranchA2\"\nbind = \"127.0.0.1:0\"\nendpoint = \"127.0.0.1:3800\"",
+        );
+        assert_eq!(parse(&dup).err(), Some("invalid UDP Disconnect settings"));
     }
 
     #[test]

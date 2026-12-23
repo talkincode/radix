@@ -32,7 +32,7 @@ pub(crate) fn start_control(
     config: &Config,
     _: Option<std::sync::Arc<crate::radsec::Transport>>,
 ) -> Result<(), &'static str> {
-    if config.radsec_disconnect.is_some() {
+    if !config.radsec_disconnect.is_empty() {
         Err("RadSec Disconnect requires Unix")
     } else {
         Ok(())
@@ -171,9 +171,9 @@ fn prepare(
     database: &Path,
     target: Target<'_>,
     secret: &[u8],
+    attempt: Attempt,
     mut exchange: impl FnMut(Option<Value>) -> Result<Zeroizing<Vec<u8>>, &'static str>,
 ) -> Result<Prepared, &'static str> {
-    let attempt: Attempt = parse(exchange(None)?)?;
     let operator = Zeroizing::new(hex32(Zeroizing::new(attempt.token).as_bytes()).ok_or("denied")?);
     let session = session_bytes(&Zeroizing::new(attempt.session)).ok_or("ineligible")?;
     if attempt.nas != target.nas
@@ -257,9 +257,17 @@ fn result_event(outcome: &'static str) -> Value {
 
 fn dispatch(
     config: &Config,
-    target: &UdpDisconnectConfig,
+    targets: &[UdpDisconnectConfig],
     frames: &Frames,
 ) -> Result<&'static str, &'static str> {
+    let first = frames
+        .recv_timeout(OBSERVATION_TIMEOUT)
+        .map_err(|_| "unknown")?;
+    let attempt: Attempt = parse(first)?;
+    let target = targets
+        .iter()
+        .find(|t| t.nas == attempt.nas)
+        .ok_or("ineligible")?;
     let secret = config.nas_secret(&target.nas).ok_or("unavailable")?;
     let prepared = prepare(
         &config.database,
@@ -270,6 +278,7 @@ fn dispatch(
             wire: Wire::Udp,
         },
         secret,
+        attempt,
         |event| {
             if let Some(event) = event {
                 emit(event).map_err(|_| "unknown")?;
@@ -326,7 +335,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         eprintln!("Usage: {USAGE} with redirected standard input");
         return ExitCode::from(2);
     }
-    let (config, target) = match Config::load_with_disconnect(Path::new(path)) {
+    let (config, targets) = match Config::load_with_disconnect(Path::new(path)) {
         Ok(config) => config,
         Err(reason) => {
             eprintln!("Disconnect configuration failed: {reason}");
@@ -342,11 +351,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let Some(target) = target else {
+    if targets.is_empty() {
         eprintln!("UDP Disconnect requires explicit configuration");
         return ExitCode::FAILURE;
-    };
-    let outcome = dispatch(&config, &target, &frames()).unwrap_or_else(|outcome| outcome);
+    }
+    let outcome = dispatch(&config, &targets, &frames()).unwrap_or_else(|outcome| outcome);
     if emit(result_event(outcome)).is_ok() {
         ExitCode::SUCCESS
     } else {

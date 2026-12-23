@@ -113,7 +113,7 @@ impl Exchange {
                 if self.tls.ready() {
                     let peer = self.tls.identity()?;
                     let policy = db
-                        .policy_snapshot(&identity(&peer))
+                        .policy_snapshot_for_nas(&self.nas, &identity(&peer))
                         .map_err(|_| "storage")??;
                     if self.tls.is_tls13() {
                         output.extend(self.tls.protected_success()?);

@@ -70,7 +70,8 @@ const MIGRATION_013: &str = include_str!("../migrations/013_enforcement_observat
 const MIGRATION_014: &str = include_str!("../migrations/014_external_events.sql");
 const MIGRATION_015: &str = include_str!("../migrations/015_reassignment_and_self_enroll.sql");
 const MIGRATION_016: &str = include_str!("../migrations/016_user_profiles.sql");
-const SCHEMA_VERSION: i64 = 16;
+const MIGRATION_017: &str = include_str!("../migrations/017_nas_policies.sql");
+const SCHEMA_VERSION: i64 = 17;
 
 pub struct Store(Connection);
 
@@ -255,6 +256,10 @@ fn migrate_v15(db: &mut Connection) -> Result<()> {
     migrate_schema(db, MIGRATION_016)
 }
 
+fn migrate_v16(db: &mut Connection) -> Result<()> {
+    migrate_schema(db, MIGRATION_017)
+}
+
 // Check permissions before resolving a device, under the same lock as the write.
 fn administrator(tx: &Transaction<'_>, token: &[u8; 32]) -> Result<Option<String>> {
     administrator_as(tx, OperatorAuth::Token(token))
@@ -351,6 +356,9 @@ impl Store {
             if current_schema <= 15 {
                 tx.execute_batch(MIGRATION_016)?;
             }
+            if current_schema <= 16 {
+                tx.execute_batch(MIGRATION_017)?;
+            }
             if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -429,6 +437,9 @@ impl Store {
         if version < 16 {
             migrate_v15(&mut db)?;
         }
+        if version < 17 {
+            migrate_v16(&mut db)?;
+        }
         let pragma = if upgrade {
             "PRAGMA journal_mode=WAL"
         } else {
@@ -461,6 +472,12 @@ impl Store {
         )?;
         db.prepare(
             "SELECT source,event_id,sequence,action,target_id,actor,reason,revoked_certs,applied_at FROM external_events LIMIT 0",
+        )?;
+        db.prepare(
+            "SELECT nas_id,device_id,vlan_id,policy_version FROM nas_device_policies LIMIT 0",
+        )?;
+        db.prepare(
+            "SELECT nas_id,device_id,policy_version,vlan_id FROM nas_policy_history LIMIT 0",
         )?;
         Ok(Self(db))
     }

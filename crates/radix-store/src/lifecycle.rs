@@ -768,6 +768,7 @@ mod tests {
         crate::migrate_v13(&mut db)?;
         crate::migrate_v14(&mut db)?;
         crate::migrate_v15(&mut db)?;
+        crate::migrate_v16(&mut db)?;
         Ok(Store(db))
     }
 

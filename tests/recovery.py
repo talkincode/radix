@@ -139,7 +139,7 @@ def restore(source, destination, expected, *, progress=None):
     definitions, rows, sequence = expected
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone() != (16,) or schema(db) != definitions:
+        if db.execute("PRAGMA user_version").fetchone() != (17,) or schema(db) != definitions:
             return False
         if trace_sequence(db) != sequence or saved_rows(db) != rows:
             return False
@@ -171,7 +171,7 @@ def reject_schema_drift(db, root, target, expected):
         backup(db, candidate)
         with closing(sqlite3.connect(candidate)) as altered:
             altered.executescript(change)
-            assert altered.execute("PRAGMA user_version").fetchone() == (16,)
+            assert altered.execute("PRAGMA user_version").fetchone() == (17,)
             assert altered.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert not altered.execute("PRAGMA foreign_key_check").fetchall()
             assert m3.snapshot(altered) == m3.snapshot(db)
