@@ -73,6 +73,8 @@ endpoint = "10.200.2.2:3799"
 require_accounting_selectors = true
 ```
 
+Each `[[udp_disconnect]]` or `[[radsec_disconnect]]` entry names exactly one registered, enabled NAS. Requests whose `nas` field has no entry return `ineligible` and never fall back to another branch. RadSec control sockets must be distinct after normalizing `.`, `..` and absolute spellings. The [multi-NAS Disconnect E2E](../tests/multi_nas_disconnect.py) routes simultaneous requests to two synthetic branches over UDP and RadSec in isolated IPv4-only, IPv6-only and dual-stack namespaces. It uses loopback aliases that exist only inside those namespaces and does not replace hardware tunnel evidence.
+
 ## 4. Operator Bootstrapping and Daily CLI
 
 All operator tokens are supplied via **redirected standard input** (never on the command line).
@@ -97,7 +99,22 @@ radix-server record-observation --database radix.db --cert CERT_ID --device lapt
   --kind disconnect_reply --outcome ack --transport udp --source operator --observed-at UNIX_TS < admin.token
 ```
 
-## 5. Multi-Branch Sync and Reconciliation (`radix-ee`)
+## 5. Keyless Fleet Snapshots in Core
+
+Core can move public identity, device, certificate and revocation records between stores without signing keys:
+
+```sh
+# HQ: export a private keyless snapshot (never overwrites an existing file)
+radix-server fleet-sync-export --database hq.db --out fleet-snapshot.json < viewer.token
+
+# Branch: import atomically with monotonic tombstones
+radix-server fleet-sync-import \
+  --database branch.db --snapshot fleet-snapshot.json [--default-vlan 20] < admin.token
+```
+
+Export requires the `Audit` capability, so a viewer token is enough. Import requires both `RevokeDevice` and `ChangePolicy`. The file format is `radix-fleet-sync-v1` and carries no private keys, invitations or contact details. The file is not signed, so transfer it over a trusted channel. Replaying a snapshot is idempotent, and an older snapshot cannot re-enable a user or device that the branch disabled locally. See the [CLI E2E](../tests/fleet_sync.py).
+
+## 6. Multi-Branch Sync and Reconciliation (`radix-ee`)
 
 Set offline license environment variables (Core `--config` never requires these):
 
