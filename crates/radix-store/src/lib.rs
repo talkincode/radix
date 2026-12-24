@@ -3,6 +3,7 @@ use rusqlite::{Connection, OpenFlags, Result, Transaction, TransactionBehavior, 
 use std::{net::IpAddr, path::Path, time::Duration};
 
 mod policy;
+pub use policy::{MAX_NAS_POLICY_HISTORY_OFFSET, NasPolicyHistoryPage};
 pub use policy::{NasPolicyEntry, NasPolicyHistoryEntry, NasPolicyHistoryState, NasPolicyList};
 pub use policy::{PolicyAction, PolicyError};
 mod tls_approval;

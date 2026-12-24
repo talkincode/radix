@@ -950,9 +950,12 @@ pub(super) fn chinese(message: &str) -> &str {
             "仅列出前 100 个符合条件的 NAS 设备。请缩小 NAS 筛选范围以查看其他设备。"
         }
         "Per-NAS override history" => "按 NAS 覆盖策略历史",
-        "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded." => {
-            "最近记录的 100 条覆盖策略版本，按从新到旧排列。已清除的版本仍会保留记录。"
+        "Recorded override revisions, newest first, 100 per page. Cleared revisions stay recorded." => {
+            "已记录的覆盖策略版本，按从新到旧排列，每页 100 条。已清除的版本仍会保留记录。"
         }
+        "Newer revisions" => "较新的版本",
+        "Older revisions" => "较早的版本",
+        "Per-NAS override history pages" => "按 NAS 覆盖策略历史分页",
         "Superseded" => "已被取代",
         "Cleared" => "已清除",
         "Only the first 100 registered NAS devices are listed." => {
@@ -966,8 +969,8 @@ pub(super) fn chinese(message: &str) -> &str {
         "Review override" => "审核覆盖策略",
         "Review clear" => "审核清除",
         "Review restore" => "审核恢复",
-        "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision." => {
-            "最近记录的 100 条覆盖策略版本，按从新到旧排列。已清除的版本仍会保留记录。恢复较早的版本会将其 VLAN 记录为新版本。"
+        "Recorded override revisions, newest first, 100 per page. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision." => {
+            "已记录的覆盖策略版本，按从新到旧排列，每页 100 条。已清除的版本仍会保留记录。恢复较早的版本会将其 VLAN 记录为新版本。"
         }
         "Review restoring an earlier per-NAS VLAN override" => "审核恢复较早的按 NAS 覆盖 VLAN",
         "Restore override revision" => "恢复覆盖策略版本",

@@ -276,7 +276,7 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。已启用的 `admin` 还可通过 `/v1/policy/nas/rollback`（参数为 `nas_id`、`device`、`expected_version`、`restore_version`）恢复同一 NAS 覆盖策略中较早记录的版本所用的 VLAN。覆盖策略生效期间，`expected_version` 必须是当前版本，`restore_version` 必须是更早的版本。清除之后，传入 `expected_version` 0 即可从任意已记录的版本重新创建覆盖策略。恢复的 VLAN 总是以新的版本号保存，因此在被恢复版本或其后任何版本下签发的授权都不会重新生效。响应返回恢复后的 `vlan` 和新的 `policy_version`。恢复当前版本或更晚的版本返回 400；`expected_version` 过期、版本未记录，或该版本只在其他 NAS 下记录过，返回 409。每次回滚都会写入一条 `nas_policy_rolled_back` 审计记录，审计写入失败时整个变更回滚。
 
-已启用的 `viewer` 或 `admin` 还可以通过只读路由 `/v1/policy/nas/list` 列出已注册的 NAS 及某个设备在各 NAS 上生效的覆盖策略，并同时查看最近的覆盖策略版本记录。请求体为 `{"device":"lab-a"}`，可选字段 `"nas"` 是区分大小写的 NAS ID 字面子串，可选字段 `"limit"` 取值 1 到 100（默认 100），同时限制 NAS 列表和历史记录的条数。响应字段与本地 `nas-policy-list` 的输出相同，但不包含设备 ID，因为管理接口的响应从不回显设备 ID：`nas_filter`、`nas`（每项包含 `nas_id`、`nas_enabled` 和 `override`）、`truncated`，以及 `history`（最新在前，每项包含 `nas_id`、`policy_version`、`vlan`，以及取值为 `active`、`superseded` 或 `cleared` 的 `state`）。缺少设备、`nas` 为空或格式错误、`limit` 超出 1–100、传入 `nas_id` 或任何未知字段时返回 400；未知或已禁用的令牌返回 403。该路由从不写入数据；NAS 超过 100 台时，可以用更精确的 `nas` 过滤条件找到每一台 NAS。
+已启用的 `viewer` 或 `admin` 还可以通过只读路由 `/v1/policy/nas/list` 列出已注册的 NAS 及某个设备在各 NAS 上生效的覆盖策略，并同时查看最近的覆盖策略版本记录。请求体为 `{"device":"lab-a"}`，可选字段 `"nas"` 是区分大小写的 NAS ID 字面子串，可选字段 `"limit"` 取值 1 到 100（默认 100），同时限制 NAS 列表和历史记录的条数。可选字段 `"history_offset"` 取值 0 到 1000000（默认 0），表示跳过这么多条较新的匹配版本，从而读取更早的历史页。响应字段与本地 `nas-policy-list` 的输出相同，但不包含设备 ID，因为管理接口的响应从不回显设备 ID：`nas_filter`、`nas`（每项包含 `nas_id`、`nas_enabled` 和 `override`）、`truncated`、`history_offset`、`history_truncated`（本页之后还有更早的匹配版本时为 `true`），以及 `history`（最新在前，每项包含 `nas_id`、`policy_version`、`vlan`，以及取值为 `active`、`superseded` 或 `cleared` 的 `state`）。缺少设备、`nas` 为空或格式错误、`limit` 超出 1–100、`history_offset` 为负数、小数、字符串或超出范围、传入 `nas_id` 或任何未知字段时返回 400；未知或已禁用的令牌返回 403。该路由从不写入数据；NAS 超过 100 台时，可以用更精确的 `nas` 过滤条件找到每一台 NAS。
 
 本地命令行和浏览器管理台也可以管理这些覆盖策略。命令行从重定向的标准输入读取操作员令牌：
 
@@ -291,11 +291,11 @@ radix-server nas-policy-rollback --database radix.db --nas branch-a --device lab
 
 创建覆盖策略时传入 `--expected-version 0`。清除后再次创建时，版本号会从已记录的最高版本继续递增。在浏览器管理台中打开某个设备的 **VLAN 策略（Policies）** 页面，**按 NAS 覆盖 VLAN** 面板会列出每个已注册的 NAS，以及它的覆盖策略或回退使用的设备策略。拥有“修改策略”权限的操作员可以先审核、再应用新的覆盖策略、更新或清除操作。**按 NAS 覆盖策略历史**会为这些操作员增加**操作**列，除当前生效的版本外，每个版本都提供**审核恢复**。恢复同样经过审核和一次性确认，以页面显示的覆盖策略版本为准，并将恢复的 VLAN 记录为新版本。清除之后，恢复操作会重新创建覆盖策略。每次变更都会核对页面显示的版本，并写入审计日志。
 
-`nas-policy-list` 还会返回 `history`，即该设备最近记录的 100 条不可变 `nas_policy_history` 版本，按从新到旧排列。每条版本标记为 `active`（当前生效）、`superseded`（已被后续版本取代）或 `cleared`（该版本生效期间覆盖策略被清除）。可选的 `--nas SUBSTRING` 只保留 ID 中包含该字面子串（区分大小写）的 NAS，对 NAS 列表和历史同时生效。不加筛选时，NAS 列表最多列出前 100 个已注册的 NAS 设备，并将 `truncated` 置为 `true`；可用筛选查看其他 NAS。`nas_filter` 回显所用筛选，未筛选时为 `null`。
+`nas-policy-list` 还会返回 `history`，即该设备最多 100 条不可变 `nas_policy_history` 版本，按从新到旧排列。默认返回最近的 100 条。可选的 `--history-offset N`（0 到 1000000）会跳过最新的 `N` 条匹配版本，因此可以查到比最近 100 条更早的版本，例如为 `nas-policy-rollback` 找到 `restore_version`。响应以 `history_offset` 回显该偏移量；当返回页之后还有更早的匹配版本时，`history_truncated` 为 `true`。偏移量超出末尾时返回空的 `history`。每条版本标记为 `active`（当前生效）、`superseded`（已被后续版本取代）或 `cleared`（该版本生效期间覆盖策略被清除）。可选的 `--nas SUBSTRING` 只保留 ID 中包含该字面子串（区分大小写）的 NAS，对 NAS 列表和历史同时生效。不加筛选时，NAS 列表最多列出前 100 个已注册的 NAS 设备，并将 `truncated` 置为 `true`；可用筛选查看其他 NAS。`nas_filter` 回显所用筛选，未筛选时为 `null`。
 
-管理台面板提供相同的 **按 ID 筛选 NAS** 筛选框，最多列出 100 个符合条件的 NAS 设备，并在表格下方以英文或简体中文显示 **按 NAS 覆盖策略历史**。筛选只进行读取；从筛选后的视图发起的审核，在提交后会回到相同的筛选条件。
+管理台面板提供相同的 **按 ID 筛选 NAS** 筛选框，最多列出 100 个符合条件的 NAS 设备，并在表格下方以英文或简体中文显示 **按 NAS 覆盖策略历史**，每页 100 条版本。存在更早的版本时，**较早的版本** 打开下一页更早的记录，**较新的版本** 返回较新的页。两个链接都会保留设备和 NAS 筛选条件；从较早的历史页发起的审核，在提交后会回到该页。筛选只进行读取；从筛选后的视图发起的审核，在提交后会回到相同的筛选条件。
 
-只读 MCP 适配器新增 `nas_policy_inspect` 工具，必填参数为 `device` 和 `limit`（1 至 100），可选参数为 `nas` 子串。它返回与 `nas-policy-list` 相同的 `nas`、`truncated`、`nas_filter` 和 `history` 字段，但不会回显设备 ID。每次调用都以只读方式打开数据库，与 `audit_search` 一样，只接受私有令牌文件中已启用的 viewer 令牌，拒绝未知或重复的参数名，并且不能修改策略。
+只读 MCP 适配器新增 `nas_policy_inspect` 工具，必填参数为 `device` 和 `limit`（1 至 100），可选参数为 `nas` 子串和 `history_offset`（0 到 1000000）。它返回与 `nas-policy-list` 相同的 `nas`、`truncated`、`nas_filter`、`history_offset`、`history_truncated` 和 `history` 字段，但不会回显设备 ID。每次调用都以只读方式打开数据库，与 `audit_search` 一样，只接受私有令牌文件中已启用的 viewer 令牌，拒绝未知或重复的参数名，并且不能修改策略。
 
 ## 启用浏览器管理台
 

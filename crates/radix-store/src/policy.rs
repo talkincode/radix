@@ -155,6 +155,19 @@ pub struct NasPolicyHistoryEntry {
     pub active_version: Option<i64>,
 }
 
+/// One page of per-NAS VLAN override revisions, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasPolicyHistoryPage {
+    pub entries: Vec<NasPolicyHistoryEntry>,
+    /// Number of newer matching revisions skipped before this page.
+    pub offset: u32,
+    /// Whether older matching revisions exist after this page.
+    pub truncated: bool,
+}
+
+/// Largest accepted `history_offset` for per-NAS override history pages.
+pub const MAX_NAS_POLICY_HISTORY_OFFSET: u32 = 1_000_000;
+
 impl Store {
     /// Read the configured policy by exact device ID in the same snapshot as
     /// the operator check. Neither a grant nor an address observation is needed.
@@ -353,6 +366,25 @@ impl Store {
         nas_filter: Option<&str>,
         limit: u16,
     ) -> Result<Vec<NasPolicyHistoryEntry>, PolicyError> {
+        Ok(self
+            .nas_policy_history_page_for_device_as(auth, device, nas_filter, limit, 0)?
+            .entries)
+    }
+
+    /// Read one page of the recorded per-NAS VLAN override revisions for one
+    /// device, newest first, skipping the `offset` newest matching revisions.
+    /// The page reports whether older matching revisions exist beyond it, so
+    /// revisions older than the most recent 100 stay reachable. Same
+    /// authorization, filter and classification rules as
+    /// [`Store::nas_policy_history_for_device_as`].
+    pub fn nas_policy_history_page_for_device_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        nas_filter: Option<&str>,
+        limit: u16,
+        offset: u32,
+    ) -> Result<NasPolicyHistoryPage, PolicyError> {
         let filter = nas_filter.unwrap_or("");
         let tx = self.0.unchecked_transaction()?;
         if crate::operators::resolve_operator(&tx, auth)?.is_none() {
@@ -362,6 +394,7 @@ impl Store {
             || device.chars().any(char::is_control)
             || (!filter.is_empty() && !valid_nas_id(filter))
             || !(1..=100).contains(&limit)
+            || offset > MAX_NAS_POLICY_HISTORY_OFFSET
         {
             return Err(PolicyError::Invalid);
         }
@@ -378,33 +411,42 @@ impl Store {
              LEFT JOIN nas_device_policies p
                ON p.nas_id=h.nas_id AND p.device_id=h.device_id
              WHERE h.device_id=?1 AND (?2='' OR instr(h.nas_id, ?2)>0)
-             ORDER BY h.rowid DESC LIMIT ?3",
+             ORDER BY h.rowid DESC LIMIT ?3 OFFSET ?4",
         )?;
-        let rows = statement
-            .query_map(params![device, filter, i64::from(limit)], |row| {
-                let version: i64 = row.get(1)?;
-                let active: Option<i64> = row.get(3)?;
-                let newest: bool = row.get(4)?;
-                let cleared: bool = row.get(5)?;
-                let state = if active == Some(version) {
-                    NasPolicyHistoryState::Active
-                } else if cleared || (newest && active.is_none()) {
-                    NasPolicyHistoryState::Cleared
-                } else {
-                    NasPolicyHistoryState::Superseded
-                };
-                Ok(NasPolicyHistoryEntry {
-                    nas_id: row.get(0)?,
-                    version,
-                    vlan: row.get(2)?,
-                    state,
-                    active_version: active,
-                })
-            })?
+        let mut rows = statement
+            .query_map(
+                params![device, filter, i64::from(limit) + 1, i64::from(offset)],
+                |row| {
+                    let version: i64 = row.get(1)?;
+                    let active: Option<i64> = row.get(3)?;
+                    let newest: bool = row.get(4)?;
+                    let cleared: bool = row.get(5)?;
+                    let state = if active == Some(version) {
+                        NasPolicyHistoryState::Active
+                    } else if cleared || (newest && active.is_none()) {
+                        NasPolicyHistoryState::Cleared
+                    } else {
+                        NasPolicyHistoryState::Superseded
+                    };
+                    Ok(NasPolicyHistoryEntry {
+                        nas_id: row.get(0)?,
+                        version,
+                        vlan: row.get(2)?,
+                        state,
+                        active_version: active,
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(statement);
+        let truncated = rows.len() > usize::from(limit);
+        rows.truncate(usize::from(limit));
         tx.commit()?;
-        Ok(rows)
+        Ok(NasPolicyHistoryPage {
+            entries: rows,
+            offset,
+            truncated,
+        })
     }
 
     /// Create or update an audited per-NAS VLAN override using a local token.

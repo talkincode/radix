@@ -43,6 +43,8 @@ use x509_cert::der::DateTime;
 use zeroize::Zeroizing;
 
 const DEFAULT_LIMIT: u16 = 25;
+/// Per-NAS override revisions shown on one Policies page history page.
+const NAS_HISTORY_PAGE_SIZE: u16 = 100;
 const LOGIN: &str = "/console/login";
 const HOME: &str = "/console/";
 const AUDIT_RESULTS_ID: &str = "audit-results";
@@ -1886,6 +1888,7 @@ impl Console {
                                 choices,
                                 nas_policies: None,
                                 nas_history: Vec::new(),
+                                nas_history_truncated: false,
                             })
                         }
                         Some(id) => {
@@ -1904,12 +1907,17 @@ impl Console {
                                 nas_filter,
                                 100,
                             )?;
-                            let nas_history = db.nas_policy_history_for_device_as(
+                            let history_offset = (query.history_page.unwrap_or(1) - 1)
+                                * u32::from(NAS_HISTORY_PAGE_SIZE);
+                            let nas_history = db.nas_policy_history_page_for_device_as(
                                 identity.auth(),
                                 id,
                                 nas_filter,
-                                100,
+                                NAS_HISTORY_PAGE_SIZE,
+                                history_offset,
                             )?;
+                            let nas_history_truncated = nas_history.truncated;
+                            let nas_history = nas_history.entries;
                             PageView::paged(
                                 db.console_policy_page(identity.auth(), id, window)?,
                                 |policy| PageData::Policies {
@@ -1917,6 +1925,7 @@ impl Console {
                                     choices,
                                     nas_policies: Some(nas_policies),
                                     nas_history,
+                                    nas_history_truncated,
                                 },
                             )
                         }
@@ -1925,6 +1934,7 @@ impl Console {
                             choices,
                             nas_policies: None,
                             nas_history: Vec::new(),
+                            nas_history_truncated: false,
                         }),
                     }
                 }
@@ -2678,6 +2688,7 @@ struct Query {
     limit: Option<u16>,
     page: Option<u32>,
     snapshot: Option<i64>,
+    history_page: Option<u32>,
 }
 
 impl Query {
@@ -2698,7 +2709,7 @@ impl Query {
                 "back",
             ],
             Page::Network => &["nas", "limit", "page", "back"],
-            Page::Policies => &["device", "nas", "limit", "page", "back"],
+            Page::Policies => &["device", "nas", "limit", "page", "history_page", "back"],
             Page::Credentials | Page::Enforcement => &["device", "limit", "page", "back"],
             Page::Audit => &[
                 "action", "q", "from", "to", "limit", "page", "snapshot", "back",
@@ -2801,6 +2812,21 @@ impl Query {
                         .ok_or(Error::Invalid)
                 })
                 .transpose()?,
+            history_page: fields
+                .get("history_page")
+                .map(|value| {
+                    page_number(value).and_then(|number| {
+                        // Keep the skipped revision count within the store bound.
+                        if u64::from(number - 1) * u64::from(NAS_HISTORY_PAGE_SIZE)
+                            <= u64::from(radix_store::MAX_NAS_POLICY_HISTORY_OFFSET)
+                        {
+                            Ok(number)
+                        } else {
+                            Err(Error::Invalid)
+                        }
+                    })
+                })
+                .transpose()?,
         })
     }
 
@@ -2823,6 +2849,7 @@ impl Query {
             limit: self.limit,
             page: self.page,
             snapshot: self.snapshot,
+            history_page: self.history_page,
         }
     }
 

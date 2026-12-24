@@ -319,6 +319,7 @@ pub(super) fn policies(
     choices: &DeviceChoices,
     nas_policies: Option<&NasPolicyList>,
     nas_history: &[NasPolicyHistoryEntry],
+    nas_history_truncated: bool,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
@@ -405,6 +406,7 @@ pub(super) fn policies(
         current.vlan,
         nas_policies,
         nas_history,
+        nas_history_truncated,
         can_change,
         context,
     );
@@ -416,6 +418,7 @@ fn nas_policy_panel(
     global_vlan: u16,
     nas_policies: Option<&NasPolicyList>,
     nas_history: &[NasPolicyHistoryEntry],
+    nas_history_truncated: bool,
     can_change: bool,
     context: &Context<'_>,
 ) -> String {
@@ -495,6 +498,7 @@ fn nas_policy_panel(
             link(
                 &Filters {
                     nas: None,
+                    history_page: None,
                     ..context.filters
                 }
                 .href(Page::Policies, &[]),
@@ -593,14 +597,40 @@ fn nas_policy_panel(
         }),
         "No per-NAS override revisions are recorded.",
     );
+    let history_page = context.filters.history_page.unwrap_or(1);
+    let history_link = |number: u32, label: &str| {
+        link(
+            &Filters {
+                history_page: (number > 1).then_some(number),
+                ..context.filters
+            }
+            .href(Page::Policies, &[]),
+            locale.text(label),
+            "rx-button rx-quiet",
+        )
+    };
+    let mut history_pager = String::new();
+    if history_page > 1 {
+        history_pager.push_str(&history_link(history_page - 1, "Newer revisions"));
+    }
+    if nas_history_truncated {
+        history_pager.push_str(&history_link(history_page + 1, "Older revisions"));
+    }
+    if !history_pager.is_empty() {
+        history_pager = format!(
+            "<nav class=\"rx-actions\" aria-label=\"{}\">{history_pager}</nav>",
+            escape(locale.text("Per-NAS override history pages")),
+        );
+    }
+    let history = format!("{history}{history_pager}");
     body.push_str(&format!(
         "<h3 class=\"rx-subheading\">{}</h3><p class=\"rx-muted\">{}</p>{history}",
         escape(locale.text("Per-NAS override history")),
         escape(locale.text(
             if can_change {
-                "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision."
+                "Recorded override revisions, newest first, 100 per page. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision."
             } else {
-                "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded."
+                "Recorded override revisions, newest first, 100 per page. Cleared revisions stay recorded."
             },
         )),
     ));
