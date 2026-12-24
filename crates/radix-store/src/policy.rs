@@ -150,6 +150,9 @@ pub struct NasPolicyHistoryEntry {
     pub version: i64,
     pub vlan: u16,
     pub state: NasPolicyHistoryState,
+    /// Version of the override currently applied on that NAS, or `None` when
+    /// the override is cleared and the NAS uses the device policy.
+    pub active_version: Option<i64>,
 }
 
 impl Store {
@@ -395,6 +398,7 @@ impl Store {
                     version,
                     vlan: row.get(2)?,
                     state,
+                    active_version: active,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -576,6 +580,175 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Report whether one exact per-NAS override revision was recorded for this
+    /// NAS and device, independent of any displayed history page.
+    pub fn nas_policy_revision_recorded_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        nas_id: &str,
+        device: &str,
+        version: i64,
+    ) -> Result<bool, PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        if crate::operators::resolve_operator(&tx, auth)?.is_none() {
+            return Err(PolicyError::Forbidden);
+        }
+        if !valid_nas_id(nas_id) || device.is_empty() || device.chars().any(char::is_control) {
+            return Err(PolicyError::Invalid);
+        }
+        let recorded = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nas_policy_history
+                           WHERE nas_id=?1 AND device_id=?2 AND policy_version=?3)",
+            params![nas_id, device, version],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    /// Restore the VLAN of an earlier recorded per-NAS override revision using a
+    /// local token. The restored VLAN is always stored under a fresh revision.
+    pub fn rollback_nas_policy(
+        &mut self,
+        token: &[u8; 32],
+        nas_id: &str,
+        device: &str,
+        expected_version: i64,
+        restore_version: i64,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        self.rollback_nas_policy_as(
+            crate::OperatorAuth::Token(token),
+            nas_id,
+            device,
+            expected_version,
+            restore_version,
+        )
+    }
+
+    /// Restore the VLAN recorded by `restore_version` for the same NAS and
+    /// device as a fresh monotonic revision, so grants issued under the
+    /// restored or any later revision never become valid again.
+    ///
+    /// While an override is active, `expected_version` must be its current
+    /// version and `restore_version` must be an earlier recorded revision.
+    /// While no override is active, pass `expected_version = 0` to re-create
+    /// it from any recorded revision, including one that was cleared.
+    pub fn rollback_nas_policy_as(
+        &mut self,
+        auth: crate::OperatorAuth<'_>,
+        nas_id: &str,
+        device: &str,
+        expected_version: i64,
+        restore_version: i64,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = operator_with_capability(&tx, auth, OperatorCapability::ChangePolicy)?
+            .ok_or(PolicyError::Forbidden)?;
+        if !valid_nas_id(nas_id)
+            || device.is_empty()
+            || device.chars().any(char::is_control)
+            || expected_version < 0
+            || restore_version <= 0
+        {
+            return Err(PolicyError::Invalid);
+        }
+        let available: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nas_devices WHERE id=?1)
+                AND EXISTS(
+                    SELECT 1 FROM devices d JOIN users u ON u.id=d.user_id
+                    WHERE d.id=?2 AND d.status='active' AND u.status='active'
+                )",
+            params![nas_id, device],
+            |r| r.get(0),
+        )?;
+        if !available {
+            return Err(PolicyError::Conflict);
+        }
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT policy_version FROM nas_device_policies
+                 WHERE nas_id=?1 AND device_id=?2",
+                params![nas_id, device],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let max_history: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(policy_version), 0) FROM nas_policy_history
+             WHERE nas_id=?1 AND device_id=?2",
+            params![nas_id, device],
+            |r| r.get(0),
+        )?;
+        let version = match current {
+            Some(active) => {
+                if expected_version != active {
+                    return Err(PolicyError::Conflict);
+                }
+                if restore_version >= active {
+                    return Err(PolicyError::Invalid);
+                }
+                active.checked_add(1).ok_or(PolicyError::Conflict)?
+            }
+            None => {
+                if expected_version != 0 {
+                    return Err(PolicyError::Conflict);
+                }
+                if restore_version > max_history {
+                    return Err(PolicyError::Conflict);
+                }
+                max_history.checked_add(1).ok_or(PolicyError::Conflict)?
+            }
+        };
+        let vlan: u16 = tx
+            .query_row(
+                "SELECT vlan_id FROM nas_policy_history
+                 WHERE nas_id=?1 AND device_id=?2 AND policy_version=?3",
+                params![nas_id, device, restore_version],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(PolicyError::Conflict)?;
+        if !(1..=4094).contains(&vlan) {
+            return Err(PolicyError::Storage);
+        }
+        if current.is_some() {
+            let changed = tx.execute(
+                "UPDATE nas_device_policies SET vlan_id=?1,policy_version=?2
+                 WHERE nas_id=?3 AND device_id=?4 AND policy_version=?5",
+                params![vlan, version, nas_id, device, expected_version],
+            )?;
+            if changed != 1 {
+                return Err(PolicyError::Conflict);
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO nas_device_policies(nas_id,device_id,vlan_id,policy_version)
+                 VALUES (?1,?2,?3,?4)",
+                params![nas_id, device, vlan, version],
+            )?;
+        }
+        let recorded = tx.execute(
+            "INSERT INTO nas_policy_history(nas_id,device_id,policy_version,vlan_id)
+             VALUES (?1,?2,?3,?4)",
+            params![nas_id, device, version, vlan],
+        )?;
+        let audited = tx.execute(
+            "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+             VALUES (?1,'nas_policy_rolled_back',?2,?3,unixepoch())",
+            params![
+                actor,
+                format!("{nas_id}:{device}"),
+                format!("version={version},restored_from={restore_version},vlan={vlan}")
+            ],
+        )?;
+        if recorded != 1 || audited != 1 {
+            return Err(PolicyError::Storage);
+        }
+        tx.commit()?;
+        Ok(PolicySnapshot { vlan, version })
     }
 
     pub fn change_policy_as(

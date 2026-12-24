@@ -1626,3 +1626,207 @@ fn nas_policy_filter_and_history_states_across_set_update_clear_recreate() -> ru
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+#[test]
+fn v17_nas_policy_rollback_records_fresh_revisions_and_rolls_back_on_audit_failure()
+-> rusqlite::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path =
+        std::env::temp_dir().join(format!("radix-v17-nas-rollback-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [0x11u8; 32];
+    let viewer = [0x22u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    store.configure(&[
+        Nas {
+            id: "branch-a".to_owned(),
+            enabled: true,
+            endpoints: vec!["127.0.0.2".parse().unwrap()],
+        },
+        Nas {
+            id: "branch-b".to_owned(),
+            enabled: true,
+            endpoints: vec!["::1".parse().unwrap()],
+        },
+    ])?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u1','alice','active');
+         INSERT INTO devices VALUES ('d1','u1','active');
+         INSERT INTO certificates VALUES ('c1','ca',x'01','u1','d1',0,unixepoch()+3600);
+         INSERT INTO certificate_fingerprints VALUES ('c1',zeroblob(32));
+         INSERT INTO device_policies VALUES ('d1',20,1);",
+    )?;
+    let id = Identity {
+        issuer_id: "ca",
+        serial: &[1],
+        fingerprint: &[0; 32],
+    };
+    let snap = |vlan, version| PolicySnapshot { vlan, version };
+    let rollback = |store: &mut Store, token: &[u8; 32], nas: &str, expected, restore| {
+        store.rollback_nas_policy(token, nas, "d1", expected, restore)
+    };
+
+    // Nothing recorded yet: there is no revision to restore.
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 0, 1),
+        Err(PolicyError::Conflict)
+    );
+    // branch-a: 120 v1 -> 130 v2; branch-b keeps its own 220 v1.
+    store
+        .set_nas_policy(&admin, "branch-a", "d1", 0, 120)
+        .unwrap();
+    store
+        .set_nas_policy(&admin, "branch-a", "d1", 1, 130)
+        .unwrap();
+    store
+        .set_nas_policy(&admin, "branch-b", "d1", 0, 220)
+        .unwrap();
+    let before_v2 = store.policy_snapshot_for_nas("branch-a", &id)?.unwrap();
+    let trace = EapTrace {
+        nas_id: "branch-a",
+        family: 6,
+        identifier: 1,
+        tls_version: Some("TLS1.3"),
+        tls_group: Some("X25519MLKEM768"),
+        mode: "preferred",
+    };
+    assert!(
+        store
+            .admit_checked_over(&trace, &id, "grant-v2", before_v2, Transport::Udp)?
+            .is_ok()
+    );
+    assert!(store.grant_valid("branch-a", "grant-v2")?);
+
+    // Permissions and input validation.
+    assert_eq!(
+        rollback(&mut store, &viewer, "branch-a", 2, 1),
+        Err(PolicyError::Forbidden)
+    );
+    for (nas, expected, restore) in [
+        ("bad nas", 2, 1),
+        ("branch-a", -1, 1),
+        ("branch-a", 2, 0),
+        ("branch-a", 2, 2),
+        ("branch-a", 2, 3),
+    ] {
+        assert_eq!(
+            rollback(&mut store, &admin, nas, expected, restore),
+            Err(PolicyError::Invalid),
+            "{nas} {expected} {restore}"
+        );
+    }
+    // Stale expected versions, unknown revisions and unknown targets conflict.
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 1, 1),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 0, 1),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        rollback(&mut store, &admin, "missing", 0, 1),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        store.rollback_nas_policy(&admin, "branch-a", "missing", 2, 1),
+        Err(PolicyError::Conflict)
+    );
+    // branch-b never recorded revision 1 of branch-a? It has its own v1 only; v2 is unknown there.
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-b", 1, 2),
+        Err(PolicyError::Invalid)
+    );
+
+    // Audit failure rolls the whole rollback back.
+    let history = |store: &Store| -> rusqlite::Result<Vec<(String, i64, u16)>> {
+        store
+            .0
+            .prepare("SELECT nas_id,policy_version,vlan_id FROM nas_policy_history ORDER BY rowid")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    };
+    let before = history(&store)?;
+    store.0.execute_batch(
+        "CREATE TEMP TRIGGER abort_nas_rollback_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action='nas_policy_rolled_back'
+         BEGIN SELECT RAISE(ABORT, 'audit full'); END;",
+    )?;
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 2, 1),
+        Err(PolicyError::Storage)
+    );
+    store
+        .0
+        .execute_batch("DROP TRIGGER abort_nas_rollback_audit")?;
+    assert_eq!(history(&store)?, before);
+    assert_eq!(
+        store.nas_policy_for_device(&viewer, "branch-a", "d1"),
+        Ok(Some(snap(130, 2)))
+    );
+
+    // Rolling back to revision 1 restores VLAN 120 under fresh revision 3.
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 2, 1),
+        Ok(snap(120, 3))
+    );
+    assert!(!store.grant_valid("branch-a", "grant-v2")?);
+    assert_eq!(
+        store.policy_snapshot_for_nas("branch-a", &id)?,
+        Ok(snap(120, 3))
+    );
+    assert_eq!(
+        store.nas_policy_for_device(&viewer, "branch-b", "d1"),
+        Ok(Some(snap(220, 1)))
+    );
+    let reason: String = store.0.query_row(
+        "SELECT reason FROM audit_logs WHERE action='nas_policy_rolled_back'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(reason, "version=3,restored_from=1,vlan=120");
+
+    // After a clear, expected_version 0 re-creates the override from a cleared revision.
+    store.clear_nas_policy(&admin, "branch-a", "d1", 3).unwrap();
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 3, 2),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 0, 9),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        rollback(&mut store, &admin, "branch-a", 0, 2),
+        Ok(snap(130, 4))
+    );
+    let states: Vec<_> = store
+        .nas_policy_history_for_device_as(OperatorAuth::Token(&viewer), "d1", Some("branch-a"), 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| (h.version, h.vlan, h.state.as_str(), h.active_version))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (4, 130, "active", Some(4)),
+            (3, 120, "cleared", Some(4)),
+            (2, 130, "superseded", Some(4)),
+            (1, 120, "superseded", Some(4)),
+        ]
+    );
+    store.clear_nas_policy(&admin, "branch-a", "d1", 4).unwrap();
+    let cleared = store
+        .nas_policy_history_for_device_as(OperatorAuth::Token(&viewer), "d1", Some("branch-a"), 1)
+        .unwrap();
+    assert_eq!(cleared[0].active_version, None);
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
