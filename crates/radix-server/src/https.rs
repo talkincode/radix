@@ -50,13 +50,22 @@ pub(crate) enum Route {
     GetPolicy,
     Set,
     Rollback,
+    GetNasPolicy,
+    SetNasPolicy,
+    ClearNasPolicy,
 }
 
 impl Route {
     fn management(self) -> bool {
         matches!(
             self,
-            Self::Audit | Self::GetPolicy | Self::Set | Self::Rollback
+            Self::Audit
+                | Self::GetPolicy
+                | Self::Set
+                | Self::Rollback
+                | Self::GetNasPolicy
+                | Self::SetNasPolicy
+                | Self::ClearNasPolicy
         )
     }
 }
@@ -140,6 +149,9 @@ fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, 
         "/v1/policy/get" => Route::GetPolicy,
         "/v1/policy/set" => Route::Set,
         "/v1/policy/rollback" => Route::Rollback,
+        "/v1/policy/nas/get" => Route::GetNasPolicy,
+        "/v1/policy/nas/set" => Route::SetNasPolicy,
+        "/v1/policy/nas/clear" => Route::ClearNasPolicy,
         _ => return None,
     };
     if route.management() != management {
@@ -415,7 +427,10 @@ impl Transport {
         request: Request,
         sender: mpsc::Sender<Job>,
     ) -> Response {
-        if matches!(request.route, Route::Audit | Route::GetPolicy) {
+        if matches!(
+            request.route,
+            Route::Audit | Route::GetPolicy | Route::GetNasPolicy
+        ) {
             let Endpoint::Management {
                 database, readers, ..
             } = &self.endpoint
@@ -434,10 +449,14 @@ impl Transport {
                 {
                     return Response::Denied;
                 }
-                if request.route == Route::GetPolicy {
-                    management::get_policy(&path, &request.token, &request.body)
-                } else {
-                    management::audit(&path, &request.token, &request.body)
+                match request.route {
+                    Route::GetPolicy => {
+                        management::get_policy(&path, &request.token, &request.body)
+                    }
+                    Route::GetNasPolicy => {
+                        management::get_nas_policy(&path, &request.token, &request.body)
+                    }
+                    _ => management::audit(&path, &request.token, &request.body),
                 }
             });
             return timeout(LIMIT, task)
@@ -533,7 +552,10 @@ impl Transport {
                         | Route::Audit
                         | Route::GetPolicy
                         | Route::Set
-                        | Route::Rollback,
+                        | Route::Rollback
+                        | Route::GetNasPolicy
+                        | Route::SetNasPolicy
+                        | Route::ClearNasPolicy,
                         Some(chain),
                     ) => self.server.client(chain).map(Some),
                     _ => Err("https_invalid_client"),

@@ -208,10 +208,7 @@ fn dispatch(
         .map(outcome)
 }
 
-async fn relay(
-    targets: &[RadSecDisconnectConfig],
-    frames: &Frames,
-) -> Result<Value, &'static str> {
+async fn relay(targets: &[RadSecDisconnectConfig], frames: &Frames) -> Result<Value, &'static str> {
     let first = frames
         .recv_timeout(OBSERVATION_TIMEOUT)
         .map_err(|_| "unknown")?;

@@ -7,6 +7,7 @@ import ipaddress
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -26,7 +27,10 @@ LENGTH, MORE, START = 128, 64, 32
 
 
 def build_peer(root):
-    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "openssl"], text=True)
+    if shutil.which("pkg-config"):
+        flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "openssl"], text=True)
+    else:
+        flags = "-lssl -lcrypto"
     peer = root / "peer"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", Path(__file__).with_name("m1_peer.c"),
                     "-o", peer, *shlex.split(flags)], check=True)

@@ -1320,7 +1320,9 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
         store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 1, 140),
         Err(PolicyError::Storage)
     );
-    store.0.execute_batch("DROP TRIGGER abort_nas_policy_audit")?;
+    store
+        .0
+        .execute_batch("DROP TRIGGER abort_nas_policy_audit")?;
     assert_eq!(
         store.nas_policy_for_device_as(OperatorAuth::Token(&viewer), "branch-a", "d1"),
         Ok(Some(PolicySnapshot {
@@ -1346,8 +1348,16 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
         tls_group: Some("X25519MLKEM768"),
         mode: "preferred",
     };
-    assert!(store.admit_checked_over(&trace_a, &id, "grant-a", snap_a, Transport::Udp)?.is_ok());
-    assert!(store.admit_checked_over(&trace_b, &id, "grant-b", snap_hq, Transport::Udp)?.is_ok());
+    assert!(
+        store
+            .admit_checked_over(&trace_a, &id, "grant-a", snap_a, Transport::Udp)?
+            .is_ok()
+    );
+    assert!(
+        store
+            .admit_checked_over(&trace_b, &id, "grant-b", snap_hq, Transport::Udp)?
+            .is_ok()
+    );
     assert!(store.grant_valid("branch-a", "grant-a")?);
     assert!(store.grant_valid("branch-b", "grant-b")?);
 
@@ -1377,7 +1387,9 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
          INSERT INTO session_addresses VALUES ('grant-b',4,x'c0a80a05',32,'acct',100,100,NULL);",
     )?;
     let filter: AuditFilter = "192.168.10.0/24".parse().unwrap();
-    let both = store.audit_search_for_nas(&viewer, filter, None, 10).unwrap();
+    let both = store
+        .audit_search_for_nas(&viewer, filter, None, 10)
+        .unwrap();
     assert_eq!(both.len(), 2);
     let only_a = store
         .audit_search_for_nas(&viewer, filter, Some("branch-a"), 10)
@@ -1394,6 +1406,69 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
     assert_eq!(
         store.audit_search_for_nas(&viewer, filter, Some("bad nas"), 10),
         Err(AuditError::Invalid)
+    );
+
+    // Clear per-NAS override: viewer denied, stale version rejected, audit failure rolls back,
+    // valid clear restores global fallback, and re-creating advances monotonically past history.
+    assert_eq!(
+        store.clear_nas_policy(&viewer, "branch-a", "d1", 2),
+        Err(PolicyError::Forbidden)
+    );
+    assert_eq!(
+        store.clear_nas_policy(&admin, "branch-a", "d1", 0),
+        Err(PolicyError::Invalid)
+    );
+    assert_eq!(
+        store.clear_nas_policy(&admin, "bad nas", "d1", 2),
+        Err(PolicyError::Invalid)
+    );
+    assert_eq!(
+        store.clear_nas_policy(&admin, "branch-a", "d1", 1),
+        Err(PolicyError::Conflict)
+    );
+    store.0.execute_batch(
+        "CREATE TEMP TRIGGER abort_nas_clear_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action='nas_policy_cleared'
+         BEGIN SELECT RAISE(ABORT, 'audit full'); END;",
+    )?;
+    assert_eq!(
+        store.clear_nas_policy(&admin, "branch-a", "d1", 2),
+        Err(PolicyError::Storage)
+    );
+    store
+        .0
+        .execute_batch("DROP TRIGGER abort_nas_clear_audit")?;
+    assert_eq!(
+        store.nas_policy_for_device(&viewer, "branch-a", "d1"),
+        Ok(Some(PolicySnapshot {
+            vlan: 125,
+            version: 2
+        }))
+    );
+    assert_eq!(store.clear_nas_policy(&admin, "branch-a", "d1", 2), Ok(()));
+    assert_eq!(
+        store.nas_policy_for_device(&viewer, "branch-a", "d1"),
+        Ok(None)
+    );
+    // Clearing a second time fails with Conflict; admission falls back to global VLAN 25.
+    assert_eq!(
+        store.clear_nas_policy(&admin, "branch-a", "d1", 2),
+        Err(PolicyError::Conflict)
+    );
+    assert_eq!(
+        store.policy_snapshot_for_nas("branch-a", &id)?,
+        Ok(PolicySnapshot {
+            vlan: 25,
+            version: 2
+        })
+    );
+    // Re-creating an override with expected_version=0 advances monotonically past history (v3).
+    assert_eq!(
+        store.set_nas_policy(&admin, "branch-a", "d1", 0, 150),
+        Ok(PolicySnapshot {
+            vlan: 150,
+            version: 3
+        })
     );
 
     drop(store);

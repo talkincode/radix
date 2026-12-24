@@ -7,15 +7,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn search(
-    database: &Path,
-    token: &[u8; 32],
-    address: AuditFilter,
-    limit: u16,
-) -> Result<Value, AuditError> {
-    search_with_nas(database, token, address, None, limit)
-}
-
 pub(crate) fn search_with_nas(
     database: &Path,
     token: &[u8; 32],
@@ -55,6 +46,32 @@ pub(crate) fn project(events: Vec<AuditEvent>, include_nas: bool) -> Value {
 struct Search {
     address: String,
     limit: u16,
+    #[serde(default)]
+    nas_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetNasPolicy {
+    nas_id: String,
+    device: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetNasPolicy {
+    nas_id: String,
+    device: String,
+    expected_version: i64,
+    vlan: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearNasPolicy {
+    nas_id: String,
+    device: String,
+    expected_version: i64,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +111,13 @@ pub(crate) fn audit(database: &Path, token: &[u8; 32], body: &[u8]) -> Response 
     let Ok(filter) = query.address.parse() else {
         return Response::Malformed;
     };
-    match search(database, token, filter, query.limit) {
+    match search_with_nas(
+        database,
+        token,
+        filter,
+        query.nas_id.as_deref(),
+        query.limit,
+    ) {
         Ok(rows) => Response::Json(rows),
         Err(AuditError::Forbidden) => Response::Denied,
         Err(AuditError::Invalid) => Response::Malformed,
@@ -112,7 +135,46 @@ pub(crate) fn get_policy(database: &Path, token: &[u8; 32], body: &[u8]) -> Resp
     policy_response(db.current_policy(token, &query.device))
 }
 
+pub(crate) fn get_nas_policy(database: &Path, token: &[u8; 32], body: &[u8]) -> Response {
+    let Some(query) = object::<GetNasPolicy>(body) else {
+        return Response::Malformed;
+    };
+    let Ok(db) = Store::open_readonly(database) else {
+        return Response::Unavailable;
+    };
+    match db.nas_policy_for_device(token, &query.nas_id, &query.device) {
+        Ok(policy) => Response::Json(json!({
+            "override": policy.map(|p| json!({"vlan": p.vlan, "policy_version": p.version}))
+        })),
+        Err(err) => policy_error_response(err),
+    }
+}
+
 pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]) -> Response {
+    match route {
+        Route::SetNasPolicy => {
+            let Some(q) = object::<SetNasPolicy>(body) else {
+                return Response::Malformed;
+            };
+            return policy_response(db.set_nas_policy(
+                token,
+                &q.nas_id,
+                &q.device,
+                q.expected_version,
+                q.vlan,
+            ));
+        }
+        Route::ClearNasPolicy => {
+            let Some(q) = object::<ClearNasPolicy>(body) else {
+                return Response::Malformed;
+            };
+            return match db.clear_nas_policy(token, &q.nas_id, &q.device, q.expected_version) {
+                Ok(()) => Response::Json(json!({"cleared": true})),
+                Err(err) => policy_error_response(err),
+            };
+        }
+        _ => {}
+    }
     let (device, expected, action) = match route {
         Route::Set => {
             let Some(q) = object::<Set>(body) else {
@@ -138,12 +200,18 @@ pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]
     policy_response(db.change_policy(token, &device, expected, action))
 }
 
+fn policy_error_response(err: PolicyError) -> Response {
+    match err {
+        PolicyError::Forbidden => Response::Denied,
+        PolicyError::Invalid => Response::Malformed,
+        PolicyError::Conflict => Response::Conflict,
+        PolicyError::Storage => Response::Unavailable,
+    }
+}
+
 fn policy_response(result: Result<PolicySnapshot, PolicyError>) -> Response {
     match result {
         Ok(policy) => Response::Json(json!({"vlan":policy.vlan, "policy_version":policy.version})),
-        Err(PolicyError::Forbidden) => Response::Denied,
-        Err(PolicyError::Invalid) => Response::Malformed,
-        Err(PolicyError::Conflict) => Response::Conflict,
-        Err(PolicyError::Storage) => Response::Unavailable,
+        Err(err) => policy_error_response(err),
     }
 }
