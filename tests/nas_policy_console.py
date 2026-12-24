@@ -209,6 +209,96 @@ secret_env = "RADIX_TEST_SECRET"
         assert ("lab", "2", "130", "已清除") in history(zh), history(zh)
         viewer.request("/console/preferences?locale=en&theme=system&next=%2Fconsole%2Fpolicies", expect=303)
 
+        # Administrators can review restoring an earlier revision from the history.
+        # The revision in effect offers no restore; viewers see no Action column.
+        def history_row(page, nas, revision):
+            rows = [row for row in history_rows(page)
+                    if f"<code>{nas}</code>" in row and f'name="restore_version" value="{revision}"' in row]
+            return rows
+
+        _, page = admin.request(PAGE)
+        assert "Review restore" in page
+        assert history_row(page, "lab", 3) == []
+        assert len(history_row(page, "lab", 1)) == 1 and len(history_row(page, "lab", 2)) == 1
+        assert 'name="expected_version" value="3"' in history_row(page, "lab", 1)[0]
+        _, read_only = viewer.request(PAGE)
+        assert "Review restore" not in read_only and 'name="restore_version"' not in read_only
+        admin.request("/console/preferences?locale=zh-CN&theme=system&next=%2Fconsole%2Fpolicies",
+                      expect=303)
+        _, zh = admin.request(PAGE)
+        assert "审核恢复" in zh and "恢复较早的版本会将其 VLAN 记录为新版本" in zh
+        admin.request("/console/preferences?locale=en&theme=system&next=%2Fconsole%2Fpolicies", expect=303)
+
+        restore = dict(key, expected_version=3, restore_version=1, operation="rollback")
+        viewer.post(REVIEW, expect=403, **restore)
+        admin.request(REVIEW, form=restore, expect=403)
+        admin.request(REVIEW, form=dict(restore, csrf="0" * 64), expect=403)
+        for bad in (
+            dict(key, expected_version=3, operation="rollback"),
+            dict(restore, restore_version=0),
+            dict(restore, vlan=120),
+            dict(key, expected_version=3, vlan=120, restore_version=1),
+        ):
+            review(admin, expect=400, **bad)
+        for conflict in (
+            dict(restore, restore_version=3),
+            dict(restore, restore_version=9),
+            dict(restore, expected_version=2),
+            dict(restore, expected_version=0),
+        ):
+            review(admin, expect=409, **conflict)
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 150, 3)]
+
+        # A restore review goes stale if the override changes before it is applied.
+        _, body = review(admin, **restore)
+        assert "Review restoring an earlier per-NAS VLAN override" in body
+        assert "Restore revision" in body and "Restore override revision" in body
+        stale = console.field(body, "confirmation")
+        confirm(admin, expect=303, **dict(key, expected_version=3, vlan=155))
+        admin.apply("policies", stale, expect=409)
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 155, 4)]
+
+        # Audit failure rolls back the console restore; the confirmation is consumed.
+        restore = dict(key, expected_version=4, restore_version=1, operation="rollback")
+        pending = console.field(review(admin, **restore)[1], "confirmation")
+        with db:
+            db.execute(
+                """CREATE TRIGGER fail_nas_rollback_audit BEFORE INSERT ON audit_logs
+                   WHEN NEW.action='nas_policy_rolled_back'
+                   BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+            )
+        try:
+            admin.apply("policies", pending, expect=503)
+            assert overrides(db) == [("branch-b", 220, 1), ("lab", 155, 4)]
+        finally:
+            with db:
+                db.execute("DROP TRIGGER fail_nas_rollback_audit")
+        admin.apply("policies", pending, expect=409)
+        _, reply, _, _ = confirm(admin, expect=303, **restore)
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 120, 5)]
+        assert audit(db, "nas_policy_rolled_back")[-1][1:] == (
+            f"lab:{m3.DEVICE}", "version=5,restored_from=1,vlan=120")
+        _, page = admin.request(reply["Location"])
+        assert "Earlier per-NAS VLAN restored as a new revision." in page
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=120))
+        # branch-b keeps its independent override.
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=120))
+
+        # After a clear, the history offers restores that re-create the override (expected 0).
+        confirm(admin, expect=303, **dict(key, expected_version=5, operation="clear"))
+        assert overrides(db) == [("branch-b", 220, 1)]
+        _, page = admin.request(PAGE)
+        assert 'name="expected_version" value="0"' in history_row(page, "lab", 2)[0]
+        _, reply, _, _ = confirm(
+            admin, expect=303, **dict(key, expected_version=0, restore_version=2, operation="rollback"))
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 130, 6)]
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=130))
+        _, page = admin.request(PAGE)
+        assert history(page)[:3] == [
+            ("lab", "6", "130", "Active"), ("lab", "5", "120", "Cleared"), ("lab", "4", "155", "Superseded"),
+        ], history(page)
+        assert history_row(page, "lab", 6) == []
+
         # More than 100 registered NAS devices: the unfiltered panel is truncated and a
         # NAS filter reaches any registered NAS, keeps the device, and scopes the history.
         with db:
@@ -247,7 +337,7 @@ secret_env = "RADIX_TEST_SECRET"
             admin.request(f"{PAGE}&nas={bad}", expect=400)
         admin.request(f"{PAGE}&nas=lab&unknown=1", expect=400)
         # NAS history is immutable, so the referenced synthetic NAS rows stay registered.
-        assert overrides(db) == [("branch-b", 220, 1), ("lab", 150, 3), ("site-119", 310, 1)]
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 130, 6), ("site-119", 310, 1)]
 
         # A disabled viewer loses access to the page and the review route.
         viewer_id, revision, *_ = oc.account(db, oc.VIEWER)

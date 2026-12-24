@@ -53,6 +53,7 @@ pub(crate) enum Route {
     GetNasPolicy,
     SetNasPolicy,
     ClearNasPolicy,
+    RollbackNasPolicy,
 }
 
 impl Route {
@@ -66,6 +67,7 @@ impl Route {
                 | Self::GetNasPolicy
                 | Self::SetNasPolicy
                 | Self::ClearNasPolicy
+                | Self::RollbackNasPolicy
         )
     }
 }
@@ -152,6 +154,7 @@ fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, 
         "/v1/policy/nas/get" => Route::GetNasPolicy,
         "/v1/policy/nas/set" => Route::SetNasPolicy,
         "/v1/policy/nas/clear" => Route::ClearNasPolicy,
+        "/v1/policy/nas/rollback" => Route::RollbackNasPolicy,
         _ => return None,
     };
     if route.management() != management {
@@ -555,7 +558,8 @@ impl Transport {
                         | Route::Rollback
                         | Route::GetNasPolicy
                         | Route::SetNasPolicy
-                        | Route::ClearNasPolicy,
+                        | Route::ClearNasPolicy
+                        | Route::RollbackNasPolicy,
                         Some(chain),
                     ) => self.server.client(chain).map(Some),
                     _ => Err("https_invalid_client"),

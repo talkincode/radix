@@ -965,6 +965,15 @@ pub(super) fn chinese(message: &str) -> &str {
         "New override VLAN" => "新的覆盖 VLAN",
         "Review override" => "审核覆盖策略",
         "Review clear" => "审核清除",
+        "Review restore" => "审核恢复",
+        "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision." => {
+            "最近记录的 100 条覆盖策略版本，按从新到旧排列。已清除的版本仍会保留记录。恢复较早的版本会将其 VLAN 记录为新版本。"
+        }
+        "Review restoring an earlier per-NAS VLAN override" => "审核恢复较早的按 NAS 覆盖 VLAN",
+        "Restore override revision" => "恢复覆盖策略版本",
+        "Earlier per-NAS VLAN restored as a new revision. It applies on the next full authentication through that NAS." => {
+            "较早的按 NAS VLAN 已作为新版本恢复，将在下次通过该 NAS 完整认证时生效。"
+        }
         "Review per-NAS VLAN override" => "审核按 NAS 覆盖 VLAN",
         "Review clearing a per-NAS VLAN override" => "审核清除按 NAS 覆盖 VLAN",
         "Device policy VLAN" => "设备策略 VLAN",

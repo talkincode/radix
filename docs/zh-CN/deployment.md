@@ -274,7 +274,7 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 只有已启用的 `admin` 才能通过 HTTPS [修改或回滚 VLAN 策略](../m4.md)。写入前核对设备 ID 和当前策略版本。遇到版本冲突，先确认当前策略再重试。回滚会用新的版本号恢复历史 VLAN，保留已有撤权记录。新策略在下次完整认证时生效，NAS 上的现有会话可能仍然在线。
 
-在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。
+在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。已启用的 `admin` 还可通过 `/v1/policy/nas/rollback`（参数为 `nas_id`、`device`、`expected_version`、`restore_version`）恢复同一 NAS 覆盖策略中较早记录的版本所用的 VLAN。覆盖策略生效期间，`expected_version` 必须是当前版本，`restore_version` 必须是更早的版本。清除之后，传入 `expected_version` 0 即可从任意已记录的版本重新创建覆盖策略。恢复的 VLAN 总是以新的版本号保存，因此在被恢复版本或其后任何版本下签发的授权都不会重新生效。响应返回恢复后的 `vlan` 和新的 `policy_version`。恢复当前版本或更晚的版本返回 400；`expected_version` 过期、版本未记录，或该版本只在其他 NAS 下记录过，返回 409。每次回滚都会写入一条 `nas_policy_rolled_back` 审计记录，审计写入失败时整个变更回滚。
 
 本地命令行和浏览器管理台也可以管理这些覆盖策略。命令行从重定向的标准输入读取操作员令牌：
 
@@ -284,9 +284,10 @@ radix-server nas-policy-list --database radix.db --device lab-a --nas branch < v
 radix-server nas-policy-get --database radix.db --nas branch-a --device lab-a < viewer.token
 radix-server nas-policy-set --database radix.db --nas branch-a --device lab-a --expected-version 0 --vlan 120 < admin.token
 radix-server nas-policy-clear --database radix.db --nas branch-a --device lab-a --expected-version 1 < admin.token
+radix-server nas-policy-rollback --database radix.db --nas branch-a --device lab-a --expected-version 2 --restore-version 1 < admin.token
 ```
 
-创建覆盖策略时传入 `--expected-version 0`。清除后再次创建时，版本号会从已记录的最高版本继续递增。在浏览器管理台中打开某个设备的 **VLAN 策略（Policies）** 页面，**按 NAS 覆盖 VLAN** 面板会列出每个已注册的 NAS，以及它的覆盖策略或回退使用的设备策略。拥有“修改策略”权限的操作员可以先审核、再应用新的覆盖策略、更新或清除操作。每次变更都会核对页面显示的版本，并写入审计日志。
+创建覆盖策略时传入 `--expected-version 0`。清除后再次创建时，版本号会从已记录的最高版本继续递增。在浏览器管理台中打开某个设备的 **VLAN 策略（Policies）** 页面，**按 NAS 覆盖 VLAN** 面板会列出每个已注册的 NAS，以及它的覆盖策略或回退使用的设备策略。拥有“修改策略”权限的操作员可以先审核、再应用新的覆盖策略、更新或清除操作。**按 NAS 覆盖策略历史**会为这些操作员增加**操作**列，除当前生效的版本外，每个版本都提供**审核恢复**。恢复同样经过审核和一次性确认，以页面显示的覆盖策略版本为准，并将恢复的 VLAN 记录为新版本。清除之后，恢复操作会重新创建覆盖策略。每次变更都会核对页面显示的版本，并写入审计日志。
 
 `nas-policy-list` 还会返回 `history`，即该设备最近记录的 100 条不可变 `nas_policy_history` 版本，按从新到旧排列。每条版本标记为 `active`（当前生效）、`superseded`（已被后续版本取代）或 `cleared`（该版本生效期间覆盖策略被清除）。可选的 `--nas SUBSTRING` 只保留 ID 中包含该字面子串（区分大小写）的 NAS，对 NAS 列表和历史同时生效。不加筛选时，NAS 列表最多列出前 100 个已注册的 NAS 设备，并将 `truncated` 置为 `true`；可用筛选查看其他 NAS。`nas_filter` 回显所用筛选，未筛选时为 `null`。
 
