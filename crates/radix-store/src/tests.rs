@@ -1628,6 +1628,183 @@ fn nas_policy_filter_and_history_states_across_set_update_clear_recreate() -> ru
 }
 
 #[test]
+fn nas_policy_history_pages_reach_revisions_older_than_the_newest_hundred() -> rusqlite::Result<()>
+{
+    use crate::{MAX_NAS_POLICY_HISTORY_OFFSET, NasPolicyHistoryState::*};
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!(
+        "radix-nas-policy-history-pages-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [0x11u8; 32];
+    let viewer = [0x22u8; 32];
+    let stranger = [0x33u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    store.configure(&[
+        Nas {
+            id: "branch-a".to_owned(),
+            enabled: true,
+            endpoints: vec!["127.0.0.2".parse().unwrap()],
+        },
+        Nas {
+            id: "branch-b".to_owned(),
+            enabled: true,
+            endpoints: vec!["::2".parse().unwrap()],
+        },
+    ])?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u1','alice','active');
+         INSERT INTO devices VALUES ('d1','u1','active');
+         INSERT INTO device_policies VALUES ('d1',20,1);",
+    )?;
+    let viewer_auth = OperatorAuth::Token(&viewer);
+    // 125 revisions across two NAS devices, the newest on branch-a.
+    store
+        .set_nas_policy(&admin, "branch-a", "d1", 0, 100)
+        .unwrap();
+    store
+        .set_nas_policy(&admin, "branch-b", "d1", 0, 200)
+        .unwrap();
+    for version in 1..60 {
+        store
+            .set_nas_policy(
+                &admin,
+                "branch-b",
+                "d1",
+                version,
+                200 + (version % 7) as u16,
+            )
+            .unwrap();
+    }
+    for version in 1..65 {
+        store
+            .set_nas_policy(
+                &admin,
+                "branch-a",
+                "d1",
+                version,
+                100 + (version % 5) as u16,
+            )
+            .unwrap();
+    }
+    store
+        .clear_nas_policy(&admin, "branch-b", "d1", 60)
+        .unwrap();
+    let total: i64 = store
+        .0
+        .query_row("SELECT COUNT(*) FROM nas_policy_history", [], |r| r.get(0))?;
+    assert_eq!(total, 125);
+
+    let page = |nas: Option<&str>, limit: u16, offset: u32| {
+        store
+            .nas_policy_history_page_for_device_as(viewer_auth, "d1", nas, limit, offset)
+            .unwrap()
+    };
+    let first = page(None, 100, 0);
+    assert_eq!(first.entries.len(), 100);
+    assert_eq!(first.offset, 0);
+    assert!(first.truncated);
+    // Offset 0 keeps the existing unpaged result.
+    assert_eq!(
+        first.entries,
+        store
+            .nas_policy_history_for_device_as(viewer_auth, "d1", None, 100)
+            .unwrap()
+    );
+    let second = page(None, 100, 100);
+    assert_eq!(second.entries.len(), 25);
+    assert_eq!(second.offset, 100);
+    assert!(!second.truncated);
+    let oldest = second.entries.last().unwrap();
+    assert_eq!((oldest.nas_id.as_str(), oldest.version), ("branch-a", 1));
+    // Pages are disjoint and ordered: together they list every revision once.
+    let mut seen: Vec<_> = first
+        .entries
+        .iter()
+        .chain(&second.entries)
+        .map(|e| (e.nas_id.clone(), e.version))
+        .collect();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 125);
+    // An offset beyond the end is an empty last page.
+    let beyond = page(None, 100, 125);
+    assert!(beyond.entries.is_empty() && !beyond.truncated);
+    // Small pages report older revisions until the last one.
+    let small = page(None, 50, 100);
+    assert_eq!(small.entries.len(), 25);
+    assert!(!small.truncated);
+    let middle = page(None, 50, 50);
+    assert_eq!(middle.entries.len(), 50);
+    assert!(middle.truncated);
+    assert_eq!(middle.entries, first.entries[50..].to_vec());
+
+    // Filters apply before paging; the cleared newest branch-b revision keeps its state.
+    let b_first = page(Some("branch-b"), 50, 0);
+    assert_eq!(b_first.entries.len(), 50);
+    assert!(b_first.truncated);
+    assert_eq!(b_first.entries[0].state, Cleared);
+    let b_second = page(Some("branch-b"), 50, 50);
+    assert_eq!(b_second.entries.len(), 10);
+    assert!(!b_second.truncated);
+    assert!(b_second.entries.iter().all(|e| e.nas_id == "branch-b"));
+
+    // Authorization precedes validation; offsets above the bound are invalid.
+    assert_eq!(
+        store.nas_policy_history_page_for_device_as(
+            OperatorAuth::Token(&stranger),
+            "d1",
+            None,
+            100,
+            MAX_NAS_POLICY_HISTORY_OFFSET + 1
+        ),
+        Err(PolicyError::Forbidden)
+    );
+    assert_eq!(
+        store.nas_policy_history_page_for_device_as(
+            viewer_auth,
+            "d1",
+            None,
+            100,
+            MAX_NAS_POLICY_HISTORY_OFFSET + 1
+        ),
+        Err(PolicyError::Invalid)
+    );
+    assert!(
+        store
+            .nas_policy_history_page_for_device_as(
+                viewer_auth,
+                "d1",
+                None,
+                100,
+                MAX_NAS_POLICY_HISTORY_OFFSET
+            )
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    // Paging never writes.
+    let audits: i64 = store
+        .0
+        .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?;
+    page(None, 100, 100);
+    let after: i64 = store
+        .0
+        .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?;
+    assert_eq!(audits, after);
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
 fn v17_nas_policy_rollback_records_fresh_revisions_and_rolls_back_on_audit_failure()
 -> rusqlite::Result<()> {
     use sha2::{Digest, Sha256};
