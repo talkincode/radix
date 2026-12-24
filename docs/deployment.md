@@ -274,6 +274,8 @@ To read one device’s current configuration, keep the same TLS settings, token 
 
 Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Verify the device ID and current policy version before writing. If the version conflicts, check the current policy before retrying. Rollback restores a previous VLAN under a new version and preserves revocations. Changes apply at the next full authentication. Existing NAS sessions may remain connected.
 
+In multi-branch deployments, pass an optional `"nas_id"` field to `/v1/audit/search` to scope overlapping address space to one NAS. Enabled `viewer` or `admin` operators can inspect per-NAS overrides with `/v1/policy/nas/get`, and an enabled `admin` can create, update or remove them with `/v1/policy/nas/set` and `/v1/policy/nas/clear`.
+
 ## Enable the browser console
 
 Configure a dedicated HTTPS listener for managed operator accounts. Use a server certificate valid for the exact hostname operators open in their browsers. The example uses the IPv6 loopback address. For IPv4 use `127.0.0.1:19444`. For dual stack list both listeners. On a separate management network, replace the example hostname and addresses with that network’s values.

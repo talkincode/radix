@@ -274,6 +274,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 只有已启用的 `admin` 才能通过 HTTPS [修改或回滚 VLAN 策略](../m4.md)。写入前核对设备 ID 和当前策略版本。遇到版本冲突，先确认当前策略再重试。回滚会用新的版本号恢复历史 VLAN，保留已有撤权记录。新策略在下次完整认证时生效，NAS 上的现有会话可能仍然在线。
 
+在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。
+
 ## 启用浏览器管理台
 
 为操作员账号配置独立的 HTTPS 监听器，服务端证书须覆盖操作员在浏览器中打开的主机名。示例使用 IPv6 回环地址。IPv4 使用 `127.0.0.1:19444`，双栈配置可同时列出两个监听地址。使用独立管理网络时，改为该网络的实际主机名与地址。
