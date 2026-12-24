@@ -7,7 +7,7 @@ use radix_store::{
     ConsoleDeviceAccess, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas, ConsoleOverview,
     ConsolePolicy, ConsoleSession, ConsoleUser, OperatorCapability, RevocationReason,
 };
-use radix_store::{NasPolicyList, PolicySnapshot};
+use radix_store::{NasPolicyHistoryEntry, NasPolicyList, PolicySnapshot};
 use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
 
@@ -306,6 +306,7 @@ pub(super) enum PageData {
         policy: Option<ConsolePolicy>,
         choices: DeviceChoices,
         nas_policies: Option<NasPolicyList>,
+        nas_history: Vec<NasPolicyHistoryEntry>,
     },
     Enforcement {
         evidence: Box<ConsoleEnforcement>,
@@ -505,7 +506,14 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             policy,
             choices,
             nas_policies,
-        } => changes::policies(policy.as_ref(), &choices, nas_policies.as_ref(), context),
+            nas_history,
+        } => changes::policies(
+            policy.as_ref(),
+            &choices,
+            nas_policies.as_ref(),
+            &nas_history,
+            context,
+        ),
         PageData::Enforcement { evidence, choices } => {
             changes::enforcement(&evidence, &choices, context)
         }

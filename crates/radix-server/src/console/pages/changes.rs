@@ -318,6 +318,7 @@ pub(super) fn policies(
     policy: Option<&ConsolePolicy>,
     choices: &DeviceChoices,
     nas_policies: Option<&NasPolicyList>,
+    nas_history: &[NasPolicyHistoryEntry],
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
@@ -399,7 +400,14 @@ pub(super) fn policies(
         "A rollback records the restored VLAN under a new revision.",
         &format!("{history}{}", context.pager()),
     );
-    let overrides = nas_policy_panel(device, current.vlan, nas_policies, can_change, context);
+    let overrides = nas_policy_panel(
+        device,
+        current.vlan,
+        nas_policies,
+        nas_history,
+        can_change,
+        context,
+    );
     format!(r#"{status}<div class="rx-device-grid">{current_panel}{history}</div>{overrides}"#)
 }
 
@@ -407,6 +415,7 @@ fn nas_policy_panel(
     device: &str,
     global_vlan: u16,
     nas_policies: Option<&NasPolicyList>,
+    nas_history: &[NasPolicyHistoryEntry],
     can_change: bool,
     context: &Context<'_>,
 ) -> String {
@@ -470,7 +479,34 @@ fn nas_policy_panel(
         };
         vec![format!("<code>{nas}</code>"), registration, escape(&state), actions]
     });
-    let mut body = table(
+    let nas_filter = context.filters.nas;
+    let filter_form = format!(
+        r#"<form class="rx-actions rx-inventory-filter" method="get" action="{}">{}{}
+        <label class="rx-field"><span>{}</span><input class="rx-input" type="search" name="nas" maxlength="64" value="{}" placeholder="{}"></label>
+        <button class="rx-button" type="submit">{}</button>{}</form>"#,
+        Page::Policies.path(),
+        hidden("device", device),
+        context.limit_field(),
+        escape(locale.text("Filter NAS by ID")),
+        escape(nas_filter.unwrap_or("")),
+        escape(locale.text("Part of a NAS ID")),
+        escape(locale.text("Filter NAS")),
+        if nas_filter.is_some() {
+            link(
+                &Filters {
+                    nas: None,
+                    ..context.filters
+                }
+                .href(Page::Policies, &[]),
+                locale.text("Show all NAS devices"),
+                "rx-button rx-quiet",
+            )
+        } else {
+            String::new()
+        },
+    );
+    let mut body = filter_form;
+    body.push_str(&table(
         locale,
         &[
             "Switch or access point",
@@ -479,14 +515,45 @@ fn nas_policy_panel(
             "Action",
         ],
         rows,
-        "No NAS devices are registered.",
-    );
+        if nas_filter.is_some() {
+            "No registered NAS devices match this filter."
+        } else {
+            "No NAS devices are registered."
+        },
+    ));
     if list.truncated {
         body.push_str(&format!(
             "<p class=\"rx-muted\">{}</p>",
-            escape(locale.text("Only the first 100 registered NAS devices are listed."))
+            escape(locale.text(
+                "Only the first 100 matching NAS devices are listed. Narrow the NAS filter to reach others."
+            ))
         ));
     }
+    let history = table(
+        locale,
+        &["Switch or access point", "Revision", "VLAN", "State"],
+        nas_history.iter().map(|entry| {
+            let (label, tone) = match entry.state {
+                radix_store::NasPolicyHistoryState::Active => ("Active", Tone::Info),
+                radix_store::NasPolicyHistoryState::Superseded => ("Superseded", Tone::Neutral),
+                radix_store::NasPolicyHistoryState::Cleared => ("Cleared", Tone::Warn),
+            };
+            vec![
+                format!("<code>{}</code>", escape(&entry.nas_id)),
+                entry.version.to_string(),
+                entry.vlan.to_string(),
+                locale.badge(label, tone),
+            ]
+        }),
+        "No per-NAS override revisions are recorded.",
+    );
+    body.push_str(&format!(
+        "<h3 class=\"rx-subheading\">{}</h3><p class=\"rx-muted\">{}</p>{history}",
+        escape(locale.text("Per-NAS override history")),
+        escape(locale.text(
+            "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded."
+        )),
+    ));
     if !can_change {
         body.push_str(&format!(
             "<p class=\"rx-muted\">{}</p>",

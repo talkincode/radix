@@ -1871,17 +1871,38 @@ impl Console {
                                 policy: None,
                                 choices,
                                 nas_policies: None,
+                                nas_history: Vec::new(),
                             })
                         }
                         Some(id) => {
-                            let nas_policies =
-                                db.list_nas_policies_for_device_as(identity.auth(), id, 100)?;
+                            let nas_filter = query.nas.as_deref();
+                            if nas_filter.is_some_and(|nas| {
+                                nas.len() > 64
+                                    || !nas
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                            }) {
+                                return Err(Error::Invalid);
+                            }
+                            let nas_policies = db.search_nas_policies_for_device_as(
+                                identity.auth(),
+                                id,
+                                nas_filter,
+                                100,
+                            )?;
+                            let nas_history = db.nas_policy_history_for_device_as(
+                                identity.auth(),
+                                id,
+                                nas_filter,
+                                100,
+                            )?;
                             PageView::paged(
                                 db.console_policy_page(identity.auth(), id, window)?,
                                 |policy| PageData::Policies {
                                     policy: Some(policy),
                                     choices,
                                     nas_policies: Some(nas_policies),
+                                    nas_history,
                                 },
                             )
                         }
@@ -1889,6 +1910,7 @@ impl Console {
                             policy: None,
                             choices,
                             nas_policies: None,
+                            nas_history: Vec::new(),
                         }),
                     }
                 }
@@ -2636,9 +2658,8 @@ impl Query {
                 "back",
             ],
             Page::Network => &["nas", "limit", "page", "back"],
-            Page::Credentials | Page::Policies | Page::Enforcement => {
-                &["device", "limit", "page", "back"]
-            }
+            Page::Policies => &["device", "nas", "limit", "page", "back"],
+            Page::Credentials | Page::Enforcement => &["device", "limit", "page", "back"],
             Page::Audit => &[
                 "action", "q", "from", "to", "limit", "page", "snapshot", "back",
             ],
