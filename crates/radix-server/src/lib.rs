@@ -4,6 +4,7 @@ mod config;
 mod console;
 mod disconnect;
 mod eap;
+mod fleet_sync;
 mod fragments;
 mod https;
 mod issuer;
@@ -122,6 +123,11 @@ pub fn run_cli_with_extension(
     if flag.as_deref().is_some_and(|v| v == "audit-search") {
         return admin::audit(&args.collect::<Vec<_>>());
     }
+    if let Some(command @ ("fleet-sync-export" | "fleet-sync-import")) =
+        flag.as_deref().and_then(|v| v.to_str())
+    {
+        return fleet_sync::run(command, &args.collect::<Vec<_>>());
+    }
     if flag.as_deref().is_some_and(|v| v == "disconnect-session") {
         return disconnect::run(&args.collect::<Vec<_>>());
     }
@@ -165,6 +171,11 @@ pub fn run_cli_with_extension(
                 maintenance::BACKUP,
                 maintenance::RESTORE_CHECK,
                 maintenance::RECORD_OBSERVATION
+            );
+            println!(
+                "       {name} {}\n       {name} {}\nKeyless fleet snapshot commands read an operator token from redirected stdin. Export never overwrites an existing file.",
+                fleet_sync::EXPORT,
+                fleet_sync::IMPORT
             );
             for line in extension.usage_lines() {
                 println!("       {name} {line}");
