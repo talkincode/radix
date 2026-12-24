@@ -438,7 +438,12 @@ impl Config {
                 return Err("invalid RadSec Disconnect settings");
             }
             opts.socket = base.join(&opts.socket);
-            if !radsec_disconnect_sockets.insert(opts.socket.clone()) {
+            // Compare absolute spellings so `lab/a.sock` and `/srv/lab/a.sock`
+            // cannot bind the same control socket twice.
+            let key = std::path::absolute(&opts.socket)
+                .map(|path| lexical_path(&path))
+                .unwrap_or_else(|_| lexical_path(&opts.socket));
+            if !radsec_disconnect_sockets.insert(key) {
                 return Err("invalid RadSec Disconnect settings");
             }
         }
@@ -460,6 +465,27 @@ impl Config {
         };
         Ok((config, udp_disconnect))
     }
+}
+
+/// Normalize `.` and `..` components without touching the filesystem, so two
+/// spellings of one RadSec Disconnect socket are detected as duplicates.
+fn lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(component),
+            },
+            other => parts.push(other),
+        }
+    }
+    parts.iter().collect()
 }
 
 #[cfg(test)]
@@ -623,6 +649,61 @@ endpoint = "[::1]:3799"
             "nas = \"branch-a\"\nnas_identifier = \"BranchA2\"\nbind = \"127.0.0.1:0\"\nendpoint = \"127.0.0.1:3800\"",
         );
         assert_eq!(parse(&dup).err(), Some("invalid UDP Disconnect settings"));
+    }
+
+    #[test]
+    fn multi_nas_radsec_disconnect_rejects_aliased_sockets_and_duplicates() {
+        let base = format!(
+            "{RADSEC}[[nas]]\nid = \"second\"\nenabled = true\nendpoints = []\nsecret_env = \"TEST_SECRET\"\nradsec_fingerprint = \"{}\"\n",
+            "cd".repeat(32)
+        );
+        let valid = format!(
+            "{base}[[radsec_disconnect]]\nnas = \"pinned\"\nnas_identifier = \"Hub\"\nsocket = \"pinned.sock\"\n[[radsec_disconnect]]\nnas = \"second\"\nnas_identifier = \"Branch\"\nsocket = \"second.sock\"\n"
+        );
+        let config = parse(&valid).unwrap();
+        assert_eq!(config.radsec_disconnect.len(), 2);
+        assert_eq!(
+            config.radsec_disconnect[0].socket,
+            Path::new("lab/pinned.sock")
+        );
+        assert_eq!(
+            config.radsec_disconnect[1].socket,
+            Path::new("lab/second.sock")
+        );
+        let absolute = std::path::absolute("lab/pinned.sock").unwrap();
+        for alias in [
+            "./pinned.sock".to_owned(),
+            "control/../pinned.sock".to_owned(),
+            absolute.to_str().unwrap().to_owned(),
+        ] {
+            let dup = valid.replace("socket = \"second.sock\"", &format!("socket = \"{alias}\""));
+            assert_ne!(dup, valid);
+            assert_eq!(
+                parse(&dup).err(),
+                Some("invalid RadSec Disconnect settings")
+            );
+        }
+        let dup_nas = valid.replace(
+            "nas = \"second\"\nnas_identifier",
+            "nas = \"pinned\"\nnas_identifier",
+        );
+        assert_ne!(dup_nas, valid);
+        assert_eq!(
+            parse(&dup_nas).err(),
+            Some("invalid RadSec Disconnect settings")
+        );
+        let unpinned = valid.replace(
+            "nas = \"second\"\nnas_identifier",
+            "nas = \"unknown\"\nnas_identifier",
+        );
+        assert_eq!(
+            parse(&unpinned).err(),
+            Some("invalid RadSec Disconnect settings")
+        );
+        assert_eq!(
+            lexical_path(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
     }
 
     #[test]
