@@ -130,7 +130,11 @@ pub fn run_cli_with_extension(
         return fleet_sync::run(command, &args.collect::<Vec<_>>());
     }
     if let Some(
-        command @ ("nas-policy-list" | "nas-policy-get" | "nas-policy-set" | "nas-policy-clear"),
+        command @ ("nas-policy-list"
+        | "nas-policy-get"
+        | "nas-policy-set"
+        | "nas-policy-clear"
+        | "nas-policy-rollback"),
     ) = flag.as_deref().and_then(|v| v.to_str())
     {
         return nas_policy::run(command, &args.collect::<Vec<_>>());

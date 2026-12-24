@@ -76,6 +76,15 @@ struct ClearNasPolicy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RollbackNasPolicy {
+    nas_id: String,
+    device: String,
+    expected_version: i64,
+    restore_version: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetPolicy {
     device: String,
 }
@@ -162,6 +171,18 @@ pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]
                 &q.device,
                 q.expected_version,
                 q.vlan,
+            ));
+        }
+        Route::RollbackNasPolicy => {
+            let Some(q) = object::<RollbackNasPolicy>(body) else {
+                return Response::Malformed;
+            };
+            return policy_response(db.rollback_nas_policy(
+                token,
+                &q.nas_id,
+                &q.device,
+                q.expected_version,
+                q.restore_version,
             ));
         }
         Route::ClearNasPolicy => {

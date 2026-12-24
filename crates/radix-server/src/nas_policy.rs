@@ -13,6 +13,7 @@ pub const SET: &str =
     "nas-policy-set --database PATH --nas ID --device ID --expected-version N --vlan N";
 pub const CLEAR: &str =
     "nas-policy-clear --database PATH --nas ID --device ID --expected-version N";
+pub const ROLLBACK: &str = "nas-policy-rollback --database PATH --nas ID --device ID --expected-version N --restore-version N";
 const LIST_LIMIT: u16 = 100;
 
 fn map_error(err: PolicyError) -> &'static str {
@@ -211,12 +212,61 @@ fn run_clear(args: &[OsString]) -> ExitCode {
     finish_result("NAS policy clear", result)
 }
 
+fn run_rollback(args: &[OsString]) -> ExitCode {
+    let Ok(pairs) = parse_pair_args(
+        args,
+        &[
+            "--database",
+            "--nas",
+            "--device",
+            "--expected-version",
+            "--restore-version",
+        ],
+    ) else {
+        return usage(ROLLBACK);
+    };
+    let (Some(database), Some(nas), Some(device)) = (
+        text(&pairs, "--database"),
+        text(&pairs, "--nas"),
+        text(&pairs, "--device"),
+    ) else {
+        return usage(ROLLBACK);
+    };
+    let (Some(expected_version), Some(restore_version)) = (
+        number::<i64>(&pairs, "--expected-version").filter(|version| *version >= 0),
+        number::<i64>(&pairs, "--restore-version").filter(|version| *version > 0),
+    ) else {
+        return usage(ROLLBACK);
+    };
+    let result = (|| -> Result<(), &'static str> {
+        let token = operator_token()?;
+        let mut store = Store::open_existing(Path::new(database))
+            .map_err(|_| "current database unavailable")?;
+        let policy = store
+            .rollback_nas_policy(&token, nas, device, expected_version, restore_version)
+            .map_err(map_error)?;
+        println!(
+            "{}",
+            json!({
+                "nas_id": nas,
+                "device": device,
+                "vlan": policy.vlan,
+                "policy_version": policy.version,
+                "restored_from": restore_version,
+            })
+        );
+        Ok(())
+    })();
+    finish_result("NAS policy rollback", result)
+}
+
 pub fn run(command: &str, args: &[OsString]) -> ExitCode {
     match command {
         "nas-policy-list" => run_list(args),
         "nas-policy-get" => run_get(args),
         "nas-policy-set" => run_set(args),
         "nas-policy-clear" => run_clear(args),
+        "nas-policy-rollback" => run_rollback(args),
         _ => ExitCode::from(2),
     }
 }
