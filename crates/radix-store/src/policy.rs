@@ -122,6 +122,36 @@ pub struct NasPolicyList {
     pub truncated: bool,
 }
 
+/// Lifecycle state of one immutable per-NAS VLAN override revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NasPolicyHistoryState {
+    /// The revision is the override currently applied on that NAS.
+    Active,
+    /// A later revision replaced this one while the override stayed active.
+    Superseded,
+    /// The override was cleared while this revision was active.
+    Cleared,
+}
+
+impl NasPolicyHistoryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Cleared => "cleared",
+        }
+    }
+}
+
+/// One immutable `nas_policy_history` revision of a per-NAS VLAN override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasPolicyHistoryEntry {
+    pub nas_id: String,
+    pub version: i64,
+    pub vlan: u16,
+    pub state: NasPolicyHistoryState,
+}
+
 impl Store {
     /// Read the configured policy by exact device ID in the same snapshot as
     /// the operator check. Neither a grant nor an address observation is needed.
@@ -239,9 +269,29 @@ impl Store {
         device: &str,
         limit: u16,
     ) -> Result<crate::NasPolicyList, PolicyError> {
+        self.search_nas_policies_for_device_as(auth, device, None, limit)
+    }
+
+    /// List registered NAS devices whose ID contains `nas_filter` (literal,
+    /// case-sensitive substring; `None` lists all) with the active per-NAS
+    /// VLAN override, if any, for one device. Any enabled operator may read
+    /// this view. The list is bounded and reports whether more matching NAS
+    /// devices exist, so deployments with more than 100 NAS devices can
+    /// still reach every NAS through a narrower filter.
+    pub fn search_nas_policies_for_device_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        nas_filter: Option<&str>,
+        limit: u16,
+    ) -> Result<crate::NasPolicyList, PolicyError> {
+        let filter = nas_filter.unwrap_or("");
         let tx = self.0.unchecked_transaction()?;
         if crate::operators::resolve_operator(&tx, auth)?.is_none() {
             return Err(PolicyError::Forbidden);
+        }
+        if !filter.is_empty() && !valid_nas_id(filter) {
+            return Err(PolicyError::Invalid);
         }
         if device.is_empty() || device.chars().any(char::is_control) || !(1..=100).contains(&limit)
         {
@@ -251,10 +301,11 @@ impl Store {
             "SELECT n.id, n.enabled, p.vlan_id, p.policy_version
              FROM nas_devices n
              LEFT JOIN nas_device_policies p ON p.nas_id=n.id AND p.device_id=?1
+             WHERE ?3='' OR instr(n.id, ?3)>0
              ORDER BY n.id LIMIT ?2",
         )?;
         let mut rows = statement
-            .query_map(params![device, i64::from(limit) + 1], |row| {
+            .query_map(params![device, i64::from(limit) + 1, filter], |row| {
                 let vlan: Option<u16> = row.get(2)?;
                 let version: Option<i64> = row.get(3)?;
                 Ok(crate::NasPolicyEntry {
@@ -275,6 +326,81 @@ impl Store {
             entries: rows,
             truncated,
         })
+    }
+
+    /// Optional read-only integrations such as MCP must never receive an
+    /// administrator credential. Only an enabled viewer token passes.
+    pub fn mcp_viewer_authorized(&self, token: &[u8; 32]) -> Result<bool, PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        let allowed = crate::diagnostics::can_read(&tx, token, false)?;
+        tx.commit()?;
+        Ok(allowed)
+    }
+
+    /// Read the most recently recorded per-NAS VLAN override revisions for one
+    /// device, newest first, optionally restricted to NAS IDs containing
+    /// `nas_filter`. Any enabled operator may read this view. Each revision is
+    /// classified as active, superseded or cleared: a clear is recognized from
+    /// the immutable `nas_policy_cleared` audit record, or, when that record is
+    /// unavailable, from a newest revision that is no longer active.
+    pub fn nas_policy_history_for_device_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        nas_filter: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<NasPolicyHistoryEntry>, PolicyError> {
+        let filter = nas_filter.unwrap_or("");
+        let tx = self.0.unchecked_transaction()?;
+        if crate::operators::resolve_operator(&tx, auth)?.is_none() {
+            return Err(PolicyError::Forbidden);
+        }
+        if device.is_empty()
+            || device.chars().any(char::is_control)
+            || (!filter.is_empty() && !valid_nas_id(filter))
+            || !(1..=100).contains(&limit)
+        {
+            return Err(PolicyError::Invalid);
+        }
+        let mut statement = tx.prepare(
+            "SELECT h.nas_id, h.policy_version, h.vlan_id,
+                    p.policy_version,
+                    h.policy_version = (SELECT MAX(n.policy_version) FROM nas_policy_history n
+                                        WHERE n.nas_id=h.nas_id AND n.device_id=h.device_id),
+                    EXISTS (SELECT 1 FROM audit_logs a
+                            WHERE a.action='nas_policy_cleared'
+                              AND a.target_id=h.nas_id || ':' || h.device_id
+                              AND a.reason='cleared_version=' || h.policy_version)
+             FROM nas_policy_history h
+             LEFT JOIN nas_device_policies p
+               ON p.nas_id=h.nas_id AND p.device_id=h.device_id
+             WHERE h.device_id=?1 AND (?2='' OR instr(h.nas_id, ?2)>0)
+             ORDER BY h.rowid DESC LIMIT ?3",
+        )?;
+        let rows = statement
+            .query_map(params![device, filter, i64::from(limit)], |row| {
+                let version: i64 = row.get(1)?;
+                let active: Option<i64> = row.get(3)?;
+                let newest: bool = row.get(4)?;
+                let cleared: bool = row.get(5)?;
+                let state = if active == Some(version) {
+                    NasPolicyHistoryState::Active
+                } else if cleared || (newest && active.is_none()) {
+                    NasPolicyHistoryState::Cleared
+                } else {
+                    NasPolicyHistoryState::Superseded
+                };
+                Ok(NasPolicyHistoryEntry {
+                    nas_id: row.get(0)?,
+                    version,
+                    vlan: row.get(2)?,
+                    state,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        tx.commit()?;
+        Ok(rows)
     }
 
     /// Create or update an audited per-NAS VLAN override using a local token.
