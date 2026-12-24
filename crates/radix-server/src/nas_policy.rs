@@ -7,7 +7,7 @@ use radix_store::{PolicyError, Store};
 use serde_json::json;
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const LIST: &str = "nas-policy-list --database PATH --device ID";
+pub const LIST: &str = "nas-policy-list --database PATH --device ID [--nas SUBSTRING]";
 pub const GET: &str = "nas-policy-get --database PATH --nas ID --device ID";
 pub const SET: &str =
     "nas-policy-set --database PATH --nas ID --device ID --expected-version N --vlan N";
@@ -42,7 +42,7 @@ fn number<T: std::str::FromStr>(pairs: &[(&str, &OsString)], key: &str) -> Optio
 }
 
 fn run_list(args: &[OsString]) -> ExitCode {
-    let Ok(pairs) = parse_pair_args(args, &["--database", "--device"]) else {
+    let Ok(pairs) = parse_pair_args(args, &["--database", "--device", "--nas"]) else {
         return usage(LIST);
     };
     let (Some(database), Some(device)) = (text(&pairs, "--database"), text(&pairs, "--device"))
@@ -53,12 +53,13 @@ fn run_list(args: &[OsString]) -> ExitCode {
         let token = operator_token()?;
         let store = Store::open_readonly(Path::new(database))
             .map_err(|_| "current database unavailable")?;
+        let auth = radix_store::OperatorAuth::Token(&token);
+        let nas_filter = text(&pairs, "--nas");
         let list = store
-            .list_nas_policies_for_device_as(
-                radix_store::OperatorAuth::Token(&token),
-                device,
-                LIST_LIMIT,
-            )
+            .search_nas_policies_for_device_as(auth, device, nas_filter, LIST_LIMIT)
+            .map_err(map_error)?;
+        let history = store
+            .nas_policy_history_for_device_as(auth, device, nas_filter, LIST_LIMIT)
             .map_err(map_error)?;
         let entries: Vec<_> = list
             .entries
@@ -76,7 +77,21 @@ fn run_list(args: &[OsString]) -> ExitCode {
             .collect();
         println!(
             "{}",
-            json!({"device": device, "nas": entries, "truncated": list.truncated})
+            json!({
+                "device": device,
+                "nas_filter": nas_filter,
+                "nas": entries,
+                "truncated": list.truncated,
+                "history": history
+                    .iter()
+                    .map(|entry| json!({
+                        "nas_id": entry.nas_id,
+                        "policy_version": entry.version,
+                        "vlan": entry.vlan,
+                        "state": entry.state.as_str(),
+                    }))
+                    .collect::<Vec<_>>(),
+            })
         );
         Ok(())
     })();

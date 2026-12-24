@@ -1475,3 +1475,154 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+#[test]
+fn nas_policy_filter_and_history_states_across_set_update_clear_recreate() -> rusqlite::Result<()> {
+    use crate::{NasPolicyHistoryEntry, NasPolicyHistoryState::*};
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!(
+        "radix-nas-policy-history-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [0x11u8; 32];
+    let viewer = [0x22u8; 32];
+    let stranger = [0x33u8; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('admin',?1,'admin',1),('viewer',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    // More than 100 registered NAS devices: the unfiltered list is truncated.
+    let mut nas = vec![Nas {
+        id: "branch-b".to_owned(),
+        enabled: true,
+        endpoints: vec!["::1".parse().unwrap()],
+    }];
+    for index in 0..120 {
+        nas.push(Nas {
+            id: format!("site-{index:03}"),
+            enabled: index % 2 == 0,
+            endpoints: vec![
+                format!("127.1.{}.{}", index / 250, index % 250 + 1)
+                    .parse()
+                    .unwrap(),
+            ],
+        });
+    }
+    store.configure(&nas)?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u1','alice','active');
+         INSERT INTO devices VALUES ('d1','u1','active');
+         INSERT INTO device_policies VALUES ('d1',20,1);",
+    )?;
+    let viewer_auth = OperatorAuth::Token(&viewer);
+
+    let all = store
+        .list_nas_policies_for_device_as(viewer_auth, "d1", 100)
+        .unwrap();
+    assert_eq!(all.entries.len(), 100);
+    assert!(all.truncated);
+    assert!(!all.entries.iter().any(|entry| entry.nas_id == "site-119"));
+    let filtered = store
+        .search_nas_policies_for_device_as(viewer_auth, "d1", Some("site-119"), 100)
+        .unwrap();
+    assert_eq!(filtered.entries.len(), 1);
+    assert_eq!(filtered.entries[0].nas_id, "site-119");
+    assert!(!filtered.entries[0].nas_enabled);
+    assert!(!filtered.truncated);
+    let prefix = store
+        .search_nas_policies_for_device_as(viewer_auth, "d1", Some("site-11"), 100)
+        .unwrap();
+    assert_eq!(prefix.entries.len(), 10);
+    // Literal matching: '_' is not a wildcard, and invalid filters are rejected.
+    assert!(
+        store
+            .search_nas_policies_for_device_as(viewer_auth, "d1", Some("site_119"), 100)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        store.search_nas_policies_for_device_as(viewer_auth, "d1", Some("bad nas"), 100),
+        Err(PolicyError::Invalid)
+    );
+    assert_eq!(
+        store.search_nas_policies_for_device_as(
+            OperatorAuth::Token(&stranger),
+            "d1",
+            Some("bad nas"),
+            100
+        ),
+        Err(PolicyError::Forbidden)
+    );
+
+    let history = |store: &Store, nas: Option<&str>| {
+        store
+            .nas_policy_history_for_device_as(viewer_auth, "d1", nas, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e: NasPolicyHistoryEntry| (e.nas_id, e.version, e.vlan, e.state))
+            .collect::<Vec<_>>()
+    };
+    assert!(history(&store, None).is_empty());
+    store
+        .set_nas_policy(&admin, "site-119", "d1", 0, 120)
+        .unwrap();
+    store
+        .set_nas_policy(&admin, "site-119", "d1", 1, 130)
+        .unwrap();
+    assert_eq!(
+        history(&store, None),
+        vec![
+            ("site-119".to_owned(), 2, 130, Active),
+            ("site-119".to_owned(), 1, 120, Superseded),
+        ]
+    );
+    store.clear_nas_policy(&admin, "site-119", "d1", 2).unwrap();
+    assert_eq!(
+        history(&store, None),
+        vec![
+            ("site-119".to_owned(), 2, 130, Cleared),
+            ("site-119".to_owned(), 1, 120, Superseded),
+        ]
+    );
+    store
+        .set_nas_policy(&admin, "site-119", "d1", 0, 150)
+        .unwrap();
+    store
+        .set_nas_policy(&admin, "branch-b", "d1", 0, 220)
+        .unwrap();
+    assert_eq!(
+        history(&store, None),
+        vec![
+            ("branch-b".to_owned(), 1, 220, Active),
+            ("site-119".to_owned(), 3, 150, Active),
+            ("site-119".to_owned(), 2, 130, Cleared),
+            ("site-119".to_owned(), 1, 120, Superseded),
+        ]
+    );
+    assert_eq!(history(&store, Some("branch")).len(), 1);
+    assert_eq!(
+        store.nas_policy_history_for_device_as(OperatorAuth::Token(&stranger), "d1", None, 10),
+        Err(PolicyError::Forbidden)
+    );
+    assert_eq!(
+        store.nas_policy_history_for_device_as(viewer_auth, "d1", None, 0),
+        Err(PolicyError::Invalid)
+    );
+    // Reads never change the database.
+    let before: i64 = store
+        .0
+        .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?;
+    history(&store, None);
+    let after: i64 = store
+        .0
+        .query_row("SELECT COUNT(*) FROM audit_logs", [], |r| r.get(0))?;
+    assert_eq!(before, after);
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}

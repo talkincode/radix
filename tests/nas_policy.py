@@ -328,6 +328,45 @@ def cli_checks(binary, root):
     assert overrides() == [("branch-b", 220, 1), ("lab", 170, 5)]
     assert any(target == f"lab:{device}" for _, target, _ in audit("nas_policy_set"))
     assert any(target == f"lab:{device}" for _, target, _ in audit("nas_policy_cleared"))
+    # Read-only inspection: NAS substring filter and immutable override history states
+    # across set, update, clear and re-create (lab: 150 v3 superseded by 160 v4, cleared,
+    # then re-created as 170 v5).
+    def states(listing):
+        return [(h["nas_id"], h["policy_version"], h["vlan"], h["state"]) for h in listing["history"]]
+
+    listing = run("nas-policy-list", "--device", device, token=m3.VIEWER)
+    assert listing["nas_filter"] is None
+    lab_history = [row for row in states(listing) if row[0] == "lab"]
+    assert lab_history[:3] == [
+        ("lab", 5, 170, "active"), ("lab", 4, 160, "cleared"), ("lab", 3, 150, "superseded"),
+    ], listing
+    assert ("branch-b", 1, 220, "active") in states(listing), listing
+    filtered = run("nas-policy-list", "--device", device, "--nas", "branch", token=m3.VIEWER)
+    assert filtered["nas_filter"] == "branch"
+    assert [row["nas_id"] for row in filtered["nas"]] == ["branch-b"]
+    assert states(filtered) == [("branch-b", 1, 220, "active")]
+    none = run("nas-policy-list", "--device", device, "--nas", "nope", token=m3.VIEWER)
+    assert none["nas"] == [] and none["history"] == [] and none["truncated"] is False
+    run("nas-policy-list", "--device", device, "--nas", "bad nas", token=m3.VIEWER, ok=False)
+
+    # More than 100 registered NAS devices: the unfiltered list is truncated, and a
+    # filter reaches a NAS beyond the first 100.
+    with sqlite3.connect(db_path) as db:
+        db.executemany("INSERT INTO nas_devices(id, enabled) VALUES (?, 1)",
+                       [(f"site-{i:03d}",) for i in range(120)])
+    listing = run("nas-policy-list", "--device", device, token=m3.VIEWER)
+    assert listing["truncated"] is True and len(listing["nas"]) == 100
+    assert "site-119" not in {row["nas_id"] for row in listing["nas"]}
+    reached = run("nas-policy-list", "--device", device, "--nas", "site-119", token=m3.VIEWER)
+    assert [row["nas_id"] for row in reached["nas"]] == ["site-119"] and reached["truncated"] is False
+
+    # Listing and history inspection never write.
+    with sqlite3.connect(db_path) as db:
+        before = snapshot(db)
+    run("nas-policy-list", "--device", device, "--nas", "site", token=m3.VIEWER)
+    with sqlite3.connect(db_path) as db:
+        assert snapshot(db) == before
+        db.execute("DELETE FROM nas_devices WHERE id LIKE 'site-%'")
     print("NAS policy CLI list, get, set, clear, role and rollback checks passed")
 
 

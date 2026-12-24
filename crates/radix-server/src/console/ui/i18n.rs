@@ -941,6 +941,20 @@ pub(super) fn chinese(message: &str) -> &str {
         }
         "Effective VLAN on this NAS" => "该 NAS 上生效的 VLAN",
         "No NAS devices are registered." => "尚未注册任何 NAS 设备。",
+        "Filter NAS by ID" => "按 ID 筛选 NAS",
+        "Part of a NAS ID" => "NAS ID 的一部分",
+        "Filter NAS" => "筛选 NAS",
+        "Show all NAS devices" => "显示全部 NAS 设备",
+        "No registered NAS devices match this filter." => "没有符合此筛选条件的已注册 NAS 设备。",
+        "Only the first 100 matching NAS devices are listed. Narrow the NAS filter to reach others." => {
+            "仅列出前 100 个符合条件的 NAS 设备。请缩小 NAS 筛选范围以查看其他设备。"
+        }
+        "Per-NAS override history" => "按 NAS 覆盖策略历史",
+        "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded." => {
+            "最近记录的 100 条覆盖策略版本，按从新到旧排列。已清除的版本仍会保留记录。"
+        }
+        "Superseded" => "已被取代",
+        "Cleared" => "已清除",
         "Only the first 100 registered NAS devices are listed." => {
             "仅列出前 100 个已注册的 NAS 设备。"
         }

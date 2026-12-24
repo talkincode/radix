@@ -90,6 +90,8 @@ radix-server provision-device --database radix.db --id laptop-1 --user alice --v
 
 # List, inspect, set and clear per-NAS VLAN overrides for one device
 radix-server nas-policy-list --database radix.db --device laptop-1 < viewer.token
+# Same list limited to NAS IDs containing "branch", plus recent override history
+radix-server nas-policy-list --database radix.db --device laptop-1 --nas branch < viewer.token
 radix-server nas-policy-get --database radix.db --nas branch-a --device laptop-1 < viewer.token
 radix-server nas-policy-set --database radix.db --nas branch-a --device laptop-1 \
   --expected-version 0 --vlan 120 < admin.token

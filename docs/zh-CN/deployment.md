@@ -280,12 +280,19 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 ```sh
 radix-server nas-policy-list --database radix.db --device lab-a < viewer.token
+radix-server nas-policy-list --database radix.db --device lab-a --nas branch < viewer.token
 radix-server nas-policy-get --database radix.db --nas branch-a --device lab-a < viewer.token
 radix-server nas-policy-set --database radix.db --nas branch-a --device lab-a --expected-version 0 --vlan 120 < admin.token
 radix-server nas-policy-clear --database radix.db --nas branch-a --device lab-a --expected-version 1 < admin.token
 ```
 
 创建覆盖策略时传入 `--expected-version 0`。清除后再次创建时，版本号会从已记录的最高版本继续递增。在浏览器管理台中打开某个设备的 **VLAN 策略（Policies）** 页面，**按 NAS 覆盖 VLAN** 面板会列出每个已注册的 NAS，以及它的覆盖策略或回退使用的设备策略。拥有“修改策略”权限的操作员可以先审核、再应用新的覆盖策略、更新或清除操作。每次变更都会核对页面显示的版本，并写入审计日志。
+
+`nas-policy-list` 还会返回 `history`，即该设备最近记录的 100 条不可变 `nas_policy_history` 版本，按从新到旧排列。每条版本标记为 `active`（当前生效）、`superseded`（已被后续版本取代）或 `cleared`（该版本生效期间覆盖策略被清除）。可选的 `--nas SUBSTRING` 只保留 ID 中包含该字面子串（区分大小写）的 NAS，对 NAS 列表和历史同时生效。不加筛选时，NAS 列表最多列出前 100 个已注册的 NAS 设备，并将 `truncated` 置为 `true`；可用筛选查看其他 NAS。`nas_filter` 回显所用筛选，未筛选时为 `null`。
+
+管理台面板提供相同的 **按 ID 筛选 NAS** 筛选框，最多列出 100 个符合条件的 NAS 设备，并在表格下方以英文或简体中文显示 **按 NAS 覆盖策略历史**。筛选只进行读取；从筛选后的视图发起的审核，在提交后会回到相同的筛选条件。
+
+只读 MCP 适配器新增 `nas_policy_inspect` 工具，必填参数为 `device` 和 `limit`（1 至 100），可选参数为 `nas` 子串。它返回与 `nas-policy-list` 相同的 `nas`、`truncated`、`nas_filter` 和 `history` 字段，但不会回显设备 ID。每次调用都以只读方式打开数据库，与 `audit_search` 一样，只接受私有令牌文件中已启用的 viewer 令牌，拒绝未知或重复的参数名，并且不能修改策略。
 
 ## 启用浏览器管理台
 
@@ -429,7 +436,7 @@ target/debug/radix-server record-observation --database data/radix.db \
 target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
 ```
 
-仅提供 `audit_search`，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。若原令牌摘要仍有效，仅替换令牌文件不会撤销现有进程的权限。恢复数据库后，先核对只读账号的当前授权，再接入客户端。提交新摘要后，确认旧进程已失去访问权限，再用匹配的文件重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不提供当前策略查询。
+提供 `audit_search` 和 `nas_policy_inspect` 两个工具，每次查询都校验 `viewer` 权限，拒绝管理员令牌。客户端可能保存查询地址和结果。不要向客户端开放数据库、凭据文件或主机命令行。若原令牌摘要仍有效，仅替换令牌文件不会撤销现有进程的权限。恢复数据库后，先核对只读账号的当前授权，再接入客户端。提交新摘要后，确认旧进程已失去访问权限，再用匹配的文件重启 MCP 子进程。修改策略须由管理员在独立的 HTTPS 接口确认和执行。停止子进程不会停止准入服务。读库失败时只返回通用错误，恢复后重新查询。MCP 不能读取或修改设备级当前策略；`nas_policy_inspect` 只报告已配置的按 NAS 覆盖策略。
 
 在实验环境停用只读账号时，同时检查原有 MCP 子进程中尚未发送完毕的 `audit_search` 和新发起的 HTTPS 查询。预期 MCP 返回通用拒绝，HTTPS 返回 HTTP 403。重新启用账号后，对照两个接口的跟踪 ID、`closed` 和 `revoked` 字段。共享地址可能查到多条授权记录，须根据会话绑定核对归属。查询结果不能证明终端已断网。
 
