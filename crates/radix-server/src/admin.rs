@@ -99,10 +99,17 @@ pub fn mcp(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     // Do not hold a SQLite snapshot or writer lock between calls.
-    let search = |filter, limit| {
+    let search = |call| {
         let store = Store::open_readonly(Path::new(path)).ok()?;
-        let events = store.viewer_audit_search(&token, filter, limit).ok()?;
-        Some(crate::management::project(events, false))
+        match call {
+            crate::operations::ToolCall::AuditSearch(filter, limit) => {
+                let events = store.viewer_audit_search(&token, filter, limit).ok()?;
+                Some(crate::management::project(events, false))
+            }
+            crate::operations::ToolCall::NasPolicyInspect(device, nas, limit) => {
+                nas_policy_inspection(&store, &token, &device, nas.as_deref(), limit)
+            }
+        }
     };
     match crate::operations::serve(io::stdin().lock(), io::stdout().lock(), search) {
         Ok(()) => ExitCode::SUCCESS,
@@ -111,6 +118,54 @@ pub fn mcp(args: &[OsString]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Read-only per-NAS override inspection for MCP. Unknown devices and devices
+/// without overrides return empty lists rather than revealing device state.
+fn nas_policy_inspection(
+    store: &Store,
+    token: &[u8; 32],
+    device: &str,
+    nas: Option<&str>,
+    limit: u16,
+) -> Option<serde_json::Value> {
+    // Match audit_search: MCP accepts only enabled viewer credentials.
+    if !store.mcp_viewer_authorized(token).unwrap_or(false) {
+        return None;
+    }
+    let auth = radix_store::OperatorAuth::Token(token);
+    let list = store
+        .search_nas_policies_for_device_as(auth, device, nas, limit)
+        .ok()?;
+    let history = store
+        .nas_policy_history_for_device_as(auth, device, nas, limit)
+        .ok()?;
+    // Do not echo the device ID: MCP output stays redacted like audit_search.
+    Some(json!({
+        "nas_filter": nas,
+        "nas": list
+            .entries
+            .iter()
+            .map(|entry| json!({
+                "nas_id": entry.nas_id,
+                "nas_enabled": entry.nas_enabled,
+                "override": entry.override_policy.map(|p| json!({
+                    "vlan": p.vlan,
+                    "policy_version": p.version,
+                })),
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": list.truncated,
+        "history": history
+            .iter()
+            .map(|entry| json!({
+                "nas_id": entry.nas_id,
+                "policy_version": entry.version,
+                "vlan": entry.vlan,
+                "state": entry.state.as_str(),
+            }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 pub fn audit(args: &[OsString]) -> ExitCode {

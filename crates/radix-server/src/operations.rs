@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Read, Write};
 const MAX_FRAME: usize = 16_384;
 const PROTOCOL: &str = "2025-11-25";
 const TOOL: &str = "audit_search";
+const NAS_POLICY_TOOL: &str = "nas_policy_inspect";
 
 #[derive(PartialEq)]
 enum Phase {
@@ -31,6 +32,13 @@ struct Request {
     params: Value,
 }
 
+/// A read-only tool invocation accepted by the MCP adapter.
+pub(crate) enum ToolCall {
+    AuditSearch(AuditFilter, u16),
+    /// Device ID, optional literal NAS ID substring, and result limit.
+    NasPolicyInspect(String, Option<String>, u16),
+}
+
 #[derive(Deserialize)]
 struct Invocation {
     params: Call,
@@ -51,18 +59,71 @@ struct Query {
     limit: u16,
 }
 
-fn arguments(raw: &[u8], params: &Value) -> Option<(AuditFilter, u16)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NasPolicyQuery {
+    device: String,
+    #[serde(default)]
+    nas: Option<String>,
+    limit: u16,
+}
+
+#[derive(Deserialize)]
+struct NasPolicyInvocation {
+    params: NasPolicyCall,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NasPolicyCall {
+    name: String,
+    arguments: NasPolicyQuery,
+    _meta: Option<serde::de::IgnoredAny>,
+}
+
+fn valid_device(device: &str) -> bool {
+    !device.is_empty() && device.len() <= 256 && !device.chars().any(char::is_control)
+}
+
+fn valid_nas_filter(nas: &str) -> bool {
+    !nas.is_empty()
+        && nas.len() <= 64
+        && nas
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn arguments(raw: &[u8], params: &Value) -> Option<ToolCall> {
     // Struct visitors also accept positional arrays. Require named arguments
     // and parse the original bytes so duplicate names cannot be overwritten.
     if !params["arguments"].is_object() {
         return None;
     }
-    let call = serde_json::from_slice::<Invocation>(raw).ok()?.params;
-    let Query { address, limit } = call.arguments;
-    if call.name != TOOL || !(1..=100).contains(&limit) {
-        return None;
+    match params["name"].as_str()? {
+        TOOL => {
+            let call = serde_json::from_slice::<Invocation>(raw).ok()?.params;
+            let Query { address, limit } = call.arguments;
+            if call.name != TOOL || !(1..=100).contains(&limit) {
+                return None;
+            }
+            Some(ToolCall::AuditSearch(address.parse().ok()?, limit))
+        }
+        NAS_POLICY_TOOL => {
+            let call = serde_json::from_slice::<NasPolicyInvocation>(raw)
+                .ok()?
+                .params;
+            let NasPolicyQuery { device, nas, limit } = call.arguments;
+            if call.name != NAS_POLICY_TOOL
+                || !valid_device(&device)
+                || !(1..=100).contains(&limit)
+                || nas.as_deref().is_some_and(|nas| !valid_nas_filter(nas))
+            {
+                return None;
+            }
+            Some(ToolCall::NasPolicyInspect(device, nas, limit))
+        }
+        _ => None,
     }
-    Some((address.parse().ok()?, limit))
 }
 
 fn error(id: Value, code: i32, message: &str) -> Value {
@@ -76,7 +137,7 @@ fn parse_error() -> Value {
 fn dispatch(
     raw: &[u8],
     phase: &mut Phase,
-    search: &mut impl FnMut(AuditFilter, u16) -> Option<Value>,
+    search: &mut impl FnMut(ToolCall) -> Option<Value>,
 ) -> Option<Value> {
     let invalid = || error(Value::Null, -32600, "Invalid request");
     let request = match serde_json::from_slice::<Request>(raw) {
@@ -132,15 +193,27 @@ fn dispatch(
                     "properties":{"address":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}
                 },
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
+            },{
+                "name":NAS_POLICY_TOOL,
+                "description":"Inspect registered NAS devices, their active per-NAS VLAN overrides and recent immutable override history for one device. Optionally restrict NAS IDs by a literal substring. Results describe configured policy, not live access.",
+                "inputSchema":{
+                    "type":"object", "additionalProperties":false, "required":["device","limit"],
+                    "properties":{
+                        "device":{"type":"string"},
+                        "nas":{"type":"string"},
+                        "limit":{"type":"integer","minimum":1,"maximum":100}
+                    }
+                },
+                "annotations":{"readOnlyHint":true,"openWorldHint":false}
             }]})
         }
         "tools/call" => {
-            let Some((address, limit)) = arguments(raw, &params) else {
+            let Some(call) = arguments(raw, &params) else {
                 return Some(error(id, -32602, "Invalid params"));
             };
-            let (text, failed) = match search(address, limit) {
+            let (text, failed) = match search(call) {
                 Some(events) => (events.to_string(), false),
-                None => (String::from("Audit search unavailable"), true),
+                None => (String::from("Read-only query unavailable"), true),
             };
             json!({"content":[{"type":"text","text":text}],"isError":failed})
         }
@@ -152,7 +225,7 @@ fn dispatch(
 pub(crate) fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
-    mut search: impl FnMut(AuditFilter, u16) -> Option<Value>,
+    mut search: impl FnMut(ToolCall) -> Option<Value>,
 ) -> io::Result<()> {
     let mut phase = Phase::New;
     let mut frame = Vec::with_capacity(MAX_FRAME + 2);
@@ -198,7 +271,7 @@ mod tests {
         serve(
             io::BufReader::with_capacity(5, input.as_bytes()),
             &mut output,
-            |_, _| unreachable!(),
+            |_| unreachable!(),
         )
         .unwrap();
         let replies: Vec<Value> = output
@@ -218,7 +291,7 @@ mod tests {
     #[test]
     fn ambiguous_calls_and_notifications_never_reach_the_store() {
         let mut phase = Phase::Ready;
-        let mut never = |_, _| unreachable!();
+        let mut never = |_| unreachable!();
         for args in [
             r#"{"limit":1,"limit":2,"address":"::1"}"#,
             r#"{"address":"::1","limit":1,"role":"admin"}"#,
