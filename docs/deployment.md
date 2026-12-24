@@ -280,12 +280,19 @@ The same overrides are available from the local CLI and the browser console. The
 
 ```sh
 radix-server nas-policy-list --database radix.db --device lab-a < viewer.token
+radix-server nas-policy-list --database radix.db --device lab-a --nas branch < viewer.token
 radix-server nas-policy-get --database radix.db --nas branch-a --device lab-a < viewer.token
 radix-server nas-policy-set --database radix.db --nas branch-a --device lab-a --expected-version 0 --vlan 120 < admin.token
 radix-server nas-policy-clear --database radix.db --nas branch-a --device lab-a --expected-version 1 < admin.token
 ```
 
 Pass `--expected-version 0` to create an override. After a clear, creating it again continues from the highest recorded revision. In the browser console, open **Policies** for a device. The **Per-NAS VLAN overrides** panel lists each registered NAS with its override or the device policy it falls back to. Operators with the Change policies permission review and then apply a new override, an update or a clear. Each change is checked against the displayed revision and recorded in the audit log.
+
+`nas-policy-list` also returns `history`, the 100 most recent immutable `nas_policy_history` revisions for the device, newest first. Each revision is marked `active` (currently applied), `superseded` (replaced by a later revision) or `cleared` (the override was cleared while it was active). The optional `--nas SUBSTRING` keeps only NAS IDs that contain that literal, case-sensitive substring, in both the NAS list and the history. Without a filter the NAS list stops at the first 100 registered NAS devices and sets `truncated` to `true`; use a filter to reach any other NAS. `nas_filter` repeats the filter, or `null` when none was given.
+
+The console panel offers the same filter as **Filter NAS by ID**. It lists at most 100 matching NAS devices and shows **Per-NAS override history** below the table, in English and Simplified Chinese. Filtering only reads; a review started from a filtered view returns to the same filter after commit.
+
+The read-only MCP adapter adds a `nas_policy_inspect` tool with required `device` and `limit` (1 to 100) arguments and an optional `nas` substring. It returns the same `nas`, `truncated`, `nas_filter` and `history` fields as `nas-policy-list`, but never echoes the device ID. It opens the database read-only for each call, accepts only an enabled viewer token in the private token file, like `audit_search`, rejects unknown or duplicate argument names, and cannot change policy.
 
 ## Enable the browser console
 
@@ -429,7 +436,7 @@ This feature is off by default. On a trusted Unix host, [provision a dedicated v
 target/debug/radix-server mcp-stdio --database radix.db --token-file data/viewer.token
 ```
 
-Only `audit_search` is available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Replacing the token file alone leaves an existing process authorized while its original digest remains valid. After restoring a database, verify the viewer’s current authorization before reconnecting clients. After committing a new digest, confirm that the old process loses access and restart the MCP child with the matching file. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read current policy.
+The `audit_search` and `nas_policy_inspect` tools are available. Each call requires the `viewer` role. Administrator tokens are refused. Clients may retain query addresses and results. Withhold database, credential file and shell access from clients. Replacing the token file alone leaves an existing process authorized while its original digest remains valid. After restoring a database, verify the viewer’s current authorization before reconnecting clients. After committing a new digest, confirm that the old process loses access and restart the MCP child with the matching file. Administrators review and apply policy changes separately over HTTPS. Stopping the child leaves the access service running. Unavailable storage returns a generic error. Repeat the query after recovery. MCP cannot read or change the device-wide current policy; `nas_policy_inspect` reports configured per-NAS overrides only.
 
 When disabling a viewer in the lab, check a pending `audit_search` on the existing child as well as a fresh HTTPS search. Expect a generic MCP denial and HTTP 403. After re-enabling the viewer, compare trace IDs and the `closed` and `revoked` fields on both interfaces. A shared address can return several grants. Use the session binding to verify ownership. Neither search proves loss of connectivity.
 

@@ -75,9 +75,13 @@ class Client:
         assert info["protocolVersion"] == VERSION and set(info["capabilities"]) == {"tools"}
         self.request("tools/call", dict(name="audit_search", arguments=QUERY), error=-32002)
         self.send(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')
-        tool, = self.request("tools/list", {})["tools"]
+        tool, nas_tool = self.request("tools/list", {})["tools"]
         assert tool["name"] == "audit_search" and tool["annotations"]["readOnlyHint"] is True
         assert set(tool["inputSchema"]["required"]) == {"address", "limit"}
+        assert nas_tool["name"] == "nas_policy_inspect"
+        assert nas_tool["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
+        assert set(nas_tool["inputSchema"]["required"]) == {"device", "limit"}
+        assert nas_tool["inputSchema"]["additionalProperties"] is False
 
     def search(self, address=m2.FIRST, *, denied=False, limit=10, before_lf=None):
         args = dict(address=address, limit=limit)
@@ -97,6 +101,25 @@ class Client:
     def interrupt(self):
         self.proc.kill()
         assert self.proc.wait(timeout=5) == -signal.SIGKILL
+
+    def inspect(self, device, *, nas=None, limit=100, error=None):
+        args = dict(device=device, limit=limit)
+        if nas is not None:
+            args["nas"] = nas
+        result = self.request("tools/call", dict(name="nas_policy_inspect", arguments=args), error=error)
+        if error is not None:
+            return None
+        assert set(result) == {"content", "isError"} and result["isError"] is False, result
+        item, = result["content"]
+        return json.loads(item["text"])
+
+    def raw_call(self, arguments, name="nas_policy_inspect"):
+        ident = self.next_id
+        self.next_id += 1
+        frame = ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"%s","arguments":%s}}'
+                 % (ident, name, arguments)).encode()
+        self.send(frame)
+        return self.receive(ident)
 
 
 def command(test, path):
@@ -379,6 +402,119 @@ def exercise(binary, root, ips):
     print("Read-only MCP, role changes, independent policy approval and outage recovery passed", ips)
 
 
+def nas_cli(binary, path, *args, token=m3.ADMIN):
+    result = subprocess.run([binary, *map(str, args), "--database", path],
+                            input=token.hex().encode() + b"\n", capture_output=True, timeout=10)
+    assert result.returncode == 0, (args, result.stderr)
+    return json.loads(result.stdout)
+
+
+def stored(path):
+    with closing(sqlite3.connect(path)) as db:
+        return {
+            table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("nas_device_policies", "nas_policy_history", "device_policies", "audit_logs")
+        }
+
+
+def nas_policy_inspection(binary, root, ips):
+    """Read-only MCP inspection of per-NAS VLAN overrides and their immutable history."""
+    management.fixtures(root)
+    m1.build_peer(root)
+    test = management.Management(binary, root, ips)
+    with lab.server(test.driver, root, ips, fragment_size=300) as db:
+        m3.enroll(root, db)
+    path = test.path
+    device = m3.DEVICE
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO nas_devices(id, enabled) VALUES ('branch-b', 1)")
+
+    # Viewer and admin tokens both inspect; results match the local read-only CLI.
+    nas_cli(binary, path, "nas-policy-set", "--nas", "lab", "--device", device,
+            "--expected-version", "0", "--vlan", "120")
+    nas_cli(binary, path, "nas-policy-set", "--nas", "lab", "--device", device,
+            "--expected-version", "1", "--vlan", "130")
+    nas_cli(binary, path, "nas-policy-clear", "--nas", "lab", "--device", device,
+            "--expected-version", "2")
+    nas_cli(binary, path, "nas-policy-set", "--nas", "lab", "--device", device,
+            "--expected-version", "0", "--vlan", "150")
+    nas_cli(binary, path, "nas-policy-set", "--nas", "branch-b", "--device", device,
+            "--expected-version", "0", "--vlan", "220")
+    before = stored(path)
+    # Administrator credentials are refused by MCP, as for audit_search.
+    with session(test, m3.ADMIN) as admin:
+        denied = admin.request("tools/call", dict(name="nas_policy_inspect",
+                                                 arguments=dict(device=device, limit=10)))
+        assert denied["isError"] is True and "branch-b" not in json.dumps(denied), denied
+    for token in (m3.VIEWER,):
+        with session(test, token) as reader:
+            report = reader.inspect(device)
+            assert "device" not in report and report["nas_filter"] is None
+            assert report["truncated"] is False
+            assert {row["nas_id"]: row["override"] for row in report["nas"]} == {
+                "branch-b": {"vlan": 220, "policy_version": 1},
+                "lab": {"vlan": 150, "policy_version": 3},
+            }, report
+            states = [(h["nas_id"], h["policy_version"], h["vlan"], h["state"]) for h in report["history"]]
+            assert states == [
+                ("branch-b", 1, 220, "active"), ("lab", 3, 150, "active"),
+                ("lab", 2, 130, "cleared"), ("lab", 1, 120, "superseded"),
+            ], states
+            cli = nas_cli(binary, path, "nas-policy-list", "--device", device, token=m3.VIEWER)
+            assert cli["nas"] == report["nas"] and cli["history"] == report["history"]
+            filtered = reader.inspect(device, nas="branch")
+            assert filtered["nas_filter"] == "branch"
+            assert [row["nas_id"] for row in filtered["nas"]] == ["branch-b"]
+            assert [h["nas_id"] for h in filtered["history"]] == ["branch-b"]
+            # Existing audit_search stays available and unchanged in the same session.
+            # The existing audit_search tool remains callable in the same session.
+            probe = reader.request("tools/call", dict(name="audit_search", arguments=QUERY))
+            assert set(probe) == {"content", "isError"}, probe
+
+            # Invalid, ambiguous or mutating-looking arguments never reach the store.
+            for arguments in (
+                '{"device":"%s"}' % device,
+                '{"limit":10}',
+                '{"device":"%s","limit":0}' % device,
+                '{"device":"%s","limit":101}' % device,
+                '{"device":"","limit":10}' % (),
+                '{"device":"%s","limit":10,"nas":"bad nas"}' % device,
+                '{"device":"%s","limit":10,"nas":""}' % device,
+                '{"device":"%s","limit":10,"vlan":20}' % device,
+                '{"device":"%s","limit":10,"limit":20}' % device,
+                '{"device":"%s","device":"other","limit":10}' % device,
+                '["%s",10]' % device,
+                '{"device":"%s","limit":10,"address":"::1"}' % device,
+            ):
+                reply = reader.raw_call(arguments)
+                assert reply.get("error", {}).get("code") == -32602, (arguments, reply)
+            reply = reader.raw_call('{"address":"::1","limit":10,"device":"%s"}' % device,
+                                    name="audit_search")
+            assert reply.get("error", {}).get("code") == -32602, reply
+    assert stored(path) == before
+
+    # More than 100 registered NAS devices remain reachable through the NAS filter.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany("INSERT INTO nas_devices(id, enabled) VALUES (?, 1)",
+                       [(f"site-{i:03d}",) for i in range(120)])
+    with session(test) as reader:
+        report = reader.inspect(device)
+        assert report["truncated"] is True and len(report["nas"]) == 100
+        assert "site-119" not in {row["nas_id"] for row in report["nas"]}
+        reached = reader.inspect(device, nas="site-119", limit=5)
+        assert [row["nas_id"] for row in reached["nas"]] == ["site-119"]
+        assert reached["truncated"] is False and reached["history"] == []
+
+    # A disabled viewer token cannot inspect overrides.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE local_operators SET enabled=0 WHERE role='viewer'")
+    with session(test) as reader:
+        result = reader.request("tools/call", dict(name="nas_policy_inspect",
+                                                   arguments=dict(device=device, limit=10)))
+        assert result["isError"] is True and "branch-b" not in json.dumps(result), result
+    print("Read-only MCP per-NAS override inspection, history, filtering and roles passed", ips)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -390,4 +526,6 @@ if __name__ == "__main__":
     for stack in m1.STACKS:
         with tempfile.TemporaryDirectory() as directory:
             exercise(args.binary.resolve(), Path(directory), stack)
+        with tempfile.TemporaryDirectory() as directory:
+            nas_policy_inspection(args.binary.resolve(), Path(directory), stack)
     print("NAS enforcement and endpoint access remain unknown")

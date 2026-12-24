@@ -30,6 +30,9 @@ def audit(db, action):
 
 
 def nas_row(page, nas):
+    # Only the overrides table; the history table below repeats NAS IDs.
+    for heading in ("Per-NAS override history", "按 NAS 覆盖策略历史"):
+        page = page.split(heading)[0]
     rows = [row for row in re.findall(r"<tr[ >].*?</tr>", page, re.S) if f"<code>{nas}</code>" in row]
     assert len(rows) == 1, (nas, len(rows))
     return rows[0]
@@ -173,6 +176,78 @@ secret_env = "RADIX_TEST_SECRET"
         confirm(admin, expect=303, **dict(key, expected_version=0, vlan=150))
         assert overrides(db) == [("branch-b", 220, 1), ("lab", 150, 3)]
         fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=150))
+
+        def history_rows(page):
+            section = page[page.index("Per-NAS override history") if "Per-NAS override history" in page
+                           else page.index("按 NAS 覆盖策略历史"):]
+            return re.findall(r"<tr[ >].*?</tr>", section, re.S)
+
+        def history(page):
+            rows = []
+            for row in history_rows(page):
+                nas = re.search(r"<code>([^<]+)</code>", row)
+                if not nas:
+                    continue
+                cells = [nas.group(0)] + [
+                    re.sub(r"<[^>]+>", "", value).strip()
+                    for value in re.findall(r'<div class="rx-cell-value">(.*?)</div>', row, re.S)
+                ]
+                if nas and len(cells) >= 5:
+                    rows.append((nas.group(1), cells[2], cells[3], cells[4]))
+            return rows
+
+        # Override history lists every recorded revision with its lifecycle state:
+        # lab 120 v1 -> 130 v2 -> cleared -> 150 v3, branch-b 220 v1.
+        _, page = admin.request(PAGE)
+        assert "Per-NAS override history" in page and 'name="nas"' in page
+        assert history(page) == [
+            ("lab", "3", "150", "Active"), ("branch-b", "1", "220", "Active"),
+            ("lab", "2", "130", "Cleared"), ("lab", "1", "120", "Superseded"),
+        ], history(page)
+        _, zh = viewer.request(PAGE)
+        assert "按 NAS 覆盖策略历史" in zh and "已清除" in zh and "已被取代" in zh
+        assert ("lab", "2", "130", "已清除") in history(zh), history(zh)
+        viewer.request("/console/preferences?locale=en&theme=system&next=%2Fconsole%2Fpolicies", expect=303)
+
+        # More than 100 registered NAS devices: the unfiltered panel is truncated and a
+        # NAS filter reaches any registered NAS, keeps the device, and scopes the history.
+        with db:
+            db.executemany("INSERT INTO nas_devices(id, enabled) VALUES (?, 1)",
+                           [(f"site-{i:03d}",) for i in range(120)])
+        _, page = admin.request(PAGE)
+        assert "Only the first 100 matching NAS devices are listed." in page
+        assert "<code>site-119</code>" not in page
+        filtered = f"{PAGE}&nas=site-119"
+        _, page = viewer.request(filtered)
+        assert "<code>site-119</code>" in page and "<code>lab</code>" not in page
+        assert 'name="nas" maxlength="64" value="site-119"' in page
+        assert "Show all NAS devices" in page and "No per-NAS override revisions" in page
+        _, page = admin.request(f"{PAGE}&nas=branch")
+        assert "<code>branch-b</code>" in page and "<code>lab</code>" not in page
+        assert history(page) == [("branch-b", "1", "220", "Active")]
+        _, page = admin.request(f"{PAGE}&nas=nothing-here")
+        assert "No registered NAS devices match this filter." in page
+
+        # A filtered review keeps the filter after commit through the hidden back link.
+        key119 = dict(device=m3.DEVICE, nas="site-119")
+        _, body = review(admin, **dict(key119, expected_version=0, vlan=310),
+                         back=f"/console/policies?device={m3.DEVICE}&nas=site-119")
+        confirmation = console.field(body, "confirmation")
+        carried = re.search(r'name="back" value="([^"]*)"', body).group(1).replace("&amp;", "&")
+        assert "nas=site-119" in carried, carried
+        reply, _ = admin.post("/console/policies/apply", confirmation=confirmation, back=carried,
+                              expect=303)
+        assert "nas=site-119" in reply["Location"], reply["Location"]
+        _, page = admin.request(reply["Location"])
+        assert "VLAN 310 (revision 1)" in nas_row(page, "site-119")
+        assert history(page) == [("site-119", "1", "310", "Active")]
+
+        # Invalid filters and filters on other pages are rejected.
+        for bad in ("bad%20nas", "a" * 65):
+            admin.request(f"{PAGE}&nas={bad}", expect=400)
+        admin.request(f"{PAGE}&nas=lab&unknown=1", expect=400)
+        # NAS history is immutable, so the referenced synthetic NAS rows stay registered.
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 150, 3), ("site-119", 310, 1)]
 
         # A disabled viewer loses access to the page and the review route.
         viewer_id, revision, *_ = oc.account(db, oc.VIEWER)
