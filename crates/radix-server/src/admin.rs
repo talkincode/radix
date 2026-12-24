@@ -106,8 +106,15 @@ pub fn mcp(args: &[OsString]) -> ExitCode {
                 let events = store.viewer_audit_search(&token, filter, limit).ok()?;
                 Some(crate::management::project(events, false))
             }
-            crate::operations::ToolCall::NasPolicyInspect(device, nas, limit) => {
-                nas_policy_inspection(&store, &token, &device, nas.as_deref(), limit)
+            crate::operations::ToolCall::NasPolicyInspect(device, nas, limit, history_offset) => {
+                nas_policy_inspection(
+                    &store,
+                    &token,
+                    &device,
+                    nas.as_deref(),
+                    limit,
+                    history_offset,
+                )
             }
         }
     };
@@ -128,6 +135,7 @@ fn nas_policy_inspection(
     device: &str,
     nas: Option<&str>,
     limit: u16,
+    history_offset: u32,
 ) -> Option<serde_json::Value> {
     // Match audit_search: MCP accepts only enabled viewer credentials.
     if !store.mcp_viewer_authorized(token).unwrap_or(false) {
@@ -138,7 +146,7 @@ fn nas_policy_inspection(
         .search_nas_policies_for_device_as(auth, device, nas, limit)
         .ok()?;
     let history = store
-        .nas_policy_history_for_device_as(auth, device, nas, limit)
+        .nas_policy_history_page_for_device_as(auth, device, nas, limit, history_offset)
         .ok()?;
     // Do not echo the device ID: MCP output stays redacted like audit_search.
     Some(json!({
@@ -156,7 +164,10 @@ fn nas_policy_inspection(
             }))
             .collect::<Vec<_>>(),
         "truncated": list.truncated,
+        "history_offset": history.offset,
+        "history_truncated": history.truncated,
         "history": history
+            .entries
             .iter()
             .map(|entry| json!({
                 "nas_id": entry.nas_id,

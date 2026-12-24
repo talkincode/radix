@@ -36,6 +36,8 @@ pub(super) struct Filters<'a> {
     pub(super) limit: Option<u16>,
     pub(super) page: Option<u32>,
     pub(super) snapshot: Option<i64>,
+    /// Page of the per-NAS override history on the Policies page, 1-based.
+    pub(super) history_page: Option<u32>,
 }
 
 impl Filters<'_> {
@@ -45,6 +47,7 @@ impl Filters<'_> {
         let limit = self.limit.map(|limit| limit.to_string());
         let number = self.page.map(|number| number.to_string());
         let snapshot = self.snapshot.map(|snapshot| snapshot.to_string());
+        let history_page = self.history_page.map(|number| number.to_string());
         let fields = [
             ("owner", self.owner),
             ("kind", self.kind),
@@ -63,6 +66,7 @@ impl Filters<'_> {
             ("limit", limit.as_deref()),
             ("page", number.as_deref()),
             ("snapshot", snapshot.as_deref()),
+            ("history_page", history_page.as_deref()),
         ];
         let mut entries: Vec<_> = fields
             .into_iter()
@@ -307,6 +311,7 @@ pub(super) enum PageData {
         choices: DeviceChoices,
         nas_policies: Option<NasPolicyList>,
         nas_history: Vec<NasPolicyHistoryEntry>,
+        nas_history_truncated: bool,
     },
     Enforcement {
         evidence: Box<ConsoleEnforcement>,
@@ -507,11 +512,13 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             choices,
             nas_policies,
             nas_history,
+            nas_history_truncated,
         } => changes::policies(
             policy.as_ref(),
             &choices,
             nas_policies.as_ref(),
             &nas_history,
+            nas_history_truncated,
             context,
         ),
         PageData::Enforcement { evidence, choices } => {

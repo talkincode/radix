@@ -7,7 +7,8 @@ use radix_store::{PolicyError, Store};
 use serde_json::json;
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
-pub const LIST: &str = "nas-policy-list --database PATH --device ID [--nas SUBSTRING]";
+pub const LIST: &str =
+    "nas-policy-list --database PATH --device ID [--nas SUBSTRING] [--history-offset N]";
 pub const GET: &str = "nas-policy-get --database PATH --nas ID --device ID";
 pub const SET: &str =
     "nas-policy-set --database PATH --nas ID --device ID --expected-version N --vlan N";
@@ -15,6 +16,8 @@ pub const CLEAR: &str =
     "nas-policy-clear --database PATH --nas ID --device ID --expected-version N";
 pub const ROLLBACK: &str = "nas-policy-rollback --database PATH --nas ID --device ID --expected-version N --restore-version N";
 const LIST_LIMIT: u16 = 100;
+/// Largest number of newer override revisions a history page may skip.
+const MAX_HISTORY_OFFSET: u32 = radix_store::MAX_NAS_POLICY_HISTORY_OFFSET;
 
 fn map_error(err: PolicyError) -> &'static str {
     match err {
@@ -43,7 +46,10 @@ fn number<T: std::str::FromStr>(pairs: &[(&str, &OsString)], key: &str) -> Optio
 }
 
 fn run_list(args: &[OsString]) -> ExitCode {
-    let Ok(pairs) = parse_pair_args(args, &["--database", "--device", "--nas"]) else {
+    let Ok(pairs) = parse_pair_args(
+        args,
+        &["--database", "--device", "--nas", "--history-offset"],
+    ) else {
         return usage(LIST);
     };
     let (Some(database), Some(device)) = (text(&pairs, "--database"), text(&pairs, "--device"))
@@ -59,8 +65,21 @@ fn run_list(args: &[OsString]) -> ExitCode {
         let list = store
             .search_nas_policies_for_device_as(auth, device, nas_filter, LIST_LIMIT)
             .map_err(map_error)?;
+        // An absent flag keeps the newest page; a present flag must be a number.
+        let history_offset = match get(&pairs, "--history-offset") {
+            None => 0,
+            Some(_) => number::<u32>(&pairs, "--history-offset")
+                .filter(|offset| *offset <= MAX_HISTORY_OFFSET)
+                .ok_or("invalid NAS, device, version or VLAN")?,
+        };
         let history = store
-            .nas_policy_history_for_device_as(auth, device, nas_filter, LIST_LIMIT)
+            .nas_policy_history_page_for_device_as(
+                auth,
+                device,
+                nas_filter,
+                LIST_LIMIT,
+                history_offset,
+            )
             .map_err(map_error)?;
         let entries: Vec<_> = list
             .entries
@@ -83,7 +102,9 @@ fn run_list(args: &[OsString]) -> ExitCode {
                 "nas_filter": nas_filter,
                 "nas": entries,
                 "truncated": list.truncated,
-                "history": history
+                "history_offset": history.offset,
+                "history_truncated": history.truncated,
+                "history": history.entries
                     .iter()
                     .map(|entry| json!({
                         "nas_id": entry.nas_id,

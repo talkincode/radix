@@ -67,6 +67,9 @@ struct ListNasPolicies {
     /// Optional bound from 1 to 100 for both the NAS list and the history.
     #[serde(default)]
     limit: Option<u16>,
+    /// Optional number of newer override revisions to skip, 0 to 1,000,000.
+    #[serde(default)]
+    history_offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -196,7 +199,17 @@ pub(crate) fn list_nas_policies(database: &Path, token: &[u8; 32], body: &[u8]) 
         Ok(list) => list,
         Err(err) => return policy_error_response(err),
     };
-    let history = match db.nas_policy_history_for_device_as(auth, &query.device, filter, limit) {
+    let history_offset = query.history_offset.unwrap_or(0);
+    if history_offset > radix_store::MAX_NAS_POLICY_HISTORY_OFFSET {
+        return Response::Malformed;
+    }
+    let history = match db.nas_policy_history_page_for_device_as(
+        auth,
+        &query.device,
+        filter,
+        limit,
+        history_offset,
+    ) {
         Ok(history) => history,
         Err(err) => return policy_error_response(err),
     };
@@ -215,7 +228,10 @@ pub(crate) fn list_nas_policies(database: &Path, token: &[u8; 32], body: &[u8]) 
             }))
             .collect::<Vec<_>>(),
         "truncated": list.truncated,
+        "history_offset": history.offset,
+        "history_truncated": history.truncated,
         "history": history
+            .entries
             .iter()
             .map(|entry| json!({
                 "nas_id": entry.nas_id,

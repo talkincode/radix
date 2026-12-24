@@ -35,8 +35,9 @@ struct Request {
 /// A read-only tool invocation accepted by the MCP adapter.
 pub(crate) enum ToolCall {
     AuditSearch(AuditFilter, u16),
-    /// Device ID, optional literal NAS ID substring, and result limit.
-    NasPolicyInspect(String, Option<String>, u16),
+    /// Device ID, optional literal NAS ID substring, result limit, and
+    /// optional history offset.
+    NasPolicyInspect(String, Option<String>, u16, u32),
 }
 
 #[derive(Deserialize)]
@@ -66,6 +67,8 @@ struct NasPolicyQuery {
     #[serde(default)]
     nas: Option<String>,
     limit: u16,
+    #[serde(default)]
+    history_offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -112,15 +115,27 @@ fn arguments(raw: &[u8], params: &Value) -> Option<ToolCall> {
             let call = serde_json::from_slice::<NasPolicyInvocation>(raw)
                 .ok()?
                 .params;
-            let NasPolicyQuery { device, nas, limit } = call.arguments;
+            let NasPolicyQuery {
+                device,
+                nas,
+                limit,
+                history_offset,
+            } = call.arguments;
+            let history_offset = history_offset.unwrap_or(0);
             if call.name != NAS_POLICY_TOOL
                 || !valid_device(&device)
                 || !(1..=100).contains(&limit)
                 || nas.as_deref().is_some_and(|nas| !valid_nas_filter(nas))
+                || history_offset > radix_store::MAX_NAS_POLICY_HISTORY_OFFSET
             {
                 return None;
             }
-            Some(ToolCall::NasPolicyInspect(device, nas, limit))
+            Some(ToolCall::NasPolicyInspect(
+                device,
+                nas,
+                limit,
+                history_offset,
+            ))
         }
         _ => None,
     }
@@ -195,13 +210,14 @@ fn dispatch(
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },{
                 "name":NAS_POLICY_TOOL,
-                "description":"Inspect registered NAS devices, their active per-NAS VLAN overrides and recent immutable override history for one device. Optionally restrict NAS IDs by a literal substring. Results describe configured policy, not live access.",
+                "description":"Inspect registered NAS devices, their active per-NAS VLAN overrides and immutable override history for one device, newest first. Optionally restrict NAS IDs by a literal substring and skip newer history revisions with history_offset to reach older ones. Results describe configured policy, not live access.",
                 "inputSchema":{
                     "type":"object", "additionalProperties":false, "required":["device","limit"],
                     "properties":{
                         "device":{"type":"string"},
                         "nas":{"type":"string"},
-                        "limit":{"type":"integer","minimum":1,"maximum":100}
+                        "limit":{"type":"integer","minimum":1,"maximum":100},
+                        "history_offset":{"type":"integer","minimum":0,"maximum":1000000}
                     }
                 },
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
