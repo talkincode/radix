@@ -81,6 +81,8 @@ class Client:
         assert nas_tool["name"] == "nas_policy_inspect"
         assert nas_tool["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
         assert set(nas_tool["inputSchema"]["required"]) == {"device", "limit"}
+        assert nas_tool["inputSchema"]["properties"]["history_offset"] == {
+            "type": "integer", "minimum": 0, "maximum": 1000000}
         assert nas_tool["inputSchema"]["additionalProperties"] is False
 
     def search(self, address=m2.FIRST, *, denied=False, limit=10, before_lf=None):
@@ -102,10 +104,12 @@ class Client:
         self.proc.kill()
         assert self.proc.wait(timeout=5) == -signal.SIGKILL
 
-    def inspect(self, device, *, nas=None, limit=100, error=None):
+    def inspect(self, device, *, nas=None, limit=100, error=None, history_offset=None):
         args = dict(device=device, limit=limit)
         if nas is not None:
             args["nas"] = nas
+        if history_offset is not None:
+            args["history_offset"] = history_offset
         result = self.request("tools/call", dict(name="nas_policy_inspect", arguments=args), error=error)
         if error is not None:
             return None
@@ -462,6 +466,14 @@ def nas_policy_inspection(binary, root, ips):
             ], states
             cli = nas_cli(binary, path, "nas-policy-list", "--device", device, token=m3.VIEWER)
             assert cli["nas"] == report["nas"] and cli["history"] == report["history"]
+            assert report["history_offset"] == 0 and report["history_truncated"] is False
+            # History pages skip newer revisions and report older ones.
+            paged = [reader.inspect(device, limit=2, history_offset=offset) for offset in (0, 2)]
+            assert [p["history_offset"] for p in paged] == [0, 2]
+            assert [p["history_truncated"] for p in paged] == [True, False]
+            assert paged[0]["history"] + paged[1]["history"] == report["history"]
+            beyond = reader.inspect(device, history_offset=1000000)
+            assert beyond["history"] == [] and beyond["history_truncated"] is False
             filtered = reader.inspect(device, nas="branch")
             assert filtered["nas_filter"] == "branch"
             assert [row["nas_id"] for row in filtered["nas"]] == ["branch-b"]
@@ -485,6 +497,10 @@ def nas_policy_inspection(binary, root, ips):
                 '{"device":"%s","device":"other","limit":10}' % device,
                 '["%s",10]' % device,
                 '{"device":"%s","limit":10,"address":"::1"}' % device,
+                '{"device":"%s","limit":10,"history_offset":-1}' % device,
+                '{"device":"%s","limit":10,"history_offset":"1"}' % device,
+                '{"device":"%s","limit":10,"history_offset":1.5}' % device,
+                '{"device":"%s","limit":10,"history_offset":1000001}' % device,
             ):
                 reply = reader.raw_call(arguments)
                 assert reply.get("error", {}).get("code") == -32602, (arguments, reply)

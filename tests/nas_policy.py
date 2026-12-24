@@ -1,4 +1,4 @@
-"""A03, A08, A10 and M4. Manage, roll back, list and audit per-NAS policy overrides over mTLS HTTPS and the local CLI."""
+"""A03, A08, A10 and M4. Manage, roll back, list, page override history and audit per-NAS policy overrides over mTLS HTTPS and the local CLI."""
 import argparse
 import ipaddress
 import json
@@ -282,7 +282,9 @@ secret_env = "RADIX_TEST_SECRET"
                 ("lab", 3, 150, "superseded"), ("lab", 2, 125, "cleared"),
                 ("lab", 1, 120, "superseded"),
             ], listing
-            assert set(listing) == {"nas_filter", "nas", "truncated", "history"}
+            assert set(listing) == {"nas_filter", "nas", "truncated", "history",
+                                    "history_offset", "history_truncated"}
+            assert listing["history_offset"] == 0 and listing["history_truncated"] is False
         for token in (test.unknown, m3.DISABLED):
             post(NAS_LIST, dict(device=m3.DEVICE), token=token, expected=403)
         for bad in (
@@ -312,6 +314,27 @@ secret_env = "RADIX_TEST_SECRET"
         assert bounded["truncated"] is False
         none = post(NAS_LIST, dict(device=m3.DEVICE, nas="nope"), token=m3.VIEWER)
         assert none["nas"] == [] and none["history"] == [] and none["truncated"] is False
+
+        # History pages: skipping newer revisions reaches older ones without writes.
+        everything = post(NAS_LIST, dict(device=m3.DEVICE), token=m3.VIEWER)["history"]
+        assert len(everything) == 5, everything
+        pages = []
+        for offset in (0, 2, 4):
+            page = post(NAS_LIST, dict(device=m3.DEVICE, limit=2, history_offset=offset),
+                        token=m3.VIEWER)
+            assert page["history_offset"] == offset, page
+            assert page["history_truncated"] is (offset < 4), page
+            pages += page["history"]
+        assert pages == everything, (pages, everything)
+        past_end = post(NAS_LIST, dict(device=m3.DEVICE, history_offset=5), token=m3.ADMIN)
+        assert past_end["history"] == [] and past_end["history_truncated"] is False
+        assert past_end["history_offset"] == 5 and len(past_end["nas"]) == 2, past_end
+        explicit_zero = post(NAS_LIST, dict(device=m3.DEVICE, history_offset=0), token=m3.VIEWER)
+        assert explicit_zero["history"] == everything
+        for bad in (-1, "2", 1.5, True, 1000001, 4294967296):
+            post(NAS_LIST, dict(device=m3.DEVICE, history_offset=bad), token=m3.VIEWER, expected=400)
+        for token in (test.unknown, m3.DISABLED):
+            post(NAS_LIST, dict(device=m3.DEVICE, history_offset=2), token=token, expected=403)
 
         # More than 100 registered NAS devices: the unfiltered list is truncated, and a
         # filter reaches a NAS beyond the first 100.
@@ -534,10 +557,38 @@ def cli_checks(binary, root):
     reached = run("nas-policy-list", "--device", device, "--nas", "site-119", token=m3.VIEWER)
     assert [row["nas_id"] for row in reached["nas"]] == ["site-119"] and reached["truncated"] is False
 
+    # More than 100 recorded revisions: --history-offset reaches the older ones,
+    # and HTTPS rollback can restore a revision that only an older page lists.
+    listing = run("nas-policy-list", "--device", device, token=m3.VIEWER)
+    assert listing["history_offset"] == 0 and listing["history_truncated"] is False
+    current = run("nas-policy-get", "--nas", "lab", "--device", device)["override"]
+    version = current["policy_version"]
+    for step in range(105):
+        run("nas-policy-set", "--nas", "lab", "--device", device,
+            "--expected-version", str(version), "--vlan", str(100 + step % 9))
+        version += 1
+    newest = run("nas-policy-list", "--device", device, token=m3.VIEWER)
+    assert len(newest["history"]) == 100 and newest["history_truncated"] is True, newest
+    assert not any(h["nas_id"] == "lab" and h["policy_version"] == 1 for h in newest["history"])
+    older = run("nas-policy-list", "--device", device, "--history-offset", "100", token=m3.VIEWER)
+    assert older["history_offset"] == 100 and older["history_truncated"] is False, older
+    assert older["nas"] == newest["nas"]
+    assert ("lab", 1, 120, "superseded") in states(older), older
+    assert len(older["history"]) + len(newest["history"]) == 10 + 105, older
+    lab_older = run("nas-policy-list", "--device", device, "--nas", "lab",
+                    "--history-offset", "100", token=m3.VIEWER)
+    assert {h["nas_id"] for h in lab_older["history"]} == {"lab"}
+    for bad in ("-1", "abc", "", "1000001", "1.5"):
+        run("nas-policy-list", "--device", device, "--history-offset", bad, token=m3.VIEWER,
+            ok=False, code=1)
+    run("nas-policy-list", "--device", device, "--history-offset", "100", "--history-offset", "1",
+        token=m3.VIEWER, ok=False, code=2)
+
     # Listing and history inspection never write.
     with sqlite3.connect(db_path) as db:
         before = snapshot(db)
     run("nas-policy-list", "--device", device, "--nas", "site", token=m3.VIEWER)
+    run("nas-policy-list", "--device", device, "--history-offset", "100", token=m3.VIEWER)
     with sqlite3.connect(db_path) as db:
         assert snapshot(db) == before
         db.execute("DELETE FROM nas_devices WHERE id LIKE 'site-%'")

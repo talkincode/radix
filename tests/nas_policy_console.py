@@ -332,12 +332,79 @@ secret_env = "RADIX_TEST_SECRET"
         assert "VLAN 310 (revision 1)" in nas_row(page, "site-119")
         assert history(page) == [("site-119", "1", "310", "Active")]
 
+        # More than 100 recorded override revisions: older revisions are reached with
+        # history_page, and an older revision listed only there can be restored.
+        assert "Older revisions" not in page and "Newer revisions" not in page
+        with db:
+            db.executemany(
+                "INSERT INTO nas_policy_history(nas_id, device_id, policy_version, vlan_id)"
+                " VALUES ('branch-b', ?, ?, ?)",
+                [(m3.DEVICE, version, 200 + version % 5) for version in range(2, 112)],
+            )
+            db.execute("UPDATE nas_device_policies SET policy_version=111 WHERE nas_id='branch-b'")
+        _, page = admin.request(PAGE)
+        assert len(history(page)) == 100 and "Older revisions" in page
+        assert "Newer revisions" not in page
+        assert history(page)[0] == ("branch-b", "111", str(200 + 111 % 5), "Active"), history(page)[0]
+        first_page = history(page)
+        _, older = admin.request(f"{PAGE}&history_page=2")
+        assert "Newer revisions" in older and "Older revisions" not in older
+        older_rows = history(older)
+        assert 0 < len(older_rows) < 100, older_rows
+        assert not set(older_rows) & set(first_page)
+        assert ("lab", "1", "120", "Superseded") in older_rows, older_rows
+        assert f'href="/console/policies?device={m3.DEVICE}"' in older
+        assert f'href="/console/policies?device={m3.DEVICE}&amp;history_page=2"' in page
+        # The NAS filter is kept across history pages, and a filtered older page lists only it.
+        _, filtered_old = viewer.request(f"{PAGE}&nas=branch&history_page=2")
+        filtered_old_rows = history(filtered_old)
+        assert filtered_old_rows and all(row[0] == "branch-b" for row in filtered_old_rows), \
+            filtered_old_rows
+        assert "history_page=1" not in filtered_old
+        assert f"nas=branch" in filtered_old
+        # Viewers can page but never see restore actions.
+        _, viewer_old = viewer.request(f"{PAGE}&history_page=2")
+        assert "Review restore" not in viewer_old and "Newer revisions" in viewer_old
+        # Simplified Chinese labels for the history pager.
+        viewer.request("/console/preferences?locale=zh-CN&theme=system&next=%2Fconsole%2Fpolicies",
+                       expect=303)
+        _, zh_old = viewer.request(f"{PAGE}&history_page=2")
+        assert "较新的版本" in zh_old and "Newer revisions" not in zh_old
+        _, zh_new = viewer.request(PAGE)
+        assert "较早的版本" in zh_new and "每页 100 条" in zh_new
+        viewer.request("/console/preferences?locale=en&theme=system&next=%2Fconsole%2Fpolicies",
+                       expect=303)
+        # Restore revision 1 of lab from the older page; the review returns to that page.
+        restore_row, = [row for row in history_rows(older)
+                        if "<code>lab</code>" in row and 'name="restore_version" value="1"' in row]
+        assert 'name="expected_version" value="6"' in restore_row, restore_row
+        _, body = review(admin, **dict(device=m3.DEVICE, nas="lab", expected_version=6,
+                                       restore_version=1, operation="rollback"),
+                         back=f"/console/policies?device={m3.DEVICE}&history_page=2")
+        confirmation = console.field(body, "confirmation")
+        carried = re.search(r'name="back" value="([^"]*)"', body).group(1).replace("&amp;", "&")
+        assert "history_page=2" in carried, carried
+        reply, _ = admin.post("/console/policies/apply", confirmation=confirmation, back=carried,
+                              expect=303)
+        assert "history_page=2" in reply["Location"], reply["Location"]
+        assert overrides(db) == [("branch-b", 220, 111), ("lab", 120, 7), ("site-119", 310, 1)]
+        assert audit(db, "nas_policy_rolled_back")[-1][1:] == (
+            f"lab:{m3.DEVICE}", "version=7,restored_from=1,vlan=120")
+        # Pages beyond the end are empty, and explicit page 1 matches the default page.
+        _, empty = admin.request(f"{PAGE}&history_page=3")
+        assert history(empty) == [] and "Newer revisions" in empty
+        _, explicit = admin.request(f"{PAGE}&history_page=1")
+        assert "Newer revisions" not in explicit
+
         # Invalid filters and filters on other pages are rejected.
+        for bad in ("0", "-1", "abc", "10002", "4294967296"):
+            admin.request(f"{PAGE}&history_page={bad}", expect=400)
+        admin.request(f"/console/network?history_page=2", expect=400)
         for bad in ("bad%20nas", "a" * 65):
             admin.request(f"{PAGE}&nas={bad}", expect=400)
         admin.request(f"{PAGE}&nas=lab&unknown=1", expect=400)
         # NAS history is immutable, so the referenced synthetic NAS rows stay registered.
-        assert overrides(db) == [("branch-b", 220, 1), ("lab", 130, 6), ("site-119", 310, 1)]
+        assert overrides(db) == [("branch-b", 220, 111), ("lab", 120, 7), ("site-119", 310, 1)]
 
         # A disabled viewer loses access to the page and the review route.
         viewer_id, revision, *_ = oc.account(db, oc.VIEWER)
