@@ -59,6 +59,18 @@ struct GetNasPolicy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ListNasPolicies {
+    device: String,
+    /// Optional literal, case-sensitive NAS ID substring.
+    #[serde(default)]
+    nas: Option<String>,
+    /// Optional bound from 1 to 100 for both the NAS list and the history.
+    #[serde(default)]
+    limit: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetNasPolicy {
     nas_id: String,
     device: String,
@@ -157,6 +169,62 @@ pub(crate) fn get_nas_policy(database: &Path, token: &[u8; 32], body: &[u8]) -> 
         })),
         Err(err) => policy_error_response(err),
     }
+}
+
+/// List registered NAS devices with their active per-NAS VLAN override for one
+/// device, plus the most recent override revisions, as the local
+/// nas-policy-list command does. Any enabled operator may read this view,
+/// and the read never writes.
+pub(crate) fn list_nas_policies(database: &Path, token: &[u8; 32], body: &[u8]) -> Response {
+    let Some(query) = object::<ListNasPolicies>(body) else {
+        return Response::Malformed;
+    };
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=100).contains(&limit) {
+        return Response::Malformed;
+    }
+    // An empty substring would silently list every NAS; reject it as malformed.
+    if query.nas.as_deref() == Some("") {
+        return Response::Malformed;
+    }
+    let Ok(db) = Store::open_readonly(database) else {
+        return Response::Unavailable;
+    };
+    let auth = radix_store::OperatorAuth::Token(token);
+    let filter = query.nas.as_deref();
+    let list = match db.search_nas_policies_for_device_as(auth, &query.device, filter, limit) {
+        Ok(list) => list,
+        Err(err) => return policy_error_response(err),
+    };
+    let history = match db.nas_policy_history_for_device_as(auth, &query.device, filter, limit) {
+        Ok(history) => history,
+        Err(err) => return policy_error_response(err),
+    };
+    Response::Json(json!({
+        "nas_filter": query.nas,
+        "nas": list
+            .entries
+            .iter()
+            .map(|entry| json!({
+                "nas_id": entry.nas_id,
+                "nas_enabled": entry.nas_enabled,
+                "override": entry.override_policy.map(|p| json!({
+                    "vlan": p.vlan,
+                    "policy_version": p.version,
+                })),
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": list.truncated,
+        "history": history
+            .iter()
+            .map(|entry| json!({
+                "nas_id": entry.nas_id,
+                "policy_version": entry.version,
+                "vlan": entry.vlan,
+                "state": entry.state.as_str(),
+            }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 pub(crate) fn change(db: &mut Store, token: &[u8; 32], route: Route, body: &[u8]) -> Response {
