@@ -317,6 +317,7 @@ pub(super) fn credentials(
 pub(super) fn policies(
     policy: Option<&ConsolePolicy>,
     choices: &DeviceChoices,
+    nas_policies: Option<&NasPolicyList>,
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
@@ -398,7 +399,106 @@ pub(super) fn policies(
         "A rollback records the restored VLAN under a new revision.",
         &format!("{history}{}", context.pager()),
     );
-    format!(r#"{status}<div class="rx-device-grid">{current_panel}{history}</div>"#)
+    let overrides = nas_policy_panel(device, current.vlan, nas_policies, can_change, context);
+    format!(r#"{status}<div class="rx-device-grid">{current_panel}{history}</div>{overrides}"#)
+}
+
+fn nas_policy_panel(
+    device: &str,
+    global_vlan: u16,
+    nas_policies: Option<&NasPolicyList>,
+    can_change: bool,
+    context: &Context<'_>,
+) -> String {
+    let locale = context.preferences.locale;
+    let Some(list) = nas_policies else {
+        return String::new();
+    };
+    let rows = list.entries.iter().map(|entry| {
+        let nas = escape(&entry.nas_id);
+        let state = match entry.override_policy {
+            Some(active) => match locale {
+                Locale::En => format!("VLAN {} (revision {})", active.vlan, active.version),
+                Locale::Zh => format!("VLAN {}（版本 {}）", active.vlan, active.version),
+            },
+            None => match locale {
+                Locale::En => format!("Device policy (VLAN {global_vlan})"),
+                Locale::Zh => format!("设备策略（VLAN {global_vlan}）"),
+            },
+        };
+        let registration = current::enabled(entry.nas_enabled, locale);
+        let actions = if can_change {
+            let expected = entry.override_policy.map_or(0, |active| active.version);
+            let set = format!(
+                r#"<form class="rx-actions" method="post" action="/console/policies/nas/review">{}{}{}{}
+                <label class="rx-field"><span>{}</span><input class="rx-input" type="number" min="1" max="4094" name="vlan" inputmode="numeric" required></label>
+                <button class="rx-button" type="submit" aria-label="{}">{}</button></form>"#,
+                context.review_fields(Page::Policies),
+                hidden("device", device),
+                hidden("nas", &entry.nas_id),
+                hidden("expected_version", &expected.to_string()),
+                escape(locale.text(if entry.override_policy.is_some() {
+                    "New override VLAN"
+                } else {
+                    "Override VLAN"
+                })),
+                escape(&match locale {
+                    Locale::En => format!("Review NAS override for {}", entry.nas_id),
+                    Locale::Zh => format!("审核 {} 的 NAS 覆盖策略", entry.nas_id),
+                }),
+                escape(locale.text("Review override")),
+            );
+            let clear = entry.override_policy.map_or_else(String::new, |_| {
+                format!(
+                    r#"<form method="post" action="/console/policies/nas/review">{}{}{}{}{}
+                    <button class="rx-button rx-quiet" type="submit" aria-label="{}">{}</button></form>"#,
+                    context.review_fields(Page::Policies),
+                    hidden("device", device),
+                    hidden("nas", &entry.nas_id),
+                    hidden("expected_version", &expected.to_string()),
+                    hidden("operation", "clear"),
+                    escape(&match locale {
+                        Locale::En => format!("Review clearing the NAS override for {}", entry.nas_id),
+                        Locale::Zh => format!("审核清除 {} 的 NAS 覆盖策略", entry.nas_id),
+                    }),
+                    escape(locale.text("Review clear")),
+                )
+            });
+            format!("{set}{clear}")
+        } else {
+            String::from("—")
+        };
+        vec![format!("<code>{nas}</code>"), registration, escape(&state), actions]
+    });
+    let mut body = table(
+        locale,
+        &[
+            "Switch or access point",
+            "Registration",
+            "Effective VLAN on this NAS",
+            "Action",
+        ],
+        rows,
+        "No NAS devices are registered.",
+    );
+    if list.truncated {
+        body.push_str(&format!(
+            "<p class=\"rx-muted\">{}</p>",
+            escape(locale.text("Only the first 100 registered NAS devices are listed."))
+        ));
+    }
+    if !can_change {
+        body.push_str(&format!(
+            "<p class=\"rx-muted\">{}</p>",
+            escape(locale.text("Per-NAS override changes require the Change policies permission.")),
+        ));
+    }
+    panel(
+        locale,
+        "Per-NAS VLAN overrides",
+        "An override replaces the device VLAN only when this device authenticates through that NAS. Clearing it restores the device policy.",
+        &body,
+    )
 }
 
 pub(super) fn enforcement(
@@ -827,6 +927,58 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                     "Apply policy change"
                 },
                 false,
+                device,
+            )
+        }
+        Review::NasPolicy {
+            device,
+            nas_id,
+            nas_enabled,
+            expected_version,
+            current,
+            global_vlan,
+            change,
+        } => {
+            let clear = matches!(change, NasPolicyChange::Clear);
+            let mut details = vec![
+                ("Switch or access point", code(nas_id.as_str())),
+                ("Registration", current::enabled(nas_enabled, locale)),
+                ("Device policy VLAN", global_vlan.to_string()),
+                (
+                    "Current override",
+                    current.map_or_else(
+                        || escape(locale.text("None")),
+                        |active| format!("VLAN {} (revision {})", active.vlan, active.version),
+                    ),
+                ),
+                ("Expected revision", expected_version.to_string()),
+            ];
+            match change {
+                NasPolicyChange::Set(vlan) => {
+                    details.push(("Proposed override VLAN", vlan.to_string()));
+                }
+                NasPolicyChange::Clear => {
+                    details.push((
+                        "Proposed override VLAN",
+                        escape(locale.text("None; the device policy applies")),
+                    ));
+                }
+            }
+            (
+                Page::Policies,
+                if clear {
+                    "Review clearing a per-NAS VLAN override"
+                } else {
+                    "Review per-NAS VLAN override"
+                },
+                device_facts(locale, &device.id, Some(&device), &details),
+                "The override and its revision are checked again at commit. A successful change applies on the next full authentication through this NAS only.",
+                if clear {
+                    "Clear override"
+                } else {
+                    "Apply override"
+                },
+                clear,
                 device,
             )
         }

@@ -1,0 +1,197 @@
+"""M4 and A05. Manage per-NAS VLAN overrides from the browser console."""
+import argparse
+import json
+from pathlib import Path
+import re
+import tempfile
+
+import console
+import m1
+import m1_lab as lab
+import m3
+import operator_console as oc
+
+REVIEW = "/console/policies/nas/review"
+APPLY = "/console/policies/apply"
+VIEWER_PASSWORD = "fixture-nas viewer cobalt harbor stone 31"
+PAGE = f"/console/policies?device={m3.DEVICE}"
+
+
+def overrides(db):
+    return db.execute(
+        "SELECT nas_id, vlan_id, policy_version FROM nas_device_policies ORDER BY nas_id"
+    ).fetchall()
+
+
+def audit(db, action):
+    return db.execute(
+        "SELECT actor, target_id, reason FROM audit_logs WHERE action=? ORDER BY id", (action,)
+    ).fetchall()
+
+
+def nas_row(page, nas):
+    rows = [row for row in re.findall(r"<tr[ >].*?</tr>", page, re.S) if f"<code>{nas}</code>" in row]
+    assert len(rows) == 1, (nas, len(rows))
+    return rows[0]
+
+
+def review(client, *, expect=200, **fields):
+    return client.post(REVIEW, expect=expect, **fields)
+
+
+def confirm(client, *, expect=200, **fields):
+    _, body = review(client, **fields)
+    confirmation = console.field(body, "confirmation")
+    reply, applied = client.apply("policies", confirmation, expect=expect)
+    return confirmation, reply, applied, body
+
+
+def exercise(fixture):
+    fixture.initialize()
+    branch = ["127.0.0.2"] if fixture.ips == [lab.V4] else ["::2"] if fixture.ips == [lab.V6] else ["127.0.0.2", "::2"]
+    config = fixture.root / "radix.toml"
+    config.write_text(config.read_text() + f"""
+[[nas]]
+id = "branch-b"
+enabled = true
+endpoints = {json.dumps(branch)}
+secret_env = "RADIX_TEST_SECRET"
+""")
+    ip = fixture.ips[0]
+    with fixture.service() as db:
+        admin = oc.Client(fixture, ip)
+        admin.login(oc.OWNER, oc.OWNER_PASSWORD)
+        admin.post("/console/operators/create", username=oc.VIEWER, role="viewer",
+                   password=oc.VIEWER_INITIAL, password_confirm=oc.VIEWER_INITIAL)
+        viewer = oc.Client(fixture, ip)
+        reply, _ = viewer.login(oc.VIEWER, oc.VIEWER_INITIAL)
+        assert reply["Location"] == "/console/account"
+        viewer.post("/console/account/password", current_password=oc.VIEWER_INITIAL,
+                    password=VIEWER_PASSWORD, password_confirm=VIEWER_PASSWORD)
+        viewer.login(oc.VIEWER, VIEWER_PASSWORD)
+
+        # Both roles see the registered NASes; only the admin sees change forms.
+        _, page = admin.request(PAGE)
+        assert "Per-NAS VLAN overrides" in page
+        for nas in ("lab", "branch-b"):
+            row = nas_row(page, nas)
+            assert f'action="{REVIEW}"' in row and 'name="expected_version" value="0"' in row
+            assert "Review clear" not in row
+        _, read_only = viewer.request(PAGE)
+        assert "Per-NAS VLAN overrides" in read_only and f'action="{REVIEW}"' not in read_only
+        assert "require the Change policies permission" in read_only
+
+        # Simplified Chinese renders the new panel.
+        viewer.request("/console/preferences?locale=zh-CN&theme=system&next=%2Fconsole%2Fpolicies",
+                       expect=303)
+        _, zh = viewer.request(PAGE)
+        assert "按 NAS 覆盖 VLAN" in zh and "Per-NAS VLAN overrides" not in zh
+
+        key = dict(device=m3.DEVICE, nas="lab")
+        proposal = dict(key, expected_version=0, vlan=120)
+        viewer.post(REVIEW, expect=403, **proposal)
+        # CSRF and Origin checks reject forged submissions before any review exists.
+        admin.request(REVIEW, form=proposal, expect=403)
+        admin.request(REVIEW, form=dict(proposal, csrf="0" * 64), expect=403)
+        admin.request(REVIEW, form=dict(proposal, csrf=admin.csrf), origin="https://evil.test", expect=403)
+        # Validation errors: malformed NAS, VLAN range, unknown fields and operations.
+        for bad in (
+            dict(proposal, nas="bad nas"),
+            dict(proposal, nas=""),
+            dict(proposal, vlan=0),
+            dict(proposal, vlan=4095),
+            dict(proposal, expected_version=-1),
+            dict(proposal, operation="delete"),
+            dict(proposal, extra="x"),
+            dict(key, expected_version=0, operation="clear"),
+        ):
+            review(admin, expect=400, **bad)
+        review(admin, expect=409, **dict(proposal, nas="missing"))
+        review(admin, expect=409, **dict(proposal, expected_version=1))
+        assert overrides(db) == []
+
+        # Review, then apply a new override. Live EAP-TLS on "lab" receives VLAN 120.
+        _, body = review(admin, **proposal)
+        assert "Review per-NAS VLAN override" in body and "Proposed override VLAN" in body
+        confirmation = console.field(body, "confirmation")
+        viewer.apply("policies", confirmation, expect=403)
+        assert overrides(db) == []
+        reply, _ = admin.apply("policies", confirmation, expect=303)
+        assert reply["Location"].startswith("/console/policies?")
+        admin.apply("policies", confirmation, expect=409)
+        assert overrides(db) == [("lab", 120, 1)]
+        assert audit(db, "nas_policy_set")[-1][1] == f"lab:{m3.DEVICE}"
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=120))
+
+        _, page = admin.request(reply["Location"])
+        assert "Per-NAS VLAN override committed" in page
+        assert "VLAN 120 (revision 1)" in nas_row(page, "lab")
+        assert "Review clear" in nas_row(page, "lab") and "Review clear" not in nas_row(page, "branch-b")
+
+        # Duplicate creation and stale revisions conflict at review time.
+        review(admin, expect=409, **proposal)
+        review(admin, expect=409, **dict(key, expected_version=0 + 2, vlan=125))
+
+        # A review goes stale if the override changes before it is applied.
+        stale = console.field(review(admin, **dict(key, expected_version=1, vlan=125))[1], "confirmation")
+        confirm(admin, expect=303, **dict(key, expected_version=1, vlan=130))
+        admin.apply("policies", stale, expect=409)
+        assert overrides(db) == [("lab", 130, 2)]
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=130))
+
+        # An independent override on branch-b does not change "lab".
+        confirm(admin, expect=303, **dict(device=m3.DEVICE, nas="branch-b", expected_version=0, vlan=220))
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 130, 2)]
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=130))
+
+        # Audit failure rolls back the console clear; the reviewed confirmation is consumed
+        # and a fresh review succeeds after the failure is removed.
+        clear = dict(key, expected_version=2, operation="clear")
+        viewer.post(REVIEW, expect=403, **clear)
+        pending = console.field(review(admin, **clear)[1], "confirmation")
+        with db:
+            db.execute(
+                """CREATE TRIGGER fail_nas_clear_audit BEFORE INSERT ON audit_logs
+                   WHEN NEW.action='nas_policy_cleared'
+                   BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+            )
+        try:
+            admin.apply("policies", pending, expect=503)
+            assert overrides(db) == [("branch-b", 220, 1), ("lab", 130, 2)]
+        finally:
+            with db:
+                db.execute("DROP TRIGGER fail_nas_clear_audit")
+        admin.apply("policies", pending, expect=409)
+        _, _, _, body = confirm(admin, expect=303, **clear)
+        assert "Review clearing a per-NAS VLAN override" in body
+        assert overrides(db) == [("branch-b", 220, 1)]
+        assert audit(db, "nas_policy_cleared")[-1][1] == f"lab:{m3.DEVICE}"
+        review(admin, expect=409, **clear)
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=10))
+
+        # Re-creating after a clear advances monotonically past the cleared history.
+        confirm(admin, expect=303, **dict(key, expected_version=0, vlan=150))
+        assert overrides(db) == [("branch-b", 220, 1), ("lab", 150, 3)]
+        fixture.private.append(m1.authenticate(fixture.root, db, ip, "TLS1.3", expected_vlan=150))
+
+        # A disabled viewer loses access to the page and the review route.
+        viewer_id, revision, *_ = oc.account(db, oc.VIEWER)
+        admin.post("/console/operators/access", operator=viewer_id, revision=revision,
+                   role="viewer", enabled="false")
+        viewer.request(PAGE, expect=303)
+    print("Console per-NAS VLAN override review, roles, CSRF, conflicts and rollback passed", fixture.ips)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    if not __debug__ or m1.PIPE:
+        raise SystemExit("Run with assertions and real local sockets")
+    for stack in m1.STACKS:
+        with tempfile.TemporaryDirectory(prefix="radix-nas-console-") as directory:
+            exercise(oc.Fixture(args.binary.resolve(), Path(directory), stack))
+
+
+if __name__ == "__main__":
+    main()

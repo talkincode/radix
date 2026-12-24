@@ -1,3 +1,4 @@
+use super::NasPolicyChange;
 use super::http::query_value;
 use super::ui::{Actor, Chrome, Locale, Preferences, Tone, csrf_field, escape, layout};
 use super::{BackTarget, Page};
@@ -6,6 +7,7 @@ use radix_store::{
     ConsoleDeviceAccess, ConsoleEnforcement, ConsoleEnrollment, ConsoleNas, ConsoleOverview,
     ConsolePolicy, ConsoleSession, ConsoleUser, OperatorCapability, RevocationReason,
 };
+use radix_store::{NasPolicyList, PolicySnapshot};
 use std::{fmt::Write, net::SocketAddr};
 use zeroize::Zeroizing;
 
@@ -303,6 +305,7 @@ pub(super) enum PageData {
     Policies {
         policy: Option<ConsolePolicy>,
         choices: DeviceChoices,
+        nas_policies: Option<NasPolicyList>,
     },
     Enforcement {
         evidence: Box<ConsoleEnforcement>,
@@ -349,6 +352,15 @@ pub(super) enum Review {
         current_vlan: u16,
         proposed_vlan: u16,
         restore_version: Option<i64>,
+    },
+    NasPolicy {
+        device: ConsoleDevice,
+        nas_id: String,
+        nas_enabled: bool,
+        expected_version: i64,
+        current: Option<PolicySnapshot>,
+        global_vlan: u16,
+        change: NasPolicyChange,
     },
     Invitation {
         device: ConsoleDevice,
@@ -489,9 +501,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
             enrollment,
             choices,
         } => changes::credentials(&enrollment, &choices, context),
-        PageData::Policies { policy, choices } => {
-            changes::policies(policy.as_ref(), &choices, context)
-        }
+        PageData::Policies {
+            policy,
+            choices,
+            nas_policies,
+        } => changes::policies(policy.as_ref(), &choices, nas_policies.as_ref(), context),
         PageData::Enforcement { evidence, choices } => {
             changes::enforcement(&evidence, &choices, context)
         }

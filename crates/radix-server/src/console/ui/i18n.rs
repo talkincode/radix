@@ -935,6 +935,39 @@ pub(super) fn chinese(message: &str) -> &str {
         "Still present" => "仍在线",
         "Blocked" => "已阻断",
         "Reachable" => "仍可达",
+        "Per-NAS VLAN overrides" => "按 NAS 覆盖 VLAN",
+        "An override replaces the device VLAN only when this device authenticates through that NAS. Clearing it restores the device policy." => {
+            "覆盖策略仅在该设备通过对应 NAS 认证时替换设备 VLAN。清除后恢复使用设备策略。"
+        }
+        "Effective VLAN on this NAS" => "该 NAS 上生效的 VLAN",
+        "No NAS devices are registered." => "尚未注册任何 NAS 设备。",
+        "Only the first 100 registered NAS devices are listed." => {
+            "仅列出前 100 个已注册的 NAS 设备。"
+        }
+        "Per-NAS override changes require the Change policies permission." => {
+            "修改按 NAS 覆盖策略需要“修改策略”权限。"
+        }
+        "Override VLAN" => "覆盖 VLAN",
+        "New override VLAN" => "新的覆盖 VLAN",
+        "Review override" => "审核覆盖策略",
+        "Review clear" => "审核清除",
+        "Review per-NAS VLAN override" => "审核按 NAS 覆盖 VLAN",
+        "Review clearing a per-NAS VLAN override" => "审核清除按 NAS 覆盖 VLAN",
+        "Device policy VLAN" => "设备策略 VLAN",
+        "Current override" => "当前覆盖策略",
+        "Proposed override VLAN" => "拟设覆盖 VLAN",
+        "None; the device policy applies" => "无；使用设备策略",
+        "The override and its revision are checked again at commit. A successful change applies on the next full authentication through this NAS only." => {
+            "提交时会再次核对覆盖策略及其版本。变更成功后，仅在下次通过该 NAS 完整认证时生效。"
+        }
+        "Apply override" => "应用覆盖策略",
+        "Clear override" => "清除覆盖策略",
+        "Per-NAS VLAN override committed. It applies on the next full authentication through that NAS." => {
+            "按 NAS 覆盖 VLAN 已提交，将在下次通过该 NAS 完整认证时生效。"
+        }
+        "Per-NAS VLAN override cleared. That NAS falls back to the device policy on the next full authentication." => {
+            "按 NAS 覆盖 VLAN 已清除，该 NAS 将在下次完整认证时恢复使用设备策略。"
+        }
         other => other,
     }
 }

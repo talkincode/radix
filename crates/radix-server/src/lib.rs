@@ -11,6 +11,7 @@ mod issuer;
 mod local_admin;
 mod maintenance;
 mod management;
+mod nas_policy;
 mod operations;
 mod operator_admin;
 mod radsec;
@@ -128,6 +129,12 @@ pub fn run_cli_with_extension(
     {
         return fleet_sync::run(command, &args.collect::<Vec<_>>());
     }
+    if let Some(
+        command @ ("nas-policy-list" | "nas-policy-get" | "nas-policy-set" | "nas-policy-clear"),
+    ) = flag.as_deref().and_then(|v| v.to_str())
+    {
+        return nas_policy::run(command, &args.collect::<Vec<_>>());
+    }
     if flag.as_deref().is_some_and(|v| v == "disconnect-session") {
         return disconnect::run(&args.collect::<Vec<_>>());
     }
@@ -176,6 +183,13 @@ pub fn run_cli_with_extension(
                 "       {name} {}\n       {name} {}\nKeyless fleet snapshot commands read an operator token from redirected stdin. Export never overwrites an existing file.",
                 fleet_sync::EXPORT,
                 fleet_sync::IMPORT
+            );
+            println!(
+                "       {name} {}\n       {name} {}\n       {name} {}\n       {name} {}\nPer-NAS VLAN override commands read an operator token from redirected stdin. Reads accept any enabled operator; changes require the Change policies permission.",
+                nas_policy::LIST,
+                nas_policy::GET,
+                nas_policy::SET,
+                nas_policy::CLEAR
             );
             for line in extension.usage_lines() {
                 println!("       {name} {line}");

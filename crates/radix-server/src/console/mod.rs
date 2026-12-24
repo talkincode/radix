@@ -265,6 +265,12 @@ impl From<PolicyError> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Clone, Copy)]
+enum NasPolicyChange {
+    Set(u16),
+    Clear,
+}
+
 enum Action {
     DeviceProfile {
         device: String,
@@ -276,6 +282,12 @@ enum Action {
         device: String,
         expected_version: i64,
         action: PolicyAction,
+    },
+    NasPolicy {
+        device: String,
+        nas_id: String,
+        expected_version: i64,
+        change: NasPolicyChange,
     },
     Invite {
         device: String,
@@ -334,7 +346,7 @@ impl Action {
             Self::DeviceProfile { .. }
             | Self::CreateDevice { .. }
             | Self::ReassignDevice { .. } => Page::Devices,
-            Self::Policy { .. } => Page::Policies,
+            Self::Policy { .. } | Self::NasPolicy { .. } => Page::Policies,
             Self::Invite { .. } | Self::ReplaceCredential { .. } => Page::Credentials,
             Self::Revoke { .. } => Page::Enforcement,
         }
@@ -349,6 +361,7 @@ enum Applied {
     DeviceCreated(String),
     DeviceReassigned(String, u64),
     Policy(String, bool),
+    NasPolicy(String, NasPolicyChange),
     Invite {
         device: String,
         token: Zeroizing<[u8; 32]>,
@@ -466,6 +479,28 @@ impl Job {
                     device.clone(),
                     matches!(action, PolicyAction::Rollback(_)),
                 ))
+            }
+            Action::NasPolicy {
+                device,
+                nas_id,
+                expected_version,
+                change,
+            } => {
+                match change {
+                    NasPolicyChange::Set(vlan) => {
+                        db.set_nas_policy_as(
+                            identity.auth(),
+                            nas_id,
+                            device,
+                            *expected_version,
+                            *vlan,
+                        )?;
+                    }
+                    NasPolicyChange::Clear => {
+                        db.clear_nas_policy_as(identity.auth(), nas_id, device, *expected_version)?;
+                    }
+                }
+                Ok(Applied::NasPolicy(device.clone(), *change))
             }
             Action::Invite {
                 device,
@@ -1116,6 +1151,36 @@ impl Console {
                     ),
                 ))
             }
+            Endpoint::NasPolicyReview => {
+                let page = Page::Policies;
+                page.require_change(identity.access)?;
+                let back = BackTarget::change_source(page, &form)?;
+                let (action, review) = match self
+                    .read(&resources, {
+                        let identity = identity.clone();
+                        move |db| review_nas_policy(db, identity.auth(), &form)
+                    })
+                    .await
+                {
+                    Ok(review) => review,
+                    Err(error) => return Ok(error.response_to(preferences, back.as_ref())),
+                };
+                let Some(confirmation) = self.sessions().review(&proof, action) else {
+                    return Ok(Error::Storage.response_to(preferences, back.as_ref()));
+                };
+                let data = PageData::Review {
+                    review,
+                    confirmation: hex(&confirmation).to_string(),
+                };
+                Ok(Response::html(
+                    200,
+                    pages::render(
+                        page,
+                        data,
+                        &context(Filters::default(), None, back.as_ref(), None),
+                    ),
+                ))
+            }
             Endpoint::Review(page) => {
                 page.require_change(identity.access)?;
                 let back = BackTarget::change_source(page, &form)?;
@@ -1251,6 +1316,17 @@ impl Console {
                             "Earlier VLAN restored as a new revision. Existing sessions may retain earlier settings."
                         } else {
                             "Policy revision committed. Existing sessions may retain earlier settings."
+                        };
+                        Ok(self.redirect_after_change(&proof, page, device, message, back))
+                    }
+                    Ok(Applied::NasPolicy(device, change)) => {
+                        let message = match change {
+                            NasPolicyChange::Set(_) => {
+                                "Per-NAS VLAN override committed. It applies on the next full authentication through that NAS."
+                            }
+                            NasPolicyChange::Clear => {
+                                "Per-NAS VLAN override cleared. That NAS falls back to the device policy on the next full authentication."
+                            }
                         };
                         Ok(self.redirect_after_change(&proof, page, device, message, back))
                     }
@@ -1794,18 +1870,25 @@ impl Console {
                             PageView::plain(PageData::Policies {
                                 policy: None,
                                 choices,
+                                nas_policies: None,
                             })
                         }
-                        Some(id) => PageView::paged(
-                            db.console_policy_page(identity.auth(), id, window)?,
-                            |policy| PageData::Policies {
-                                policy: Some(policy),
-                                choices,
-                            },
-                        ),
+                        Some(id) => {
+                            let nas_policies =
+                                db.list_nas_policies_for_device_as(identity.auth(), id, 100)?;
+                            PageView::paged(
+                                db.console_policy_page(identity.auth(), id, window)?,
+                                |policy| PageData::Policies {
+                                    policy: Some(policy),
+                                    choices,
+                                    nas_policies: Some(nas_policies),
+                                },
+                            )
+                        }
                         None => PageView::plain(PageData::Policies {
                             policy: None,
                             choices,
+                            nas_policies: None,
                         }),
                     }
                 }
@@ -2128,6 +2211,101 @@ fn review_policy(
             device,
             expected_version,
             action,
+        },
+        review,
+    ))
+}
+
+fn valid_console_nas_id(nas_id: &str) -> bool {
+    !nas_id.is_empty()
+        && nas_id.len() <= 64
+        && nas_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn review_nas_policy(
+    db: &Store,
+    auth: OperatorAuth<'_>,
+    form: &Fields,
+) -> Result<(Action, Review)> {
+    if !form.only(&[
+        "csrf",
+        "device",
+        "nas",
+        "expected_version",
+        "vlan",
+        "operation",
+        "back",
+    ]) {
+        return Err(Error::Invalid);
+    }
+    let device = field_id(form.get("device"))?
+        .filter(|device| !device.is_empty())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let nas_id = form
+        .get("nas")
+        .filter(|nas| valid_console_nas_id(nas))
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let expected_version = form
+        .get("expected_version")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|version| *version >= 0)
+        .ok_or(Error::Invalid)?;
+    let change = match (form.get("operation"), form.get("vlan")) {
+        (None | Some("set"), Some(value)) => NasPolicyChange::Set(
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|vlan| (1..=4094).contains(vlan))
+                .ok_or(Error::Invalid)?,
+        ),
+        (Some("clear"), None) if expected_version > 0 => NasPolicyChange::Clear,
+        _ => return Err(Error::Invalid),
+    };
+    let record = db
+        .console_devices(auth, None, Some(&device), 1)?
+        .pop()
+        .ok_or(Error::Missing)?;
+    if !record.active || !record.owner_active {
+        return Err(Error::Conflict);
+    }
+    let global_vlan = record.vlan.ok_or(Error::Conflict)?;
+    let nas_enabled = db
+        .console_nas(auth, Some(nas_id.as_str()), 1)?
+        .into_iter()
+        .find(|nas| nas.id == nas_id)
+        .map(|nas| nas.enabled)
+        .ok_or(Error::Conflict)?;
+    let current = db.nas_policy_for_device_as(auth, &nas_id, &device)?;
+    match (change, current) {
+        (NasPolicyChange::Set(_), None) if expected_version != 0 => return Err(Error::Conflict),
+        (NasPolicyChange::Set(_), Some(active)) if active.version != expected_version => {
+            return Err(Error::Conflict);
+        }
+        (NasPolicyChange::Clear, None) => return Err(Error::Conflict),
+        (NasPolicyChange::Clear, Some(active)) if active.version != expected_version => {
+            return Err(Error::Conflict);
+        }
+        _ => {}
+    }
+    let review = Review::NasPolicy {
+        device: record,
+        nas_id: nas_id.clone(),
+        nas_enabled,
+        expected_version,
+        current,
+        global_vlan,
+        change,
+    };
+    Ok((
+        Action::NasPolicy {
+            device,
+            nas_id,
+            expected_version,
+            change,
         },
         review,
     ))
