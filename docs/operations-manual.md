@@ -88,6 +88,14 @@ radix-server local-operator-bootstrap --database radix.db --id admin-1 > admin.t
 radix-server provision-user --database radix.db --id alice --username alice < admin.token
 radix-server provision-device --database radix.db --id laptop-1 --user alice --vlan 20 < admin.token
 
+# List, inspect, set and clear per-NAS VLAN overrides for one device
+radix-server nas-policy-list --database radix.db --device laptop-1 < viewer.token
+radix-server nas-policy-get --database radix.db --nas branch-a --device laptop-1 < viewer.token
+radix-server nas-policy-set --database radix.db --nas branch-a --device laptop-1 \
+  --expected-version 0 --vlan 120 < admin.token
+radix-server nas-policy-clear --database radix.db --nas branch-a --device laptop-1 \
+  --expected-version 1 < admin.token
+
 # Search overlapping branch IPv4 space scoped to one exact NAS
 radix-server audit-search --database radix.db --address 192.168.10.0/24 --limit 20 --nas branch-a < admin.token
 

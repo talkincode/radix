@@ -276,6 +276,17 @@ Only an enabled `admin` can [change or roll back a VLAN](m4.md) over HTTPS. Veri
 
 In multi-branch deployments, pass an optional `"nas_id"` field to `/v1/audit/search` to scope overlapping address space to one NAS. Enabled `viewer` or `admin` operators can inspect per-NAS overrides with `/v1/policy/nas/get`, and an enabled `admin` can create, update or remove them with `/v1/policy/nas/set` and `/v1/policy/nas/clear`.
 
+The same overrides are available from the local CLI and the browser console. The CLI reads an operator token from redirected stdin:
+
+```sh
+radix-server nas-policy-list --database radix.db --device lab-a < viewer.token
+radix-server nas-policy-get --database radix.db --nas branch-a --device lab-a < viewer.token
+radix-server nas-policy-set --database radix.db --nas branch-a --device lab-a --expected-version 0 --vlan 120 < admin.token
+radix-server nas-policy-clear --database radix.db --nas branch-a --device lab-a --expected-version 1 < admin.token
+```
+
+Pass `--expected-version 0` to create an override. After a clear, creating it again continues from the highest recorded revision. In the browser console, open **Policies** for a device. The **Per-NAS VLAN overrides** panel lists each registered NAS with its override or the device policy it falls back to. Operators with the Change policies permission review and then apply a new override, an update or a clear. Each change is checked against the displayed revision and recorded in the audit log.
+
 ## Enable the browser console
 
 Configure a dedicated HTTPS listener for managed operator accounts. Use a server certificate valid for the exact hostname operators open in their browsers. The example uses the IPv6 loopback address. For IPv4 use `127.0.0.1:19444`. For dual stack list both listeners. On a separate management network, replace the example hostname and addresses with that network’s values.

@@ -276,6 +276,17 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。
 
+本地命令行和浏览器管理台也可以管理这些覆盖策略。命令行从重定向的标准输入读取操作员令牌：
+
+```sh
+radix-server nas-policy-list --database radix.db --device lab-a < viewer.token
+radix-server nas-policy-get --database radix.db --nas branch-a --device lab-a < viewer.token
+radix-server nas-policy-set --database radix.db --nas branch-a --device lab-a --expected-version 0 --vlan 120 < admin.token
+radix-server nas-policy-clear --database radix.db --nas branch-a --device lab-a --expected-version 1 < admin.token
+```
+
+创建覆盖策略时传入 `--expected-version 0`。清除后再次创建时，版本号会从已记录的最高版本继续递增。在浏览器管理台中打开某个设备的 **VLAN 策略（Policies）** 页面，**按 NAS 覆盖 VLAN** 面板会列出每个已注册的 NAS，以及它的覆盖策略或回退使用的设备策略。拥有“修改策略”权限的操作员可以先审核、再应用新的覆盖策略、更新或清除操作。每次变更都会核对页面显示的版本，并写入审计日志。
+
 ## 启用浏览器管理台
 
 为操作员账号配置独立的 HTTPS 监听器，服务端证书须覆盖操作员在浏览器中打开的主机名。示例使用 IPv6 回环地址。IPv4 使用 `127.0.0.1:19444`，双栈配置可同时列出两个监听地址。使用独立管理网络时，改为该网络的实际主机名与地址。
