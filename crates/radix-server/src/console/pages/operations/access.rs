@@ -218,7 +218,7 @@ pub(in crate::console::pages) fn access_records(
             "没有匹配的接入记录。可以扩大时间范围，或核对交换机名称。",
         ),
     );
-    let by_ip = super::ip_search_form("", context);
+    let by_ip = super::ip_search_form("", switches, context);
     let by_ip_label = words(locale, "Search by IP address", "按 IP 地址查询");
     let counts = format!(
         r#"<div class="rx-access-summary"><span>{}</span>{}</div>"#,

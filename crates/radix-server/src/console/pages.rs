@@ -320,6 +320,9 @@ pub(super) enum PageData {
     Diagnostics {
         address: String,
         results: Option<Vec<AuditEvent>>,
+        /// Registered switch and access-point identifiers suggested for the
+        /// optional exact NAS filter.
+        switches: Vec<String>,
     },
     AccessRecords {
         rows: Vec<ConsoleAccessEvent>,
@@ -524,9 +527,11 @@ pub(super) fn render(page: Page, data: PageData, context: &Context<'_>) -> Strin
         PageData::Enforcement { evidence, choices } => {
             changes::enforcement(&evidence, &choices, context)
         }
-        PageData::Diagnostics { address, results } => {
-            operations::diagnostics(&address, results.as_deref(), context)
-        }
+        PageData::Diagnostics {
+            address,
+            results,
+            switches,
+        } => operations::diagnostics(&address, results.as_deref(), &switches, context),
         PageData::AccessRecords {
             rows,
             selected,

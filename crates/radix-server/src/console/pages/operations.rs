@@ -41,17 +41,27 @@ const AUDIT_ACTIONS: &[(&str, &str)] = &[
     ("external_event_applied", "External identity event applied"),
 ];
 
-fn ip_search_form(address: &str, context: &Context<'_>) -> String {
+fn ip_search_form(address: &str, switches: &[String], context: &Context<'_>) -> String {
     let locale = context.preferences.locale;
     let limit = context.filters.limit.unwrap_or(20);
+    let nas = context.filters.nas.unwrap_or("");
+    let mut options = String::new();
+    for switch in switches {
+        let value = escape(switch);
+        let _ = write!(options, r#"<option value="{value}"></option>"#);
+    }
     format!(
         r#"<form class="rx-actions rx-access-ip-form" method="post" action="/console/diagnostics">
         {}<label class="rx-field"><span>{address_label}</span><input class="rx-input" type="text" name="address" value="{}" placeholder="2001:db8:10::/64" maxlength="128" spellcheck="false" required></label>
+        <label class="rx-field"><span>{nas_label}</span><input class="rx-input" type="text" name="nas" value="{}" list="trace-switches" placeholder="{nas_placeholder}" maxlength="64" spellcheck="false" autocomplete="off"><datalist id="trace-switches">{options}</datalist></label>
         <label class="rx-field"><span>{limit_label}</span><input class="rx-input" type="number" name="limit" min="1" max="100" value="{limit}" required></label>
         <button class="rx-button rx-primary" type="submit">{submit}</button></form>"#,
         context.csrf(),
         escape(address),
+        escape(nas),
         address_label = locale.text("IP address or CIDR"),
+        nas_label = locale.text("Switch or access point (optional)"),
+        nas_placeholder = locale.text("All switches and APs"),
         limit_label = locale.text("Results limit"),
         submit = locale.text("Search traces"),
     )
@@ -60,11 +70,13 @@ fn ip_search_form(address: &str, context: &Context<'_>) -> String {
 pub(super) fn diagnostics(
     address: &str,
     results: Option<&[AuditEvent]>,
+    switches: &[String],
     context: &Context<'_>,
 ) -> String {
     let locale = context.preferences.locale;
     let limit = context.filters.limit.unwrap_or(20);
-    let search = ip_search_form(address, context);
+    let nas = context.filters.nas;
+    let search = ip_search_form(address, switches, context);
     let search = panel(
         locale,
         "Trace search",
@@ -74,12 +86,22 @@ pub(super) fn diagnostics(
     let Some(results) = results else {
         return search;
     };
-    let found = match locale {
-        Locale::En => format!(
+    let found = match (locale, nas) {
+        (Locale::En, Some(nas)) => format!(
+            "{} matching grants returned for {}. An address can occur on multiple devices.",
+            results.len(),
+            nas
+        ),
+        (Locale::Zh, Some(nas)) => format!(
+            "在 {} 上找到 {} 条匹配的准入记录。同一地址可能出现在多台设备上。",
+            nas,
+            results.len()
+        ),
+        (Locale::En, None) => format!(
             "{} matching grants returned. An address can occur on multiple devices.",
             results.len()
         ),
-        Locale::Zh => format!(
+        (Locale::Zh, None) => format!(
             "找到 {} 条匹配的准入记录。同一地址可能出现在多台设备上。",
             results.len()
         ),
@@ -135,9 +157,10 @@ pub(super) fn diagnostics(
             return String::new();
         }
         format!(
-            r#"<form method="post" action="/console/diagnostics" data-console-submit-once>{}{}{limit}{controls}</form>"#,
+            r#"<form method="post" action="/console/diagnostics" data-console-submit-once>{}{}{nas_scope}{limit}{controls}</form>"#,
             context.csrf(),
             hidden("address", address),
+            nas_scope = nas.map_or_else(String::new, |nas| hidden("nas", nas)),
             limit = hidden("limit", &limit.to_string()),
         )
     });
