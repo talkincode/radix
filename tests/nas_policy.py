@@ -1,4 +1,4 @@
-"""A03, A08, A10 and M4. Manage per-NAS policy overrides and NAS-scoped audit over mTLS HTTPS and the local CLI."""
+"""A03, A08, A10 and M4. Manage, roll back and audit per-NAS policy overrides over mTLS HTTPS and the local CLI."""
 import argparse
 import ipaddress
 import json
@@ -17,6 +17,7 @@ import management
 NAS_GET = "/v1/policy/nas/get"
 NAS_SET = "/v1/policy/nas/set"
 NAS_CLEAR = "/v1/policy/nas/clear"
+NAS_ROLLBACK = "/v1/policy/nas/rollback"
 
 
 def snapshot(db):
@@ -152,6 +153,66 @@ secret_env = "RADIX_TEST_SECRET"
         grant_v3 = m1.authenticate(root, db, ip, "TLS1.3", expected_vlan=150)
         test.private.append(grant_v3)
 
+        # Roll back the active override (150 v3) to revision 1 (VLAN 120). The restored
+        # VLAN is recorded as fresh revision 4, so the revision 3 grant cannot replay.
+        rollback = dict(key, expected_version=3, restore_version=1)
+        for token in (test.unknown, m3.DISABLED, m3.VIEWER):
+            post(NAS_ROLLBACK, rollback, token=token, expected=403)
+        for bad in (
+            dict(key, expected_version=3),
+            dict(key, expected_version=3, restore_version=0),
+            dict(key, expected_version=3, restore_version=-1),
+            dict(key, expected_version=-1, restore_version=1),
+            dict(key, expected_version=3, restore_version=3),
+            dict(key, expected_version=3, restore_version=4),
+            dict(rollback, vlan=120),
+            dict(nas_id="bad nas", device=m3.DEVICE, expected_version=3, restore_version=1),
+        ):
+            post(NAS_ROLLBACK, bad, expected=400)
+        post(NAS_ROLLBACK, dict(key, expected_version=2, restore_version=1), expected=409)
+        post(NAS_ROLLBACK, dict(key, expected_version=0, restore_version=1), expected=409)
+        post(NAS_ROLLBACK, dict(nas_id="missing", device=m3.DEVICE, expected_version=0, restore_version=1),
+             expected=409)
+        post(NAS_ROLLBACK, dict(nas_id="branch-b", device=m3.DEVICE, expected_version=0, restore_version=1),
+             expected=409)
+        before_rollback = snapshot(db)
+        with db:
+            db.execute(
+                """CREATE TRIGGER fail_nas_rollback_audit BEFORE INSERT ON audit_logs
+                   WHEN NEW.action='nas_policy_rolled_back'
+                   BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+            )
+        try:
+            post(NAS_ROLLBACK, rollback, expected=503)
+            assert snapshot(db) == before_rollback
+        finally:
+            with db:
+                db.execute("DROP TRIGGER fail_nas_rollback_audit")
+        assert post(NAS_ROLLBACK, rollback) == {"vlan": 120, "policy_version": 4}
+        assert post(NAS_GET, key, token=m3.VIEWER) == {
+            "override": {"vlan": 120, "policy_version": 4}
+        }
+        assert db.execute(
+            "SELECT target_id, reason FROM audit_logs WHERE action='nas_policy_rolled_back'"
+        ).fetchall() == [(f"lab:{m3.DEVICE}", "version=4,restored_from=1,vlan=120")]
+        grant_v4 = m1.authenticate(root, db, ip, "TLS1.3", expected_vlan=120)
+        test.private.append(grant_v4)
+        post(NAS_ROLLBACK, rollback, expected=409)
+
+        # After a clear, expected_version 0 re-creates the override from a recorded
+        # revision, advancing monotonically past the cleared history (revision 5).
+        assert post(NAS_CLEAR, dict(key, expected_version=4)) == {"cleared": True}
+        grant_cleared = m1.authenticate(root, db, ip, "TLS1.3", expected_vlan=10)
+        test.private.append(grant_cleared)
+        post(NAS_ROLLBACK, dict(key, expected_version=4, restore_version=3), expected=409)
+        post(NAS_ROLLBACK, dict(key, expected_version=0, restore_version=9), expected=409)
+        assert post(NAS_ROLLBACK, dict(key, expected_version=0, restore_version=3)) == {
+            "vlan": 150,
+            "policy_version": 5,
+        }
+        grant_v5 = m1.authenticate(root, db, ip, "TLS1.3", expected_vlan=150)
+        test.private.append(grant_v5)
+
         # NAS-scoped HTTPS audit search separates overlapping branch IPv4/IPv6 space.
         cert_id = db.execute("SELECT id FROM certificates WHERE device_id=? LIMIT 1", (m3.DEVICE,)).fetchone()[0]
         v4_bytes = ipaddress.IPv4Address(m2.V4_HOST).packed
@@ -236,32 +297,35 @@ def cli_checks(binary, root):
                 "SELECT actor, target_id, reason FROM audit_logs WHERE action=? ORDER BY id", (action,)
             ).fetchall()
 
-    # The HTTPS exercise left VLAN 150 at version 3 on NAS "lab".
+    # The HTTPS exercise left VLAN 150 at version 5 on NAS "lab".
     key = ("--nas", "lab", "--device", device)
     for token in (m3.ADMIN, m3.VIEWER):
         assert run("nas-policy-get", *key, token=token) == {
-            "nas_id": "lab", "device": device, "override": {"vlan": 150, "policy_version": 3},
+            "nas_id": "lab", "device": device, "override": {"vlan": 150, "policy_version": 5},
         }
     listing = run("nas-policy-list", "--device", device, token=m3.VIEWER)
     assert listing["device"] == device and listing["truncated"] is False
     by_nas = {row["nas_id"]: row for row in listing["nas"]}
     assert set(by_nas) == {"lab", "branch-b"}, listing
-    assert by_nas["lab"]["override"] == {"vlan": 150, "policy_version": 3}
+    assert by_nas["lab"]["override"] == {"vlan": 150, "policy_version": 5}
     assert by_nas["branch-b"]["override"] is None
 
     # Tokens are required and must come from redirected stdin.
     for command, args in (
         ("nas-policy-list", ("--device", device)),
         ("nas-policy-get", key),
-        ("nas-policy-set", (*key, "--expected-version", "3", "--vlan", "160")),
-        ("nas-policy-clear", (*key, "--expected-version", "3")),
+        ("nas-policy-set", (*key, "--expected-version", "5", "--vlan", "160")),
+        ("nas-policy-clear", (*key, "--expected-version", "5")),
+        ("nas-policy-rollback", (*key, "--expected-version", "5", "--restore-version", "1")),
     ):
         cli(binary, command, "--database", db_path, *args, ok=False)
     for token in (m3.DISABLED, secrets.token_bytes(32)):
         run("nas-policy-get", *key, token=token, ok=False)
         run("nas-policy-list", "--device", device, token=token, ok=False)
-        run("nas-policy-set", *key, "--expected-version", "3", "--vlan", "160", token=token, ok=False)
-        run("nas-policy-clear", *key, "--expected-version", "3", token=token, ok=False)
+        run("nas-policy-set", *key, "--expected-version", "5", "--vlan", "160", token=token, ok=False)
+        run("nas-policy-clear", *key, "--expected-version", "5", token=token, ok=False)
+        run("nas-policy-rollback", *key, "--expected-version", "5", "--restore-version", "1",
+            token=token, ok=False)
 
     # Usage errors exit with status 2 without touching the store.
     before = overrides()
@@ -273,17 +337,29 @@ def cli_checks(binary, root):
         ("nas-policy-set", (*key, "--expected-version", "3", "--vlan", "160", "--vlan", "161")),
         ("nas-policy-clear", (*key, "--expected-version", "0")),
         ("nas-policy-clear", (*key, "--expected-version", "3", "--unknown", "x")),
+        ("nas-policy-rollback", (*key, "--expected-version", "5")),
+        ("nas-policy-rollback", (*key, "--expected-version", "5", "--restore-version", "0")),
+        ("nas-policy-rollback", (*key, "--expected-version", "-1", "--restore-version", "1")),
+        ("nas-policy-rollback", (*key, "--restore-version", "1")),
     ):
         run(command, *args, ok=False, code=2)
     assert overrides() == before
 
     # Viewers can read but cannot change overrides.
-    run("nas-policy-set", *key, "--expected-version", "3", "--vlan", "160", token=m3.VIEWER, ok=False)
-    run("nas-policy-clear", *key, "--expected-version", "3", token=m3.VIEWER, ok=False)
+    run("nas-policy-set", *key, "--expected-version", "5", "--vlan", "160", token=m3.VIEWER, ok=False)
+    run("nas-policy-clear", *key, "--expected-version", "5", token=m3.VIEWER, ok=False)
+    run("nas-policy-rollback", *key, "--expected-version", "5", "--restore-version", "1",
+        token=m3.VIEWER, ok=False)
     assert overrides() == before
 
     # Stale versions, unknown NASes and duplicate creates conflict without writing.
     run("nas-policy-set", *key, "--expected-version", "2", "--vlan", "160", ok=False)
+    # Rollback rejects the current revision, stale expected versions and unknown revisions.
+    run("nas-policy-rollback", *key, "--expected-version", "5", "--restore-version", "5", ok=False)
+    run("nas-policy-rollback", *key, "--expected-version", "4", "--restore-version", "1", ok=False)
+    run("nas-policy-rollback", *key, "--expected-version", "0", "--restore-version", "1", ok=False)
+    run("nas-policy-rollback", "--nas", "branch-b", "--device", device, "--expected-version", "0",
+        "--restore-version", "1", ok=False)
     run("nas-policy-set", *key, "--expected-version", "0", "--vlan", "160", ok=False)
     run("nas-policy-clear", *key, "--expected-version", "2", ok=False)
     run("nas-policy-set", "--nas", "missing", "--device", device, "--expected-version", "0",
@@ -294,14 +370,34 @@ def cli_checks(binary, root):
     assert overrides() == before
 
     # Update on "lab", create an independent override on "branch-b".
-    assert run("nas-policy-set", *key, "--expected-version", "3", "--vlan", "160") == {
-        "nas_id": "lab", "device": device, "vlan": 160, "policy_version": 4,
+    assert run("nas-policy-set", *key, "--expected-version", "5", "--vlan", "160") == {
+        "nas_id": "lab", "device": device, "vlan": 160, "policy_version": 6,
     }
     assert run("nas-policy-set", "--nas", "branch-b", "--device", device, "--expected-version", "0",
                "--vlan", "220") == {
         "nas_id": "branch-b", "device": device, "vlan": 220, "policy_version": 1,
     }
-    assert overrides() == [("branch-b", 220, 1), ("lab", 160, 4)]
+    assert overrides() == [("branch-b", 220, 1), ("lab", 160, 6)]
+
+    # Audit failure rolls back a CLI rollback; the retry restores revision 5 (VLAN 150)
+    # under fresh revision 7 without touching branch-b.
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            """CREATE TRIGGER fail_nas_rollback_audit BEFORE INSERT ON audit_logs
+               WHEN NEW.action='nas_policy_rolled_back'
+               BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+        )
+    try:
+        run("nas-policy-rollback", *key, "--expected-version", "6", "--restore-version", "5", ok=False)
+        assert overrides() == [("branch-b", 220, 1), ("lab", 160, 6)]
+    finally:
+        with sqlite3.connect(db_path) as db:
+            db.execute("DROP TRIGGER fail_nas_rollback_audit")
+    assert run("nas-policy-rollback", *key, "--expected-version", "6", "--restore-version", "5") == {
+        "nas_id": "lab", "device": device, "vlan": 150, "policy_version": 7, "restored_from": 5,
+    }
+    assert overrides() == [("branch-b", 220, 1), ("lab", 150, 7)]
+    assert audit("nas_policy_rolled_back")[-1][1:] == (f"lab:{device}", "version=7,restored_from=5,vlan=150")
 
     # Audit failure rolls back a CLI clear; the retry clears only that NAS.
     with sqlite3.connect(db_path) as db:
@@ -311,26 +407,32 @@ def cli_checks(binary, root):
                BEGIN SELECT RAISE(ABORT, 'injected'); END"""
         )
     try:
-        run("nas-policy-clear", *key, "--expected-version", "4", ok=False)
-        assert overrides() == [("branch-b", 220, 1), ("lab", 160, 4)]
+        run("nas-policy-clear", *key, "--expected-version", "7", ok=False)
+        assert overrides() == [("branch-b", 220, 1), ("lab", 150, 7)]
     finally:
         with sqlite3.connect(db_path) as db:
             db.execute("DROP TRIGGER fail_nas_clear_audit")
-    assert run("nas-policy-clear", *key, "--expected-version", "4") == {
+    assert run("nas-policy-clear", *key, "--expected-version", "7") == {
         "nas_id": "lab", "device": device, "cleared": True,
     }
-    run("nas-policy-clear", *key, "--expected-version", "4", ok=False)
+    run("nas-policy-clear", *key, "--expected-version", "7", ok=False)
     assert run("nas-policy-get", *key, token=m3.VIEWER)["override"] is None
-    assert overrides() == [("branch-b", 220, 1)]
+
+    # After the clear, rollback with expected version 0 restores revision 6 (VLAN 160).
+    run("nas-policy-rollback", *key, "--expected-version", "7", "--restore-version", "6", ok=False)
+    assert run("nas-policy-rollback", *key, "--expected-version", "0", "--restore-version", "6") == {
+        "nas_id": "lab", "device": device, "vlan": 160, "policy_version": 8, "restored_from": 6,
+    }
+    assert overrides() == [("branch-b", 220, 1), ("lab", 160, 8)]
 
     # Re-creating advances monotonically past the cleared history.
-    assert run("nas-policy-set", *key, "--expected-version", "0", "--vlan", "170")["policy_version"] == 5
-    assert overrides() == [("branch-b", 220, 1), ("lab", 170, 5)]
+    assert run("nas-policy-set", *key, "--expected-version", "8", "--vlan", "170")["policy_version"] == 9
+    assert overrides() == [("branch-b", 220, 1), ("lab", 170, 9)]
     assert any(target == f"lab:{device}" for _, target, _ in audit("nas_policy_set"))
     assert any(target == f"lab:{device}" for _, target, _ in audit("nas_policy_cleared"))
     # Read-only inspection: NAS substring filter and immutable override history states
-    # across set, update, clear and re-create (lab: 150 v3 superseded by 160 v4, cleared,
-    # then re-created as 170 v5).
+    # across set, update, rollback, clear and update (lab: 150 v5 superseded by 160 v6,
+    # rolled back to 150 v7, cleared, restored as 160 v8, then updated to 170 v9).
     def states(listing):
         return [(h["nas_id"], h["policy_version"], h["vlan"], h["state"]) for h in listing["history"]]
 
@@ -338,7 +440,7 @@ def cli_checks(binary, root):
     assert listing["nas_filter"] is None
     lab_history = [row for row in states(listing) if row[0] == "lab"]
     assert lab_history[:3] == [
-        ("lab", 5, 170, "active"), ("lab", 4, 160, "cleared"), ("lab", 3, 150, "superseded"),
+        ("lab", 9, 170, "active"), ("lab", 8, 160, "superseded"), ("lab", 7, 150, "cleared"),
     ], listing
     assert ("branch-b", 1, 220, "active") in states(listing), listing
     filtered = run("nas-policy-list", "--device", device, "--nas", "branch", token=m3.VIEWER)
@@ -367,7 +469,7 @@ def cli_checks(binary, root):
     with sqlite3.connect(db_path) as db:
         assert snapshot(db) == before
         db.execute("DELETE FROM nas_devices WHERE id LIKE 'site-%'")
-    print("NAS policy CLI list, get, set, clear, role and rollback checks passed")
+    print("NAS policy CLI list, get, set, clear, rollback, role and audit-failure checks passed")
 
 
 def main():
