@@ -102,8 +102,10 @@ pub fn mcp(args: &[OsString]) -> ExitCode {
     let search = |call| {
         let store = Store::open_readonly(Path::new(path)).ok()?;
         match call {
-            crate::operations::ToolCall::AuditSearch(filter, limit) => {
-                let events = store.viewer_audit_search(&token, filter, limit).ok()?;
+            crate::operations::ToolCall::AuditSearch(filter, limit, nas_id) => {
+                let events = store
+                    .viewer_audit_search_for_nas(&token, filter, nas_id.as_deref(), limit)
+                    .ok()?;
                 Some(crate::management::project(events, false))
             }
             crate::operations::ToolCall::NasPolicyInspect(device, nas, limit, history_offset) => {

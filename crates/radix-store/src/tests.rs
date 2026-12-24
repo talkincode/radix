@@ -1408,6 +1408,77 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
         Err(AuditError::Invalid)
     );
 
+    // Console readers page the same NAS-scoped history; administrators may read too.
+    let window = |offset| ConsolePage { limit: 1, offset };
+    let paged_all = store
+        .audit_search_page_for_nas_as(OperatorAuth::Token(&admin), filter, None, window(0))
+        .unwrap();
+    assert_eq!(paged_all.data.len(), 1);
+    assert!(paged_all.has_next);
+    let paged_b = store
+        .audit_search_page_for_nas_as(
+            OperatorAuth::Token(&viewer),
+            filter,
+            Some("branch-b"),
+            window(0),
+        )
+        .unwrap();
+    assert_eq!(paged_b.data.len(), 1);
+    assert_eq!(paged_b.data[0].nas_id, "branch-b");
+    assert!(!paged_b.has_next);
+    assert_eq!(
+        store.audit_search_page_for_nas_as(
+            OperatorAuth::Token(&viewer),
+            filter,
+            Some("branch-b"),
+            window(1)
+        ),
+        Ok(Paged {
+            data: Vec::new(),
+            has_next: false
+        })
+    );
+    assert_eq!(
+        store.audit_search_page_for_nas_as(
+            OperatorAuth::Token(&viewer),
+            filter,
+            Some(""),
+            window(0)
+        ),
+        Err(AuditError::Invalid)
+    );
+    assert_eq!(
+        store.audit_search_page_for_nas_as(
+            OperatorAuth::Token(&[0x33; 32]),
+            filter,
+            Some("branch-a"),
+            window(0)
+        ),
+        Err(AuditError::Forbidden)
+    );
+
+    // MCP viewers scope by NAS, while administrator and unknown tokens stay refused.
+    let mcp_a = store
+        .viewer_audit_search_for_nas(&viewer, filter, Some("branch-a"), 10)
+        .unwrap();
+    assert_eq!(mcp_a.len(), 1);
+    assert_eq!(mcp_a[0].nas_id, "branch-a");
+    assert_eq!(
+        store
+            .viewer_audit_search_for_nas(&viewer, filter, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        store.viewer_audit_search_for_nas(&admin, filter, Some("branch-a"), 10),
+        Err(AuditError::Forbidden)
+    );
+    assert_eq!(
+        store.viewer_audit_search_for_nas(&viewer, filter, Some("bad nas"), 10),
+        Err(AuditError::Invalid)
+    );
+
     // Clear per-NAS override: viewer denied, stale version rejected, audit failure rolls back,
     // valid clear restores global fallback, and re-creating advances monotonically past history.
     assert_eq!(

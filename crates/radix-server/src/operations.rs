@@ -34,7 +34,8 @@ struct Request {
 
 /// A read-only tool invocation accepted by the MCP adapter.
 pub(crate) enum ToolCall {
-    AuditSearch(AuditFilter, u16),
+    /// Address filter, result limit, and optional exact NAS ID.
+    AuditSearch(AuditFilter, u16, Option<String>),
     /// Device ID, optional literal NAS ID substring, result limit, and
     /// optional history offset.
     NasPolicyInspect(String, Option<String>, u16, u32),
@@ -58,6 +59,8 @@ struct Call {
 struct Query {
     address: String,
     limit: u16,
+    #[serde(default)]
+    nas_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,11 +108,18 @@ fn arguments(raw: &[u8], params: &Value) -> Option<ToolCall> {
     match params["name"].as_str()? {
         TOOL => {
             let call = serde_json::from_slice::<Invocation>(raw).ok()?.params;
-            let Query { address, limit } = call.arguments;
-            if call.name != TOOL || !(1..=100).contains(&limit) {
+            let Query {
+                address,
+                limit,
+                nas_id,
+            } = call.arguments;
+            if call.name != TOOL
+                || !(1..=100).contains(&limit)
+                || nas_id.as_deref().is_some_and(|nas| !valid_nas_filter(nas))
+            {
                 return None;
             }
-            Some(ToolCall::AuditSearch(address.parse().ok()?, limit))
+            Some(ToolCall::AuditSearch(address.parse().ok()?, limit, nas_id))
         }
         NAS_POLICY_TOOL => {
             let call = serde_json::from_slice::<NasPolicyInvocation>(raw)
@@ -202,10 +212,10 @@ fn dispatch(
             }
             json!({"tools":[{
                 "name":TOOL,
-                "description":"Search redacted authorization history for an IPv4 or IPv6 address or aligned CIDR. Results cannot establish ownership or live access.",
+                "description":"Search redacted authorization history for an IPv4 or IPv6 address or aligned CIDR. Optionally restrict results to one exact NAS ID with nas_id, which separates branches that reuse the same address space. Results cannot establish ownership or live access.",
                 "inputSchema":{
                     "type":"object", "additionalProperties":false, "required":["address","limit"],
-                    "properties":{"address":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}
+                    "properties":{"address":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"nas_id":{"type":"string","minLength":1,"maxLength":64}}
                 },
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },{
@@ -311,6 +321,10 @@ mod tests {
         for args in [
             r#"{"limit":1,"limit":2,"address":"::1"}"#,
             r#"{"address":"::1","limit":1,"role":"admin"}"#,
+            r#"{"address":"::1","limit":1,"nas_id":"lab","nas_id":"other"}"#,
+            r#"{"address":"::1","limit":1,"nas_id":""}"#,
+            r#"{"address":"::1","limit":1,"nas_id":"bad nas"}"#,
+            r#"{"address":"::1","limit":1,"nas":"lab"}"#,
             r#"["::1",1]"#,
         ] {
             let raw = format!(

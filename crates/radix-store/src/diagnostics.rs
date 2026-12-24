@@ -132,15 +132,7 @@ impl Store {
         nas_id: Option<&str>,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
-        if let Some(nas) = nas_id
-            && (nas.is_empty()
-                || nas.len() > 64
-                || !nas
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)))
-        {
-            return Err(AuditError::Invalid);
-        }
+        valid_nas_scope(nas_id)?;
         self.search_as(
             OperatorAuth::Token(token),
             filter,
@@ -158,6 +150,41 @@ impl Store {
         window: ConsolePage,
     ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
         self.search_as(auth, filter, None, window, true)
+    }
+
+    /// Page redacted acceptance history for console readers, optionally scoped
+    /// to one exact NAS ID. Administrators and viewers with diagnostics access
+    /// may search, matching [`Self::audit_search_page_as`].
+    pub fn audit_search_page_for_nas_as(
+        &self,
+        auth: OperatorAuth<'_>,
+        filter: AuditFilter,
+        nas_id: Option<&str>,
+        window: ConsolePage,
+    ) -> Result<Paged<Vec<AuditEvent>>, AuditError> {
+        valid_nas_scope(nas_id)?;
+        self.search_as(auth, filter, nas_id, window, true)
+    }
+
+    /// Optional read-only integrations (MCP) search, optionally scoped to one
+    /// exact NAS ID. Like [`Self::viewer_audit_search`], administrator
+    /// credentials are refused.
+    pub fn viewer_audit_search_for_nas(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        nas_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        valid_nas_scope(nas_id)?;
+        self.search_as(
+            OperatorAuth::Token(token),
+            filter,
+            nas_id,
+            ConsolePage::first(limit),
+            false,
+        )
+        .map(|page| page.data)
     }
 
     fn search_as(
@@ -183,6 +210,21 @@ impl Store {
         tx.commit()?;
         Ok(window.finish(events))
     }
+}
+
+/// Exact NAS IDs used to scope audit searches: 1 to 64 ASCII letters, digits,
+/// `_`, `-` or `.`.
+fn valid_nas_scope(nas_id: Option<&str>) -> Result<(), AuditError> {
+    if let Some(nas) = nas_id
+        && (nas.is_empty()
+            || nas.len() > 64
+            || !nas
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)))
+    {
+        return Err(AuditError::Invalid);
+    }
+    Ok(())
 }
 
 impl AuditFilter {

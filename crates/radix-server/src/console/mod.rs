@@ -1107,37 +1107,58 @@ impl Console {
                 if !Page::Diagnostics.allows(identity.access) {
                     return Err(Error::Forbidden);
                 }
-                if !form.only(&["csrf", "address", "limit", "page"]) {
+                if !form.only(&["csrf", "address", "nas", "limit", "page"]) {
                     return Err(Error::Invalid);
                 }
                 let address = form.get("address").ok_or(Error::Invalid)?.trim();
+                // An empty NAS field keeps the unscoped search used before the
+                // optional exact NAS filter existed.
+                let nas = form
+                    .get("nas")
+                    .map(str::trim)
+                    .filter(|nas| !nas.is_empty())
+                    .map(str::to_owned);
+                let nas_valid = nas.as_deref().is_none_or(valid_console_nas_id);
                 let query = Query {
                     limit: Some(limit(form.get("limit"))?),
                     page: form.get("page").map(page_number).transpose()?,
+                    nas: nas.clone(),
                     ..Query::default()
                 };
-                let (data, warning, pagination) = match address
-                    .parse()
-                    .ok()
-                    .filter(|_| address.len() <= 100)
-                {
+                let switches = {
+                    let reader = identity.clone();
+                    self.read(&resources, move |db| {
+                        db.console_access_switches(reader.auth())
+                            .map_err(Error::from)
+                    })
+                    .await?
+                };
+                let parsed = address.parse().ok().filter(|_| address.len() <= 100);
+                let (data, warning, pagination) = match parsed.filter(|_| nas_valid) {
                     Some(filter) => {
                         let reader = identity.clone();
                         let window = query.window();
+                        let scope = nas.clone();
                         let results = self
                             .read(&resources, move |db| {
-                                db.audit_search_page_as(reader.auth(), filter, window)
-                                    .map_err(|error| match error {
-                                        AuditError::Forbidden => Error::Forbidden,
-                                        AuditError::Invalid => Error::Invalid,
-                                        AuditError::Storage => Error::Storage,
-                                    })
+                                db.audit_search_page_for_nas_as(
+                                    reader.auth(),
+                                    filter,
+                                    scope.as_deref(),
+                                    window,
+                                )
+                                .map_err(|error| match error {
+                                    AuditError::Forbidden => Error::Forbidden,
+                                    AuditError::Invalid => Error::Invalid,
+                                    AuditError::Storage => Error::Storage,
+                                })
                             })
                             .await?;
                         (
                             PageData::Diagnostics {
                                 address: address.to_owned(),
                                 results: Some(results.data),
+                                switches,
                             },
                             None,
                             query.pagination(Page::Diagnostics, results.has_next, None),
@@ -1147,9 +1168,14 @@ impl Console {
                         PageData::Diagnostics {
                             address: address.chars().take(100).collect(),
                             results: None,
+                            switches,
                         },
                         Some(Notice {
-                            message: "Enter a valid IPv4 or IPv6 address or a network-aligned prefix.",
+                            message: if parsed.is_some() {
+                                "Enter a valid switch or access point identifier."
+                            } else {
+                                "Enter a valid IPv4 or IPv6 address or a network-aligned prefix."
+                            },
                             tone: Tone::Bad,
                         }),
                         None,
