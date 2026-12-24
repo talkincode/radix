@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing, contextmanager
 from copy import copy
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -531,6 +532,115 @@ def nas_policy_inspection(binary, root, ips):
     print("Read-only MCP per-NAS override inspection, history, filtering and roles passed", ips)
 
 
+def nas_scoped_audit(binary, root, ips):
+    """Read-only MCP audit_search scoped to one exact NAS ID across overlapping branch addresses."""
+    management.fixtures(root)
+    m1.build_peer(root)
+    test = management.Management(binary, root, ips)
+    with lab.server(test.driver, root, ips, fragment_size=300) as db:
+        m3.enroll(root, db)
+    path = test.path
+    ip = ips[0]
+    family = 6 if ip == lab.V6 else 4
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO nas_devices(id, enabled) VALUES ('branch-b', 1)")
+        cert_id = db.execute(
+            "SELECT id FROM certificates WHERE device_id=? LIMIT 1", (m3.DEVICE,)
+        ).fetchone()[0]
+        vlans = {}
+        for nas, vlan in (("lab", 120), ("branch-b", 220)):
+            trace = db.execute(
+                """INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,framed_count,
+                       tls_version,tls_group,mode,transport)
+                   VALUES (?,?,79,'accept',1,0,'TLS1.3','X25519','preferred','udp')""",
+                (nas, family),
+            ).lastrowid
+            grant = f"grant-mcp-{nas}"
+            db.execute(
+                """INSERT INTO grants(id,nas_id,cert_id,trace_id,policy_version,vlan_id,issued_at)
+                   VALUES (?,?,?,?,1,?,unixepoch())""",
+                (grant, nas, cert_id, str(trace), vlan),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,4,?,32,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv4Address(m2.V4_HOST).packed),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,6,?,128,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv6Address(m2.FIRST).packed),
+            )
+            vlans[nas] = vlan
+    before = stored(path)
+
+    def scoped(reader, address, nas_id=None, *, limit=10, denied=False):
+        args = dict(address=address, limit=limit)
+        if nas_id is not None:
+            args["nas_id"] = nas_id
+        result = reader.request("tools/call", dict(name="audit_search", arguments=args))
+        assert set(result) == {"content", "isError"} and result["isError"] is denied, result
+        item, = result["content"]
+        if denied:
+            assert "trace_id" not in json.dumps(result)
+            return item["text"]
+        rows = json.loads(item["text"])
+        assert all("nas_id" not in row for row in rows), rows
+        return rows
+
+    with session(test) as reader:
+        tool = reader.request("tools/list", {})["tools"][0]
+        assert tool["name"] == "audit_search"
+        assert tool["inputSchema"]["properties"]["nas_id"] == {
+            "type": "string", "minLength": 1, "maxLength": 64}
+        assert set(tool["inputSchema"]["required"]) == {"address", "limit"}
+        for address in (m2.V4_HOST, m2.FIRST):
+            both = scoped(reader, address)
+            assert sorted(row["vlan"] for row in both) == [120, 220], both
+            assert scoped(reader, address) == reader.search(address)
+            for nas in ("lab", "branch-b"):
+                rows = scoped(reader, address, nas)
+                assert [row["vlan"] for row in rows] == [vlans[nas]], (nas, rows)
+                assert [row["trace_id"] for row in rows] == [
+                    row["trace_id"] for row in both if row["vlan"] == vlans[nas]]
+            assert scoped(reader, address, "missing-nas") == []
+            # The limit applies after NAS scoping.
+            assert len(scoped(reader, address, "lab", limit=1)) == 1
+        # The local CLI with the same --nas scope agrees on trace IDs (the CLI also names the NAS).
+        for nas in ("lab", "branch-b"):
+            result = subprocess.run(
+                [binary, "audit-search", "--database", path, "--address", m2.V4_HOST,
+                 "--limit", "10", "--nas", nas],
+                input=m3.VIEWER.hex().encode() + b"\n", capture_output=True, timeout=5)
+            assert result.returncode == 0, result.stderr
+            https = json.loads(result.stdout)
+            assert [row["nas_id"] for row in https] == [nas]
+            assert [row["trace_id"] for row in https] == [
+                row["trace_id"] for row in scoped(reader, m2.V4_HOST, nas)]
+        for arguments in (
+            '{"address":"192.0.2.10","limit":10,"nas_id":""}',
+            '{"address":"192.0.2.10","limit":10,"nas_id":"bad nas"}',
+            '{"address":"192.0.2.10","limit":10,"nas_id":5}',
+            '{"address":"192.0.2.10","limit":10,"nas_id":"%s"}' % ("x" * 65),
+            '{"address":"192.0.2.10","limit":10,"nas_id":"lab","nas_id":"branch-b"}',
+            '{"address":"192.0.2.10","limit":10,"nas":"lab"}',
+            '{"address":"192.0.2.10","nas_id":"lab"}',
+        ):
+            reply = reader.raw_call(arguments, name="audit_search")
+            assert reply.get("error", {}).get("code") == -32602, (arguments, reply)
+
+    # Administrator and unknown credentials stay refused, with or without a NAS scope.
+    for token in (m3.ADMIN, secrets.token_bytes(32)):
+        with session(test, token) as other:
+            denial = scoped(other, m2.V4_HOST, denied=True)
+            assert scoped(other, m2.V4_HOST, "lab", denied=True) == denial
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE local_operators SET enabled=0 WHERE role='viewer'")
+    with session(test) as reader:
+        denial = scoped(reader, m2.V4_HOST, denied=True)
+        assert scoped(reader, m2.V4_HOST, "branch-b", denied=True) == denial
+    assert stored(path) == before
+    print("Read-only MCP NAS-scoped audit search, validation and roles passed", ips)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -544,4 +654,6 @@ if __name__ == "__main__":
             exercise(args.binary.resolve(), Path(directory), stack)
         with tempfile.TemporaryDirectory() as directory:
             nas_policy_inspection(args.binary.resolve(), Path(directory), stack)
+        with tempfile.TemporaryDirectory() as directory:
+            nas_scoped_audit(args.binary.resolve(), Path(directory), stack)
     print("NAS enforcement and endpoint access remain unknown")

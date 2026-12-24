@@ -105,6 +105,13 @@ radix-server nas-policy-rollback --database radix.db --nas branch-a --device lap
 
 # Search overlapping branch IPv4 space scoped to one exact NAS
 radix-server audit-search --database radix.db --address 192.168.10.0/24 --limit 20 --nas branch-a < admin.token
+```
+
+The same exact NAS scope works in the console Diagnostics page (**Search traces**, optional **Switch or access point (optional)** field) and in the read-only MCP `audit_search` tool (optional `nas_id` argument). MCP results still omit `nas_id`, so compare the returned trace IDs with the CLI or HTTPS results when you need to confirm which branch matched.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"audit_search","arguments":{"address":"192.168.10.0/24","limit":20,"nas_id":"branch-a"}}}
+```
 
 # Revoke a device durably across all issued certificates
 radix-server revoke-device --database radix.db --device laptop-1 --reason lost < admin.token

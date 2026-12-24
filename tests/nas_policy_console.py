@@ -1,5 +1,6 @@
 """M4 and A05. Manage per-NAS VLAN overrides from the browser console."""
 import argparse
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import tempfile
 import console
 import m1
 import m1_lab as lab
+import m2
 import m3
 import operator_console as oc
 
@@ -405,6 +407,101 @@ secret_env = "RADIX_TEST_SECRET"
         admin.request(f"{PAGE}&nas=lab&unknown=1", expect=400)
         # NAS history is immutable, so the referenced synthetic NAS rows stay registered.
         assert overrides(db) == [("branch-b", 220, 111), ("lab", 120, 7), ("site-119", 310, 1)]
+
+        # NAS-scoped trace search in the console separates branches that reuse
+        # the same IPv4 and IPv6 addresses. Synthetic acceptances on "lab" and
+        # "branch-b" share 192.0.2.10 and 2001:db8:10::1.
+        cert_id = db.execute(
+            "SELECT id FROM certificates WHERE device_id=? LIMIT 1", (m3.DEVICE,)
+        ).fetchone()[0]
+        family = 6 if ip == lab.V6 else 4
+        traces = {}
+        with db:
+            for nas, vlan in (("lab", 120), ("branch-b", 220)):
+                trace = db.execute(
+                    """INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,framed_count,
+                           tls_version,tls_group,mode,transport)
+                       VALUES (?,?,78,'accept',1,0,'TLS1.3','X25519','preferred','udp')""",
+                    (nas, family),
+                ).lastrowid
+                grant = f"grant-trace-{nas}"
+                db.execute(
+                    """INSERT INTO grants(id,nas_id,cert_id,trace_id,policy_version,vlan_id,issued_at)
+                       VALUES (?,?,?,?,1,?,unixepoch())""",
+                    (grant, nas, cert_id, str(trace), vlan),
+                )
+                db.execute(
+                    "INSERT INTO session_addresses VALUES (?,4,?,32,'acct',100,100,NULL)",
+                    (grant, ipaddress.IPv4Address(m2.V4_HOST).packed),
+                )
+                db.execute(
+                    "INSERT INTO session_addresses VALUES (?,6,?,128,'acct',100,100,NULL)",
+                    (grant, ipaddress.IPv6Address(m2.FIRST).packed),
+                )
+                traces[nas] = trace
+
+        def trace_rows(page):
+            body = page.split("Matching grants", 1)[-1]
+            return {nas: f">#{trace}</code>" in body for nas, trace in traces.items()}
+
+        def state():
+            return (
+                overrides(db),
+                db.execute("SELECT * FROM nas_policy_history ORDER BY rowid").fetchall(),
+                db.execute("SELECT * FROM audit_logs ORDER BY id").fetchall(),
+                db.execute("SELECT * FROM grants ORDER BY id").fetchall(),
+            )
+
+        before = state()
+        _, access = admin.request("/console/diagnostics")
+        assert 'name="nas"' in access and "Switch or access point (optional)" in access
+        assert '<option value="branch-b"></option>' in access
+        for client in (admin, viewer):
+            for address in (m2.V4_HOST, m2.FIRST):
+                _, both = client.post("/console/diagnostics", expect=200, address=address, limit=20)
+                found = trace_rows(both)
+                assert found["lab"] and found["branch-b"], (address, found)
+                assert "matching grants returned." in both
+                _, blank = client.post("/console/diagnostics", expect=200, address=address, nas="", limit=20)
+                assert trace_rows(blank) == found
+                for nas in ("lab", "branch-b"):
+                    _, scoped = client.post("/console/diagnostics", expect=200, address=address, nas=nas, limit=20)
+                    assert trace_rows(scoped) == {n: n == nas for n in traces}, (nas, trace_rows(scoped))
+                    assert f"matching grants returned for {nas}." in scoped
+                    assert f'name="nas" value="{nas}"' in scoped
+                _, none = client.post("/console/diagnostics", expect=200, address=address, nas="site-119", limit=20)
+                assert trace_rows(none) == {"lab": False, "branch-b": False}
+                assert "0 matching grants returned for site-119." in none
+            for bad in ("bad nas", "lab/1", "x" * 65, "lab;"):
+                _, invalid = client.post("/console/diagnostics", address=m2.V4_HOST, nas=bad, limit=20,
+                                         expect=400)
+                assert "Enter a valid switch or access point identifier." in invalid
+                assert "Matching grants" not in invalid
+        # Paging keeps the NAS scope in the hidden fields of the pager form.
+        _, first_page = admin.post("/console/diagnostics", expect=200, address=m2.V4_HOST, limit=1)
+        assert 'data-page-direction="next"' in first_page
+        _, scoped_page = admin.post("/console/diagnostics", expect=200, address=m2.V4_HOST, nas="branch-b", limit=1)
+        assert 'data-page-direction="next"' not in scoped_page
+        _, second = admin.post("/console/diagnostics", expect=200, address=m2.V4_HOST, limit=1, page=2)
+        assert sum(trace_rows(first_page).values()) == 1 and sum(trace_rows(second).values()) == 1
+        assert trace_rows(first_page) != trace_rows(second)
+        _, scoped_second = admin.post("/console/diagnostics", expect=200, address=m2.V4_HOST,
+                                      nas="branch-b", limit=1, page=2)
+        assert not any(trace_rows(scoped_second).values())
+        assert 'name="nas" value="branch-b"' in scoped_second
+        # Chinese labels and summaries.
+        admin.request("/console/preferences?locale=zh-CN&theme=system&next=%2Fconsole%2Fpolicies", expect=303)
+        _, zh = admin.post("/console/diagnostics", expect=200, address=m2.V4_HOST, nas="lab", limit=20)
+        assert "交换机或接入点（可选）" in zh and "在 lab 上找到" in zh
+        _, zh_bad = admin.post("/console/diagnostics", address=m2.V4_HOST, nas="bad nas", limit=20, expect=400)
+        assert "请输入有效的交换机或接入点标识。" in zh_bad
+        admin.request("/console/preferences?locale=en&theme=system&next=%2Fconsole%2Fpolicies", expect=303)
+        # The NAS filter never bypasses CSRF or Origin checks.
+        admin.request("/console/diagnostics", form=dict(address=m2.V4_HOST, nas="lab", limit=20, csrf="0" * 64),
+                      expect=403)
+        admin.request("/console/diagnostics", form=dict(address=m2.V4_HOST, nas="lab", limit=20, csrf=admin.csrf),
+                      origin="https://other.test", expect=403)
+        assert state() == before
 
         # A disabled viewer loses access to the page and the review route.
         viewer_id, revision, *_ = oc.account(db, oc.VIEWER)
