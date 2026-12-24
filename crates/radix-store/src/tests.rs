@@ -1320,7 +1320,9 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
         store.set_nas_policy_as(OperatorAuth::Token(&admin), "branch-a", "d1", 1, 140),
         Err(PolicyError::Storage)
     );
-    store.0.execute_batch("DROP TRIGGER abort_nas_policy_audit")?;
+    store
+        .0
+        .execute_batch("DROP TRIGGER abort_nas_policy_audit")?;
     assert_eq!(
         store.nas_policy_for_device_as(OperatorAuth::Token(&viewer), "branch-a", "d1"),
         Ok(Some(PolicySnapshot {
@@ -1346,8 +1348,16 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
         tls_group: Some("X25519MLKEM768"),
         mode: "preferred",
     };
-    assert!(store.admit_checked_over(&trace_a, &id, "grant-a", snap_a, Transport::Udp)?.is_ok());
-    assert!(store.admit_checked_over(&trace_b, &id, "grant-b", snap_hq, Transport::Udp)?.is_ok());
+    assert!(
+        store
+            .admit_checked_over(&trace_a, &id, "grant-a", snap_a, Transport::Udp)?
+            .is_ok()
+    );
+    assert!(
+        store
+            .admit_checked_over(&trace_b, &id, "grant-b", snap_hq, Transport::Udp)?
+            .is_ok()
+    );
     assert!(store.grant_valid("branch-a", "grant-a")?);
     assert!(store.grant_valid("branch-b", "grant-b")?);
 
@@ -1377,7 +1387,9 @@ fn v17_nas_policy_overrides_and_scoped_audit_search() -> rusqlite::Result<()> {
          INSERT INTO session_addresses VALUES ('grant-b',4,x'c0a80a05',32,'acct',100,100,NULL);",
     )?;
     let filter: AuditFilter = "192.168.10.0/24".parse().unwrap();
-    let both = store.audit_search_for_nas(&viewer, filter, None, 10).unwrap();
+    let both = store
+        .audit_search_for_nas(&viewer, filter, None, 10)
+        .unwrap();
     assert_eq!(both.len(), 2);
     let only_a = store
         .audit_search_for_nas(&viewer, filter, Some("branch-a"), 10)

@@ -573,10 +573,7 @@ impl Store {
                     if existing_status == "disabled" && user.active {
                         outcome.revoked_protected += 1;
                     } else if existing_status == "active" && !user.active {
-                        tx.execute(
-                            "UPDATE users SET status='disabled' WHERE id=?1",
-                            [&user.id],
-                        )?;
+                        tx.execute("UPDATE users SET status='disabled' WHERE id=?1", [&user.id])?;
                         outcome.users_upserted += 1;
                     }
                 }
@@ -1067,17 +1064,19 @@ mod tests {
             .query_row("SELECT unixepoch()", [], |r| r.get(0))
             .unwrap();
         hub.0
-            .execute_batch(&format!(
-                "INSERT INTO certificates VALUES ('c1','ca',X'01','alice','dev-a',{}, {});
+            .execute_batch(
+                &format!(
+                    "INSERT INTO certificates VALUES ('c1','ca',X'01','alice','dev-a',{}, {});
                  INSERT INTO certificate_fingerprints VALUES ('c1', X'{:02x}');",
-                now - 600,
-                now + 3600,
-                0xabu8
+                    now - 600,
+                    now + 3600,
+                    0xabu8
+                )
+                .replace(
+                    &format!("X'{:02x}'", 0xabu8),
+                    &format!("X'{}'", "ab".repeat(32)),
+                ),
             )
-            .replace(
-                &format!("X'{:02x}'", 0xabu8),
-                &format!("X'{}'", "ab".repeat(32)),
-            ))
             .unwrap();
 
         // Viewer can export (Audit) but cannot import (requires RevokeDevice + ChangePolicy).
@@ -1134,7 +1133,9 @@ mod tests {
         assert!(protected.revoked_protected >= 1);
         let alice_status: String = branch
             .0
-            .query_row("SELECT status FROM users WHERE id='alice'", [], |r| r.get(0))
+            .query_row("SELECT status FROM users WHERE id='alice'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(alice_status, "disabled");
 
@@ -1163,9 +1164,11 @@ mod tests {
         );
         let bob_exists: bool = branch
             .0
-            .query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id='bob')", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id='bob')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(!bob_exists);
 
