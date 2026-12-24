@@ -107,6 +107,21 @@ fn target_vlan(
     }
 }
 
+/// One registered NAS and the active per-NAS VLAN override for a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasPolicyEntry {
+    pub nas_id: String,
+    pub nas_enabled: bool,
+    pub override_policy: Option<PolicySnapshot>,
+}
+
+/// Registered NAS devices with their per-NAS overrides for one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasPolicyList {
+    pub entries: Vec<NasPolicyEntry>,
+    pub truncated: bool,
+}
+
 impl Store {
     /// Read the configured policy by exact device ID in the same snapshot as
     /// the operator check. Neither a grant nor an address observation is needed.
@@ -213,6 +228,53 @@ impl Store {
             .optional()?;
         tx.commit()?;
         Ok(policy)
+    }
+
+    /// List every registered NAS with the active per-NAS VLAN override, if any,
+    /// for one device. Any enabled operator may read this view. The list is
+    /// bounded and reports whether more registered NAS devices exist.
+    pub fn list_nas_policies_for_device_as(
+        &self,
+        auth: crate::OperatorAuth<'_>,
+        device: &str,
+        limit: u16,
+    ) -> Result<crate::NasPolicyList, PolicyError> {
+        let tx = self.0.unchecked_transaction()?;
+        if crate::operators::resolve_operator(&tx, auth)?.is_none() {
+            return Err(PolicyError::Forbidden);
+        }
+        if device.is_empty() || device.chars().any(char::is_control) || !(1..=100).contains(&limit)
+        {
+            return Err(PolicyError::Invalid);
+        }
+        let mut statement = tx.prepare(
+            "SELECT n.id, n.enabled, p.vlan_id, p.policy_version
+             FROM nas_devices n
+             LEFT JOIN nas_device_policies p ON p.nas_id=n.id AND p.device_id=?1
+             ORDER BY n.id LIMIT ?2",
+        )?;
+        let mut rows = statement
+            .query_map(params![device, i64::from(limit) + 1], |row| {
+                let vlan: Option<u16> = row.get(2)?;
+                let version: Option<i64> = row.get(3)?;
+                Ok(crate::NasPolicyEntry {
+                    nas_id: row.get(0)?,
+                    nas_enabled: row.get(1)?,
+                    override_policy: match (vlan, version) {
+                        (Some(vlan), Some(version)) => Some(PolicySnapshot { vlan, version }),
+                        _ => None,
+                    },
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        let truncated = rows.len() > usize::from(limit);
+        rows.truncate(usize::from(limit));
+        tx.commit()?;
+        Ok(crate::NasPolicyList {
+            entries: rows,
+            truncated,
+        })
     }
 
     /// Create or update an audited per-NAS VLAN override using a local token.
