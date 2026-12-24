@@ -529,21 +529,67 @@ fn nas_policy_panel(
             ))
         ));
     }
+    let history_headers: &[&str] = if can_change {
+        &[
+            "Switch or access point",
+            "Revision",
+            "VLAN",
+            "State",
+            "Action",
+        ]
+    } else {
+        &["Switch or access point", "Revision", "VLAN", "State"]
+    };
     let history = table(
         locale,
-        &["Switch or access point", "Revision", "VLAN", "State"],
+        history_headers,
         nas_history.iter().map(|entry| {
             let (label, tone) = match entry.state {
                 radix_store::NasPolicyHistoryState::Active => ("Active", Tone::Info),
                 radix_store::NasPolicyHistoryState::Superseded => ("Superseded", Tone::Neutral),
                 radix_store::NasPolicyHistoryState::Cleared => ("Cleared", Tone::Warn),
             };
-            vec![
+            let mut cells = vec![
                 format!("<code>{}</code>", escape(&entry.nas_id)),
                 entry.version.to_string(),
                 entry.vlan.to_string(),
                 locale.badge(label, tone),
-            ]
+            ];
+            if can_change {
+                // The revision in effect cannot be restored to itself. The expected
+                // revision pins the override state shown on this page, so a change
+                // made after the page was loaded conflicts at review time.
+                let restorable = entry.active_version != Some(entry.version);
+                cells.push(if restorable {
+                    format!(
+                        r#"<form method="post" action="/console/policies/nas/review">{}{}{}{}{}{}
+                        <button class="rx-button rx-quiet" type="submit" aria-label="{}">{}</button></form>"#,
+                        context.review_fields(Page::Policies),
+                        hidden("device", device),
+                        hidden("nas", &entry.nas_id),
+                        hidden(
+                            "expected_version",
+                            &entry.active_version.unwrap_or(0).to_string()
+                        ),
+                        hidden("restore_version", &entry.version.to_string()),
+                        hidden("operation", "rollback"),
+                        escape(&match locale {
+                            Locale::En => format!(
+                                "Review restoring revision {} of the NAS override for {}",
+                                entry.version, entry.nas_id
+                            ),
+                            Locale::Zh => format!(
+                                "审核将 {} 的 NAS 覆盖策略恢复到版本 {}",
+                                entry.nas_id, entry.version
+                            ),
+                        }),
+                        escape(locale.text("Review restore")),
+                    )
+                } else {
+                    String::from("—")
+                });
+            }
+            cells
         }),
         "No per-NAS override revisions are recorded.",
     );
@@ -551,7 +597,11 @@ fn nas_policy_panel(
         "<h3 class=\"rx-subheading\">{}</h3><p class=\"rx-muted\">{}</p>{history}",
         escape(locale.text("Per-NAS override history")),
         escape(locale.text(
-            "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded."
+            if can_change {
+                "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded. Restoring an earlier revision records its VLAN under a new revision."
+            } else {
+                "The 100 most recent recorded override revisions, newest first. Cleared revisions stay recorded."
+            },
         )),
     ));
     if !can_change {
@@ -1007,6 +1057,7 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
             change,
         } => {
             let clear = matches!(change, NasPolicyChange::Clear);
+            let rollback = matches!(change, NasPolicyChange::Rollback(_));
             let mut details = vec![
                 ("Switch or access point", code(nas_id.as_str())),
                 ("Registration", current::enabled(nas_enabled, locale)),
@@ -1030,11 +1081,16 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                         escape(locale.text("None; the device policy applies")),
                     ));
                 }
+                NasPolicyChange::Rollback(restore_version) => {
+                    details.push(("Restore revision", restore_version.to_string()));
+                }
             }
             (
                 Page::Policies,
                 if clear {
                     "Review clearing a per-NAS VLAN override"
+                } else if rollback {
+                    "Review restoring an earlier per-NAS VLAN override"
                 } else {
                     "Review per-NAS VLAN override"
                 },
@@ -1042,6 +1098,8 @@ pub(super) fn review(review: Review, confirmation: &str, context: &Context<'_>) 
                 "The override and its revision are checked again at commit. A successful change applies on the next full authentication through this NAS only.",
                 if clear {
                     "Clear override"
+                } else if rollback {
+                    "Restore override revision"
                 } else {
                     "Apply override"
                 },

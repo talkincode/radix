@@ -269,6 +269,8 @@ type Result<T> = std::result::Result<T, Error>;
 enum NasPolicyChange {
     Set(u16),
     Clear,
+    /// Restore the VLAN recorded by an earlier revision of the same NAS override.
+    Rollback(i64),
 }
 
 enum Action {
@@ -498,6 +500,15 @@ impl Job {
                     }
                     NasPolicyChange::Clear => {
                         db.clear_nas_policy_as(identity.auth(), nas_id, device, *expected_version)?;
+                    }
+                    NasPolicyChange::Rollback(restore_version) => {
+                        db.rollback_nas_policy_as(
+                            identity.auth(),
+                            nas_id,
+                            device,
+                            *expected_version,
+                            *restore_version,
+                        )?;
                     }
                 }
                 Ok(Applied::NasPolicy(device.clone(), *change))
@@ -1326,6 +1337,9 @@ impl Console {
                             }
                             NasPolicyChange::Clear => {
                                 "Per-NAS VLAN override cleared. That NAS falls back to the device policy on the next full authentication."
+                            }
+                            NasPolicyChange::Rollback(_) => {
+                                "Earlier per-NAS VLAN restored as a new revision. It applies on the next full authentication through that NAS."
                             }
                         };
                         Ok(self.redirect_after_change(&proof, page, device, message, back))
@@ -2258,6 +2272,7 @@ fn review_nas_policy(
         "expected_version",
         "vlan",
         "operation",
+        "restore_version",
         "back",
     ]) {
         return Err(Error::Invalid);
@@ -2285,8 +2300,17 @@ fn review_nas_policy(
                 .ok_or(Error::Invalid)?,
         ),
         (Some("clear"), None) if expected_version > 0 => NasPolicyChange::Clear,
+        (Some("rollback"), None) => NasPolicyChange::Rollback(
+            form.get("restore_version")
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|version| *version > 0)
+                .ok_or(Error::Invalid)?,
+        ),
         _ => return Err(Error::Invalid),
     };
+    if form.get("restore_version").is_some() && !matches!(change, NasPolicyChange::Rollback(_)) {
+        return Err(Error::Invalid);
+    }
     let record = db
         .console_devices(auth, None, Some(&device), 1)?
         .pop()
@@ -2310,6 +2334,22 @@ fn review_nas_policy(
         (NasPolicyChange::Clear, None) => return Err(Error::Conflict),
         (NasPolicyChange::Clear, Some(active)) if active.version != expected_version => {
             return Err(Error::Conflict);
+        }
+        (NasPolicyChange::Rollback(restore_version), current) => {
+            match current {
+                Some(active)
+                    if active.version != expected_version || restore_version >= active.version =>
+                {
+                    return Err(Error::Conflict);
+                }
+                None if expected_version != 0 => return Err(Error::Conflict),
+                _ => {}
+            }
+            let recorded =
+                db.nas_policy_revision_recorded_as(auth, &nas_id, &device, restore_version)?;
+            if !recorded {
+                return Err(Error::Conflict);
+            }
         }
         _ => {}
     }
