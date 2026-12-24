@@ -1,4 +1,4 @@
-"""A03, A08, A10 and M4. Manage, roll back and audit per-NAS policy overrides over mTLS HTTPS and the local CLI."""
+"""A03, A08, A10 and M4. Manage, roll back, list and audit per-NAS policy overrides over mTLS HTTPS and the local CLI."""
 import argparse
 import ipaddress
 import json
@@ -18,6 +18,7 @@ NAS_GET = "/v1/policy/nas/get"
 NAS_SET = "/v1/policy/nas/set"
 NAS_CLEAR = "/v1/policy/nas/clear"
 NAS_ROLLBACK = "/v1/policy/nas/rollback"
+NAS_LIST = "/v1/policy/nas/list"
 
 
 def snapshot(db):
@@ -259,6 +260,77 @@ secret_env = "RADIX_TEST_SECRET"
             token=m3.VIEWER,
             expected=400,
         )
+
+        # Remote read-only listing of per-NAS overrides and their revision history.
+        # The HTTPS exercise left VLAN 150 at version 5 on NAS "lab".
+        def states(listing):
+            return [(h["nas_id"], h["policy_version"], h["vlan"], h["state"])
+                    for h in listing["history"]]
+
+        for token in (m3.ADMIN, m3.VIEWER):
+            listing = post(NAS_LIST, dict(device=m3.DEVICE), token=token)
+            assert listing["nas_filter"] is None, listing
+            assert listing["truncated"] is False
+            by_nas = {row["nas_id"]: row for row in listing["nas"]}
+            assert set(by_nas) == {"lab", "branch-b"}, listing
+            assert by_nas["lab"]["override"] == {"vlan": 150, "policy_version": 5}, listing
+            assert by_nas["branch-b"]["override"] is None, listing
+            assert set(by_nas["lab"]) == {"nas_id", "nas_enabled", "override"}
+            lab_history = [row for row in states(listing) if row[0] == "lab"]
+            assert lab_history == [
+                ("lab", 5, 150, "active"), ("lab", 4, 120, "cleared"),
+                ("lab", 3, 150, "superseded"), ("lab", 2, 125, "cleared"),
+                ("lab", 1, 120, "superseded"),
+            ], listing
+            assert set(listing) == {"nas_filter", "nas", "truncated", "history"}
+        for token in (test.unknown, m3.DISABLED):
+            post(NAS_LIST, dict(device=m3.DEVICE), token=token, expected=403)
+        for bad in (
+            {},
+            [],
+            dict(device=""),
+            dict(device=m3.DEVICE, nas="bad nas"),
+            dict(device=m3.DEVICE, nas=""),
+            dict(device=m3.DEVICE, limit=0),
+            dict(device=m3.DEVICE, limit=101),
+            dict(device=m3.DEVICE, limit="5"),
+            dict(device=m3.DEVICE, nas_id="lab"),
+            dict(device=m3.DEVICE, extra=1),
+        ):
+            post(NAS_LIST, bad, token=m3.VIEWER, expected=400)
+
+        # The NAS filter is a literal substring and never writes.
+        filtered = post(NAS_LIST, dict(device=m3.DEVICE, nas="la"), token=m3.VIEWER)
+        assert filtered["nas_filter"] == "la"
+        assert [row["nas_id"] for row in filtered["nas"]] == ["lab"]
+        assert {row[0] for row in states(filtered)} == {"lab"} and len(states(filtered)) == 5, filtered
+        branch = post(NAS_LIST, dict(device=m3.DEVICE, nas="branch"), token=m3.VIEWER)
+        assert branch["nas"] == [{"nas_id": "branch-b", "nas_enabled": True, "override": None}]
+        assert branch["history"] == [], branch
+        bounded = post(NAS_LIST, dict(device=m3.DEVICE, limit=2), token=m3.VIEWER)
+        assert len(bounded["nas"]) == 2 and len(bounded["history"]) == 2, bounded
+        assert bounded["truncated"] is False
+        none = post(NAS_LIST, dict(device=m3.DEVICE, nas="nope"), token=m3.VIEWER)
+        assert none["nas"] == [] and none["history"] == [] and none["truncated"] is False
+
+        # More than 100 registered NAS devices: the unfiltered list is truncated, and a
+        # filter reaches a NAS beyond the first 100.
+        with db:
+            db.executemany("INSERT INTO nas_devices(id, enabled) VALUES (?, 1)",
+                           [(f"site-{i:03d}",) for i in range(120)])
+        listing = post(NAS_LIST, dict(device=m3.DEVICE), token=m3.VIEWER)
+        assert listing["truncated"] is True and len(listing["nas"]) == 100
+        assert "site-119" not in {row["nas_id"] for row in listing["nas"]}
+        reached = post(NAS_LIST, dict(device=m3.DEVICE, nas="site-119"), token=m3.VIEWER)
+        assert [row["nas_id"] for row in reached["nas"]] == ["site-119"]
+        assert reached["truncated"] is False
+
+        # Listing never writes.
+        before_list = snapshot(db)
+        post(NAS_LIST, dict(device=m3.DEVICE, nas="site"), token=m3.ADMIN)
+        assert snapshot(db) == before_list
+        with db:
+            db.execute("DELETE FROM nas_devices WHERE id LIKE 'site-%'")
     print("NAS policy override and NAS-scoped HTTPS audit checks passed", ips)
 
 

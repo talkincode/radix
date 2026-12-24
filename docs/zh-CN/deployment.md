@@ -276,6 +276,8 @@ printf 'Authorization: Bearer %s\n' "$(cat data/operator.token)" | \
 
 在多分支部署中，可在 `/v1/audit/search` 请求体中加入可选的 `"nas_id"` 字段，将重叠网段按单个 NAS 精确过滤。已启用的 `viewer` 或 `admin` 可通过 `/v1/policy/nas/get` 查询按 NAS 覆盖的 VLAN 策略，已启用的 `admin` 可通过 `/v1/policy/nas/set` 和 `/v1/policy/nas/clear` 创建、更新或清除覆盖策略。已启用的 `admin` 还可通过 `/v1/policy/nas/rollback`（参数为 `nas_id`、`device`、`expected_version`、`restore_version`）恢复同一 NAS 覆盖策略中较早记录的版本所用的 VLAN。覆盖策略生效期间，`expected_version` 必须是当前版本，`restore_version` 必须是更早的版本。清除之后，传入 `expected_version` 0 即可从任意已记录的版本重新创建覆盖策略。恢复的 VLAN 总是以新的版本号保存，因此在被恢复版本或其后任何版本下签发的授权都不会重新生效。响应返回恢复后的 `vlan` 和新的 `policy_version`。恢复当前版本或更晚的版本返回 400；`expected_version` 过期、版本未记录，或该版本只在其他 NAS 下记录过，返回 409。每次回滚都会写入一条 `nas_policy_rolled_back` 审计记录，审计写入失败时整个变更回滚。
 
+已启用的 `viewer` 或 `admin` 还可以通过只读路由 `/v1/policy/nas/list` 列出已注册的 NAS 及某个设备在各 NAS 上生效的覆盖策略，并同时查看最近的覆盖策略版本记录。请求体为 `{"device":"lab-a"}`，可选字段 `"nas"` 是区分大小写的 NAS ID 字面子串，可选字段 `"limit"` 取值 1 到 100（默认 100），同时限制 NAS 列表和历史记录的条数。响应字段与本地 `nas-policy-list` 的输出相同，但不包含设备 ID，因为管理接口的响应从不回显设备 ID：`nas_filter`、`nas`（每项包含 `nas_id`、`nas_enabled` 和 `override`）、`truncated`，以及 `history`（最新在前，每项包含 `nas_id`、`policy_version`、`vlan`，以及取值为 `active`、`superseded` 或 `cleared` 的 `state`）。缺少设备、`nas` 为空或格式错误、`limit` 超出 1–100、传入 `nas_id` 或任何未知字段时返回 400；未知或已禁用的令牌返回 403。该路由从不写入数据；NAS 超过 100 台时，可以用更精确的 `nas` 过滤条件找到每一台 NAS。
+
 本地命令行和浏览器管理台也可以管理这些覆盖策略。命令行从重定向的标准输入读取操作员令牌：
 
 ```sh

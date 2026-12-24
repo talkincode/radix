@@ -51,6 +51,7 @@ pub(crate) enum Route {
     Set,
     Rollback,
     GetNasPolicy,
+    ListNasPolicies,
     SetNasPolicy,
     ClearNasPolicy,
     RollbackNasPolicy,
@@ -65,6 +66,7 @@ impl Route {
                 | Self::Set
                 | Self::Rollback
                 | Self::GetNasPolicy
+                | Self::ListNasPolicies
                 | Self::SetNasPolicy
                 | Self::ClearNasPolicy
                 | Self::RollbackNasPolicy
@@ -152,6 +154,7 @@ fn headers(raw: &[u8], management: bool) -> Option<(Route, Zeroizing<[u8; 32]>, 
         "/v1/policy/set" => Route::Set,
         "/v1/policy/rollback" => Route::Rollback,
         "/v1/policy/nas/get" => Route::GetNasPolicy,
+        "/v1/policy/nas/list" => Route::ListNasPolicies,
         "/v1/policy/nas/set" => Route::SetNasPolicy,
         "/v1/policy/nas/clear" => Route::ClearNasPolicy,
         "/v1/policy/nas/rollback" => Route::RollbackNasPolicy,
@@ -432,7 +435,7 @@ impl Transport {
     ) -> Response {
         if matches!(
             request.route,
-            Route::Audit | Route::GetPolicy | Route::GetNasPolicy
+            Route::Audit | Route::GetPolicy | Route::GetNasPolicy | Route::ListNasPolicies
         ) {
             let Endpoint::Management {
                 database, readers, ..
@@ -458,6 +461,9 @@ impl Transport {
                     }
                     Route::GetNasPolicy => {
                         management::get_nas_policy(&path, &request.token, &request.body)
+                    }
+                    Route::ListNasPolicies => {
+                        management::list_nas_policies(&path, &request.token, &request.body)
                     }
                     _ => management::audit(&path, &request.token, &request.body),
                 }
@@ -557,6 +563,7 @@ impl Transport {
                         | Route::Set
                         | Route::Rollback
                         | Route::GetNasPolicy
+                        | Route::ListNasPolicies
                         | Route::SetNasPolicy
                         | Route::ClearNasPolicy
                         | Route::RollbackNasPolicy,
