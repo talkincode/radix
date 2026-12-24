@@ -24,6 +24,14 @@ impl From<rusqlite::Error> for PolicyError {
     }
 }
 
+fn valid_nas_id(nas_id: &str) -> bool {
+    !nas_id.is_empty()
+        && nas_id.len() <= 64
+        && nas_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
 fn remember(tx: &Transaction<'_>, device: &str, policy: PolicySnapshot) -> Result<(), PolicyError> {
     let inserted = tx.execute(
         "INSERT INTO policy_history(device_id,policy_version,vlan_id) VALUES (?1,?2,?3)",
@@ -166,6 +174,16 @@ impl Store {
         )
     }
 
+    /// Read an optional per-NAS VLAN override for one active device using a local token.
+    pub fn nas_policy_for_device(
+        &self,
+        token: &[u8; 32],
+        nas_id: &str,
+        device: &str,
+    ) -> Result<Option<PolicySnapshot>, PolicyError> {
+        self.nas_policy_for_device_as(crate::OperatorAuth::Token(token), nas_id, device)
+    }
+
     /// Read an optional per-NAS VLAN override for one active device.
     pub fn nas_policy_for_device_as(
         &self,
@@ -177,11 +195,7 @@ impl Store {
         if crate::operators::resolve_operator(&tx, auth)?.is_none() {
             return Err(PolicyError::Forbidden);
         }
-        if nas_id.is_empty()
-            || nas_id.chars().any(char::is_control)
-            || device.is_empty()
-            || device.chars().any(char::is_control)
-        {
+        if !valid_nas_id(nas_id) || device.is_empty() || device.chars().any(char::is_control) {
             return Err(PolicyError::Invalid);
         }
         let policy = tx
@@ -201,9 +215,28 @@ impl Store {
         Ok(policy)
     }
 
+    /// Create or update an audited per-NAS VLAN override using a local token.
+    pub fn set_nas_policy(
+        &mut self,
+        token: &[u8; 32],
+        nas_id: &str,
+        device: &str,
+        expected_version: i64,
+        vlan: u16,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        self.set_nas_policy_as(
+            crate::OperatorAuth::Token(token),
+            nas_id,
+            device,
+            expected_version,
+            vlan,
+        )
+    }
+
     /// Create or update an audited per-NAS VLAN override for an active device.
-    /// Pass `expected_version = 0` to create the initial override, or the
-    /// current override version to advance it atomically.
+    /// Pass `expected_version = 0` to create an override when none is active
+    /// (monotonically advancing past any prior cleared override history), or
+    /// the current override version to advance it atomically.
     pub fn set_nas_policy_as(
         &mut self,
         auth: crate::OperatorAuth<'_>,
@@ -217,11 +250,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actor = operator_with_capability(&tx, auth, OperatorCapability::ChangePolicy)?
             .ok_or(PolicyError::Forbidden)?;
-        if nas_id.is_empty()
-            || nas_id.len() > 64
-            || !nas_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        if !valid_nas_id(nas_id)
             || device.is_empty()
             || device.chars().any(char::is_control)
             || !(1..=4094).contains(&vlan)
@@ -245,10 +274,7 @@ impl Store {
         if !nas_exists || !device_active {
             return Err(PolicyError::Conflict);
         }
-        let version = expected_version
-            .checked_add(1)
-            .ok_or(PolicyError::Conflict)?;
-        if expected_version == 0 {
+        let version = if expected_version == 0 {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM nas_device_policies WHERE nas_id=?1 AND device_id=?2)",
                 params![nas_id, device],
@@ -257,21 +283,33 @@ impl Store {
             if exists {
                 return Err(PolicyError::Conflict);
             }
+            let max_history: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(policy_version), 0) FROM nas_policy_history
+                 WHERE nas_id=?1 AND device_id=?2",
+                params![nas_id, device],
+                |r| r.get(0),
+            )?;
+            let next = max_history.checked_add(1).ok_or(PolicyError::Conflict)?;
             tx.execute(
                 "INSERT INTO nas_device_policies(nas_id,device_id,vlan_id,policy_version)
                  VALUES (?1,?2,?3,?4)",
-                params![nas_id, device, vlan, version],
+                params![nas_id, device, vlan, next],
             )?;
+            next
         } else {
+            let next = expected_version
+                .checked_add(1)
+                .ok_or(PolicyError::Conflict)?;
             let changed = tx.execute(
                 "UPDATE nas_device_policies SET vlan_id=?1,policy_version=?2
                  WHERE nas_id=?3 AND device_id=?4 AND policy_version=?5",
-                params![vlan, version, nas_id, device, expected_version],
+                params![vlan, next, nas_id, device, expected_version],
             )?;
             if changed != 1 {
                 return Err(PolicyError::Conflict);
             }
-        }
+            next
+        };
         tx.execute(
             "INSERT INTO nas_policy_history(nas_id,device_id,policy_version,vlan_id)
              VALUES (?1,?2,?3,?4)",
@@ -288,6 +326,68 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(PolicySnapshot { vlan, version })
+    }
+
+    /// Remove an active per-NAS VLAN override using a local token so admission
+    /// on that NAS falls back to the device's global policy.
+    pub fn clear_nas_policy(
+        &mut self,
+        token: &[u8; 32],
+        nas_id: &str,
+        device: &str,
+        expected_version: i64,
+    ) -> Result<(), PolicyError> {
+        self.clear_nas_policy_as(
+            crate::OperatorAuth::Token(token),
+            nas_id,
+            device,
+            expected_version,
+        )
+    }
+
+    /// Remove an active per-NAS VLAN override atomically with optimistic
+    /// version checking and an immutable audit log entry.
+    pub fn clear_nas_policy_as(
+        &mut self,
+        auth: crate::OperatorAuth<'_>,
+        nas_id: &str,
+        device: &str,
+        expected_version: i64,
+    ) -> Result<(), PolicyError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actor = operator_with_capability(&tx, auth, OperatorCapability::ChangePolicy)?
+            .ok_or(PolicyError::Forbidden)?;
+        if !valid_nas_id(nas_id)
+            || device.is_empty()
+            || device.chars().any(char::is_control)
+            || expected_version <= 0
+        {
+            return Err(PolicyError::Invalid);
+        }
+        let changed = tx.execute(
+            "DELETE FROM nas_device_policies
+             WHERE nas_id=?1 AND device_id=?2 AND policy_version=?3",
+            params![nas_id, device, expected_version],
+        )?;
+        if changed != 1 {
+            return Err(PolicyError::Conflict);
+        }
+        let audited = tx.execute(
+            "INSERT INTO audit_logs(actor,action,target_id,reason,created_at)
+             VALUES (?1,'nas_policy_cleared',?2,?3,unixepoch())",
+            params![
+                actor,
+                format!("{nas_id}:{device}"),
+                format!("cleared_version={expected_version}")
+            ],
+        )?;
+        if audited != 1 {
+            return Err(PolicyError::Storage);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn change_policy_as(
