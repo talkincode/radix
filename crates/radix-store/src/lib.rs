@@ -9,7 +9,7 @@ pub use policy::{PolicyAction, PolicyError};
 mod tls_approval;
 pub use tls_approval::{TlsApproval, TlsApprovalError};
 mod diagnostics;
-pub use diagnostics::{AuditError, AuditEvent, AuditFilter};
+pub use diagnostics::{AuditError, AuditEvent, AuditFilter, MAX_AUDIT_SEARCH_OFFSET};
 mod access;
 pub use access::{
     ConsoleAccessEvent, ConsoleAccessFilter, ConsoleAccessSession, ConsoleAccessSummary,

@@ -34,8 +34,8 @@ struct Request {
 
 /// A read-only tool invocation accepted by the MCP adapter.
 pub(crate) enum ToolCall {
-    /// Address filter, result limit, and optional exact NAS ID.
-    AuditSearch(AuditFilter, u16, Option<String>),
+    /// Address filter, result limit, optional exact NAS ID, and offset.
+    AuditSearch(AuditFilter, u16, Option<String>, u32),
     /// Device ID, optional literal NAS ID substring, result limit, and
     /// optional history offset.
     NasPolicyInspect(String, Option<String>, u16, u32),
@@ -61,6 +61,8 @@ struct Query {
     limit: u16,
     #[serde(default)]
     nas_id: Option<String>,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -112,14 +114,22 @@ fn arguments(raw: &[u8], params: &Value) -> Option<ToolCall> {
                 address,
                 limit,
                 nas_id,
+                offset,
             } = call.arguments;
+            let offset = offset.unwrap_or(0);
             if call.name != TOOL
                 || !(1..=100).contains(&limit)
                 || nas_id.as_deref().is_some_and(|nas| !valid_nas_filter(nas))
+                || offset > radix_store::MAX_AUDIT_SEARCH_OFFSET
             {
                 return None;
             }
-            Some(ToolCall::AuditSearch(address.parse().ok()?, limit, nas_id))
+            Some(ToolCall::AuditSearch(
+                address.parse().ok()?,
+                limit,
+                nas_id,
+                offset,
+            ))
         }
         NAS_POLICY_TOOL => {
             let call = serde_json::from_slice::<NasPolicyInvocation>(raw)
@@ -212,10 +222,15 @@ fn dispatch(
             }
             json!({"tools":[{
                 "name":TOOL,
-                "description":"Search redacted authorization history for an IPv4 or IPv6 address or aligned CIDR. Optionally restrict results to one exact NAS ID with nas_id, which separates branches that reuse the same address space. Results cannot establish ownership or live access.",
+                "description":"Search redacted authorization history for an IPv4 or IPv6 address or aligned CIDR. Optionally restrict results to one exact NAS ID with nas_id, which separates branches that reuse the same address space, and skip newer matching traces with offset to reach older history. Results cannot establish ownership or live access.",
                 "inputSchema":{
                     "type":"object", "additionalProperties":false, "required":["address","limit"],
-                    "properties":{"address":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"nas_id":{"type":"string","minLength":1,"maxLength":64}}
+                    "properties":{
+                        "address":{"type":"string"},
+                        "limit":{"type":"integer","minimum":1,"maximum":100},
+                        "nas_id":{"type":"string","minLength":1,"maxLength":64},
+                        "offset":{"type":"integer","minimum":0,"maximum":1000000}
+                    }
                 },
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },{
@@ -325,6 +340,12 @@ mod tests {
             r#"{"address":"::1","limit":1,"nas_id":""}"#,
             r#"{"address":"::1","limit":1,"nas_id":"bad nas"}"#,
             r#"{"address":"::1","limit":1,"nas":"lab"}"#,
+            r#"{"address":"::1","limit":1,"offset":-1}"#,
+            r#"{"address":"::1","limit":1,"offset":"1"}"#,
+            r#"{"address":"::1","limit":1,"offset":1.5}"#,
+            r#"{"address":"::1","limit":1,"offset":1000001}"#,
+            r#"{"address":"::1","limit":1,"offset":0,"offset":1}"#,
+            r#"{"address":"::1","limit":1,"history_offset":1}"#,
             r#"["::1",1]"#,
         ] {
             let raw = format!(

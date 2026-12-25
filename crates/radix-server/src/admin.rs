@@ -2,7 +2,10 @@
 #[path = "admin_tls.rs"]
 pub(crate) mod tls;
 use crate::config::hex32;
-use radix_store::{AuditError, AuditFilter, EnrollmentError, RevocationReason, RevokeError, Store};
+use radix_store::{
+    AuditError, AuditFilter, EnrollmentError, MAX_AUDIT_SEARCH_OFFSET, RevocationReason,
+    RevokeError, Store,
+};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -13,7 +16,8 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const MCP: &str = "mcp-stdio --database PATH --token-file PATH";
-pub const AUDIT: &str = "audit-search --database PATH --address IP_OR_PREFIX --limit N [--nas ID]";
+pub const AUDIT: &str =
+    "audit-search --database PATH --address IP_OR_PREFIX --limit N [--nas ID] [--offset N]";
 pub const INVITE: &str = "invite-device --database PATH --device ID --csr-sha256 HEX --ttl-secs SECONDS [--allow-expired]";
 pub const REVOKE: &str =
     "revoke-device --database PATH --device ID --reason lost|compromised|retired";
@@ -102,9 +106,15 @@ pub fn mcp(args: &[OsString]) -> ExitCode {
     let search = |call| {
         let store = Store::open_readonly(Path::new(path)).ok()?;
         match call {
-            crate::operations::ToolCall::AuditSearch(filter, limit, nas_id) => {
+            crate::operations::ToolCall::AuditSearch(filter, limit, nas_id, offset) => {
                 let events = store
-                    .viewer_audit_search_for_nas(&token, filter, nas_id.as_deref(), limit)
+                    .viewer_audit_search_for_nas_page(
+                        &token,
+                        filter,
+                        nas_id.as_deref(),
+                        limit,
+                        offset,
+                    )
                     .ok()?;
                 Some(crate::management::project(events, false))
             }
@@ -186,21 +196,37 @@ pub fn audit(args: &[OsString]) -> ExitCode {
         eprintln!("Usage: {AUDIT}");
         ExitCode::from(2)
     };
-    let (database, path, address, input, count, n, nas_id) = match args {
-        [database, path, address, input, count, n] => {
-            (database, path, address, input, count, n, None)
-        }
-        [database, path, address, input, count, n, nas_flag, nas_val] if nas_flag == "--nas" => {
-            let Some(nas) = nas_val.to_str() else {
-                return usage();
-            };
-            (database, path, address, input, count, n, Some(nas))
-        }
-        _ => return usage(),
-    };
-    if database != "--database" || path.is_empty() || address != "--address" || count != "--limit" {
+    let Ok(pairs) = crate::local_admin::parse_pair_args(
+        args,
+        &["--database", "--address", "--limit", "--nas", "--offset"],
+    ) else {
         return usage();
-    }
+    };
+    let (Some(path), Some(input), Some(n)) = (
+        crate::local_admin::get(&pairs, "--database").filter(|p| !p.is_empty()),
+        crate::local_admin::get(&pairs, "--address"),
+        crate::local_admin::get(&pairs, "--limit"),
+    ) else {
+        return usage();
+    };
+    let nas_id = match crate::local_admin::get(&pairs, "--nas") {
+        Some(value) => match value.to_str() {
+            Some(nas) => Some(nas),
+            None => return usage(),
+        },
+        None => None,
+    };
+    let offset = match crate::local_admin::get(&pairs, "--offset") {
+        Some(value) => match value
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|o| *o <= MAX_AUDIT_SEARCH_OFFSET)
+        {
+            Some(offset) => offset,
+            None => return usage(),
+        },
+        None => 0,
+    };
     let Some(filter) = input.to_str().and_then(|s| s.parse::<AuditFilter>().ok()) else {
         return usage();
     };
@@ -208,13 +234,19 @@ pub fn audit(args: &[OsString]) -> ExitCode {
         return usage();
     };
     let result = operator_token().and_then(|token| {
-        crate::management::search_with_nas(Path::new(path), &token, filter, nas_id, limit).map_err(
-            |err| match err {
-                AuditError::Forbidden => "permission denied",
-                AuditError::Invalid => "invalid search",
-                AuditError::Storage => "current database unavailable",
-            },
+        crate::management::search_with_nas_page(
+            Path::new(path),
+            &token,
+            filter,
+            nas_id,
+            limit,
+            offset,
         )
+        .map_err(|err| match err {
+            AuditError::Forbidden => "permission denied",
+            AuditError::Invalid => "invalid search",
+            AuditError::Storage => "current database unavailable",
+        })
     });
     match result {
         Ok(value) => {

@@ -396,6 +396,102 @@ def exercise(binary, root, ips, *, resolve=None):
     print("Management search, role checks, policy retry, rollback and revocation passed", ips)
 
 
+def audit_search_paging(binary, root, ips):
+    """CLI --offset and HTTPS /v1/audit/search offset paging with optional exact NAS scope."""
+    fixtures(root)
+    m1.build_peer(root)
+    test = Management(binary, root, ips)
+    with lab.server(test.driver, root, ips, fragment_size=300) as db:
+        m3.enroll(root, db)
+    ip = ips[0]
+    family = 6 if ip == lab.V6 else 4
+    expected_all, expected_b = [], []
+    with closing(sqlite3.connect(test.path)) as db, db:
+        db.execute("INSERT INTO nas_devices(id, enabled) VALUES ('branch-b', 1)")
+        cert_id = db.execute(
+            "SELECT id FROM certificates WHERE device_id=? LIMIT 1", (m3.DEVICE,)
+        ).fetchone()[0]
+        for idx in range(1, 108):
+            nas = "lab" if idx % 2 == 1 else "branch-b"
+            vlan = 110 if nas == "lab" else 210
+            trace_id = db.execute(
+                """INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,framed_count,
+                       tls_version,tls_group,mode,transport)
+                   VALUES (?,?,77,'accept',1,0,'TLS1.3','X25519','preferred','udp')""",
+                (nas, family),
+            ).lastrowid
+            grant = f"grant-page-{idx}"
+            db.execute(
+                """INSERT INTO grants(id,nas_id,cert_id,trace_id,policy_version,vlan_id,issued_at)
+                   VALUES (?,?,?,?,1,?,unixepoch())""",
+                (grant, nas, cert_id, str(trace_id), vlan),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,4,?,32,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv4Address(m2.V4_HOST).packed),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,6,?,128,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv6Address(m2.FIRST).packed),
+            )
+            expected_all.append(trace_id)
+            if nas == "branch-b":
+                expected_b.append(trace_id)
+    expected_all.reverse()
+    expected_b.reverse()
+
+    with test.service() as db:
+        before = snapshot(db)
+        for address in (m2.V4_HOST, m2.FIRST):
+            p1 = test.post(ip, SEARCH, dict(address=address, limit=100, offset=0), token=m3.VIEWER)
+            p2 = test.post(ip, SEARCH, dict(address=address, limit=100, offset=100), token=m3.VIEWER)
+            empty = test.post(ip, SEARCH, dict(address=address, limit=10, offset=107), token=m3.VIEWER)
+            assert [r["trace_id"] for r in p1 + p2] == expected_all
+            assert empty == []
+            assert test.post(ip, SEARCH, dict(address=address, limit=100), token=m3.ADMIN) == p1
+
+            sb1 = test.post(ip, SEARCH, dict(address=address, limit=30, nas_id="branch-b", offset=0), token=m3.VIEWER)
+            sb2 = test.post(ip, SEARCH, dict(address=address, limit=30, nas_id="branch-b", offset=30), token=m3.VIEWER)
+            assert len(sb1) == 30 and len(sb2) == len(expected_b) - 30
+            assert [r["trace_id"] for r in sb1 + sb2] == expected_b
+            assert all(r["nas_id"] == "branch-b" and r["vlan"] == 210 for r in sb1 + sb2)
+
+            # Invalid offsets fail with HTTP 400 and roles stay enforced.
+            for bad in (-1, 1000001, "10", 1.5):
+                test.post(ip, SEARCH, dict(address=address, limit=10, offset=bad), expected=400)
+            test.post(ip, SEARCH, b'{"address":"::1","limit":10,"offset":0,"offset":1}', expected=400)
+            test.post(ip, SEARCH, dict(address=address, limit=10, offset=100), token=test.unknown, expected=403)
+            test.post(ip, SEARCH, dict(address=address, limit=10, offset=100), token=m3.DISABLED, expected=403)
+
+            cli_p2 = subprocess.run(
+                [binary, "audit-search", "--database", test.path, "--address", address,
+                 "--limit", "100", "--offset", "100"],
+                input=m3.VIEWER.hex().encode() + b"\n", capture_output=True, timeout=5)
+            assert cli_p2.returncode == 0, cli_p2.stderr
+            assert json.loads(cli_p2.stdout) == p2
+
+            cli_sb2 = subprocess.run(
+                [binary, "audit-search", "--database", test.path, "--address", address,
+                 "--offset", "30", "--limit", "30", "--nas", "branch-b"],
+                input=m3.ADMIN.hex().encode() + b"\n", capture_output=True, timeout=5)
+            assert cli_sb2.returncode == 0, cli_sb2.stderr
+            assert json.loads(cli_sb2.stdout) == sb2
+
+            for bad_args in (
+                ["--offset", "-1"],
+                ["--offset", "1000001"],
+                ["--offset", "abc"],
+                ["--offset", "0", "--offset", "1"],
+            ):
+                bad_cli = subprocess.run(
+                    [binary, "audit-search", "--database", test.path, "--address", address,
+                     "--limit", "10", *bad_args],
+                    input=m3.VIEWER.hex().encode() + b"\n", capture_output=True, timeout=5)
+                assert bad_cli.returncode == 2, (bad_args, bad_cli.returncode, bad_cli.stderr)
+        assert snapshot(db) == before
+    print("Audit search offset paging across CLI and HTTPS passed", ips)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -413,3 +509,5 @@ if __name__ == "__main__":
     for stack in m1.STACKS:
         with tempfile.TemporaryDirectory() as directory:
             exercise(args.binary.resolve(), Path(directory), stack)
+        with tempfile.TemporaryDirectory() as directory:
+            audit_search_paging(args.binary.resolve(), Path(directory), stack)
