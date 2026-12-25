@@ -2078,3 +2078,136 @@ fn v17_nas_policy_rollback_records_fresh_revisions_and_rolls_back_on_audit_failu
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+#[test]
+fn audit_search_pages_with_and_without_nas_scope() -> rusqlite::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::temp_dir().join(format!("radix-audit-paging-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut store = Store::open(&path)?;
+    let admin = [0x61; 32];
+    let viewer = [0x62; 32];
+    let unknown = [0x63; 32];
+    store.0.execute(
+        "INSERT INTO local_operators VALUES ('adm',?1,'admin',1),('vw',?2,'viewer',1)",
+        params![&Sha256::digest(admin)[..], &Sha256::digest(viewer)[..]],
+    )?;
+    store.configure(&[
+        Nas {
+            id: "branch-a".to_owned(),
+            enabled: true,
+            endpoints: vec!["127.0.0.2".parse().unwrap()],
+        },
+        Nas {
+            id: "branch-b".to_owned(),
+            enabled: true,
+            endpoints: vec!["::1".parse().unwrap()],
+        },
+    ])?;
+    store.0.execute_batch(
+        "INSERT INTO users VALUES ('u1','alice','active');
+         INSERT INTO devices VALUES ('d1','u1','active');
+         INSERT INTO certificates VALUES ('c1','ca',x'01','u1','d1',0,unixepoch()+3600);
+         INSERT INTO certificate_fingerprints VALUES ('c1',zeroblob(32));
+         INSERT INTO device_policies VALUES ('d1',20,1);",
+    )?;
+    // Insert 110 matching traces alternating between branch-a (55) and branch-b (55)
+    // sharing overlapping IPv4 192.168.10.5 and IPv6 2001:db8:10::5.
+    let mut expected_all = Vec::new();
+    let mut expected_a = Vec::new();
+    for i in 1..=110_i64 {
+        let nas = if i % 2 == 1 { "branch-a" } else { "branch-b" };
+        let vlan = if nas == "branch-a" { 120_i64 } else { 220_i64 };
+        let trace_id = i;
+        let grant = format!("g-{i}");
+        store.0.execute(
+            "INSERT INTO auth_traces(id,created_at,nas_id,family,identifier,decision,eap,framed_count,tls_version,tls_group,mode,transport)
+             VALUES (?1,?2,?3,4,1,'accept',1,0,'TLS1.3','X25519','preferred','udp')",
+            rusqlite::params![trace_id, 1000 + i, nas],
+        )?;
+        store.0.execute(
+            "INSERT INTO grants(id,nas_id,cert_id,trace_id,policy_version,vlan_id,issued_at)
+             VALUES (?1,?2,'c1',?3,1,?4,1000)",
+            rusqlite::params![grant, nas, trace_id.to_string(), vlan],
+        )?;
+        store.0.execute(
+            "INSERT INTO session_addresses VALUES (?1,4,x'c0a80a05',32,'acct',100,100,NULL)",
+            rusqlite::params![grant],
+        )?;
+        store.0.execute(
+            "INSERT INTO session_addresses VALUES (?1,6,x'20010db8001000000000000000000005',128,'acct',100,100,NULL)",
+            rusqlite::params![grant],
+        )?;
+        expected_all.push(trace_id);
+        if nas == "branch-a" {
+            expected_a.push(trace_id);
+        }
+    }
+    expected_all.reverse();
+    expected_a.reverse();
+
+    for cidr in ["192.168.10.0/24", "2001:db8:10::/64"] {
+        let filter: AuditFilter = cidr.parse().unwrap();
+        let page1 = store
+            .audit_search_for_nas_page(&admin, filter, None, 100, 0)
+            .unwrap();
+        let page2 = store
+            .audit_search_for_nas_page(&viewer, filter, None, 100, 100)
+            .unwrap();
+        let past_end = store
+            .viewer_audit_search_for_nas_page(&viewer, filter, None, 10, 110)
+            .unwrap();
+        let got: Vec<i64> = page1.into_iter().chain(page2).map(|e| e.trace_id).collect();
+        assert_eq!(got, expected_all);
+        assert!(past_end.is_empty());
+
+        let scoped_p1 = store
+            .viewer_audit_search_for_nas_page(&viewer, filter, Some("branch-a"), 30, 0)
+            .unwrap();
+        let scoped_p2 = store
+            .viewer_audit_search_for_nas_page(&viewer, filter, Some("branch-a"), 30, 30)
+            .unwrap();
+        assert_eq!(scoped_p1.len(), 30);
+        assert_eq!(scoped_p2.len(), 25);
+        let got_a: Vec<i64> = scoped_p1
+            .iter()
+            .chain(scoped_p2.iter())
+            .map(|e| e.trace_id)
+            .collect();
+        assert_eq!(got_a, expected_a);
+        assert!(
+            scoped_p1
+                .iter()
+                .chain(scoped_p2.iter())
+                .all(|e| e.nas_id == "branch-a" && e.vlan == 120)
+        );
+
+        // Out-of-range offset and unauthorized roles fail cleanly.
+        let too_far = crate::MAX_AUDIT_SEARCH_OFFSET + 1;
+        assert_eq!(
+            store.audit_search_for_nas_page(&admin, filter, None, 10, too_far),
+            Err(AuditError::Invalid)
+        );
+        assert_eq!(
+            store.viewer_audit_search_for_nas_page(&viewer, filter, Some("branch-a"), 10, too_far),
+            Err(AuditError::Invalid)
+        );
+        assert_eq!(
+            store.viewer_audit_search_for_nas_page(&admin, filter, None, 10, 0),
+            Err(AuditError::Forbidden)
+        );
+        assert_eq!(
+            store.audit_search_for_nas_page(&unknown, filter, None, 10, 0),
+            Err(AuditError::Forbidden)
+        );
+        assert_eq!(
+            store.viewer_audit_search_for_nas_page(&viewer, filter, Some("bad nas"), 10, 0),
+            Err(AuditError::Invalid)
+        );
+    }
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}

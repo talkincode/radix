@@ -641,6 +641,110 @@ def nas_scoped_audit(binary, root, ips):
     print("Read-only MCP NAS-scoped audit search, validation and roles passed", ips)
 
 
+def audit_search_paging(binary, root, ips):
+    """Read-only MCP audit_search offset paging beyond 100 matching traces with optional NAS scope."""
+    management.fixtures(root)
+    m1.build_peer(root)
+    test = management.Management(binary, root, ips)
+    with lab.server(test.driver, root, ips, fragment_size=300) as db:
+        m3.enroll(root, db)
+    path = test.path
+    family = 6 if ips[0] == lab.V6 else 4
+    expected_all, expected_b = [], []
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO nas_devices(id, enabled) VALUES ('branch-b', 1)")
+        cert_id = db.execute(
+            "SELECT id FROM certificates WHERE device_id=? LIMIT 1", (m3.DEVICE,)
+        ).fetchone()[0]
+        for idx in range(1, 108):
+            nas = "lab" if idx % 2 == 1 else "branch-b"
+            vlan = 115 if nas == "lab" else 215
+            trace_id = db.execute(
+                """INSERT INTO auth_traces(nas_id,family,identifier,decision,eap,framed_count,
+                       tls_version,tls_group,mode,transport)
+                   VALUES (?,?,78,'accept',1,0,'TLS1.3','X25519','preferred','udp')""",
+                (nas, family),
+            ).lastrowid
+            grant = f"grant-mcp-page-{idx}"
+            db.execute(
+                """INSERT INTO grants(id,nas_id,cert_id,trace_id,policy_version,vlan_id,issued_at)
+                   VALUES (?,?,?,?,1,?,unixepoch())""",
+                (grant, nas, cert_id, str(trace_id), vlan),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,4,?,32,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv4Address(m2.V4_HOST).packed),
+            )
+            db.execute(
+                "INSERT INTO session_addresses VALUES (?,6,?,128,'acct',100,100,NULL)",
+                (grant, ipaddress.IPv6Address(m2.FIRST).packed),
+            )
+            expected_all.append(trace_id)
+            if nas == "branch-b":
+                expected_b.append(trace_id)
+    expected_all.reverse()
+    expected_b.reverse()
+    before = stored(path)
+
+    def paged(reader, address, *, limit=100, offset=None, nas_id=None, denied=False):
+        args = dict(address=address, limit=limit)
+        if offset is not None:
+            args["offset"] = offset
+        if nas_id is not None:
+            args["nas_id"] = nas_id
+        result = reader.request("tools/call", dict(name="audit_search", arguments=args))
+        assert set(result) == {"content", "isError"} and result["isError"] is denied, result
+        item, = result["content"]
+        if denied:
+            assert "trace_id" not in json.dumps(result)
+            return item["text"]
+        rows = json.loads(item["text"])
+        assert all("nas_id" not in row for row in rows), rows
+        return rows
+
+    with session(test) as reader:
+        tool = reader.request("tools/list", {})["tools"][0]
+        assert tool["name"] == "audit_search"
+        assert tool["inputSchema"]["properties"]["offset"] == {
+            "type": "integer", "minimum": 0, "maximum": 1000000}
+        assert set(tool["inputSchema"]["required"]) == {"address", "limit"}
+        for address in (m2.V4_HOST, m2.FIRST):
+            p1 = paged(reader, address, limit=100, offset=0)
+            p2 = paged(reader, address, limit=100, offset=100)
+            assert p1 == paged(reader, address, limit=100)
+            assert [r["trace_id"] for r in p1 + p2] == expected_all
+            assert paged(reader, address, limit=10, offset=107) == []
+            sb1 = paged(reader, address, limit=30, offset=0, nas_id="branch-b")
+            sb2 = paged(reader, address, limit=30, offset=30, nas_id="branch-b")
+            assert len(sb1) == 30 and len(sb2) == len(expected_b) - 30
+            assert [r["trace_id"] for r in sb1 + sb2] == expected_b
+            cli = subprocess.run(
+                [binary, "audit-search", "--database", path, "--address", address,
+                 "--limit", "30", "--offset", "30", "--nas", "branch-b"],
+                input=m3.VIEWER.hex().encode() + b"\n", capture_output=True, timeout=5)
+            assert cli.returncode == 0, cli.stderr
+            assert [r["trace_id"] for r in json.loads(cli.stdout)] == [r["trace_id"] for r in sb2]
+        for arguments in (
+            '{"address":"192.0.2.10","limit":10,"offset":-1}',
+            '{"address":"192.0.2.10","limit":10,"offset":1000001}',
+            '{"address":"192.0.2.10","limit":10,"offset":"10"}',
+            '{"address":"192.0.2.10","limit":10,"offset":1.5}',
+            '{"address":"192.0.2.10","limit":10,"offset":0,"offset":1}',
+            '{"address":"192.0.2.10","limit":10,"history_offset":1}',
+        ):
+            reply = reader.raw_call(arguments, name="audit_search")
+            assert reply.get("error", {}).get("code") == -32602, (arguments, reply)
+    for token in (m3.ADMIN, secrets.token_bytes(32)):
+        with session(test, token) as other:
+            paged(other, m2.V4_HOST, limit=10, offset=100, denied=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE local_operators SET enabled=0 WHERE role='viewer'")
+    with session(test) as reader:
+        paged(reader, m2.V4_HOST, limit=10, offset=100, denied=True)
+    assert stored(path) == before
+    print("Read-only MCP audit_search offset paging, validation and roles passed", ips)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -656,4 +760,6 @@ if __name__ == "__main__":
             nas_policy_inspection(args.binary.resolve(), Path(directory), stack)
         with tempfile.TemporaryDirectory() as directory:
             nas_scoped_audit(args.binary.resolve(), Path(directory), stack)
+        with tempfile.TemporaryDirectory() as directory:
+            audit_search_paging(args.binary.resolve(), Path(directory), stack)
     print("NAS enforcement and endpoint access remain unknown")

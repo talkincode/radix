@@ -16,6 +16,9 @@ impl From<rusqlite::Error> for AuditError {
     }
 }
 
+/// Maximum offset accepted when paging audit searches.
+pub const MAX_AUDIT_SEARCH_OFFSET: u32 = 1_000_000;
+
 /// A host or an aligned CIDR network in exactly one address family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuditFilter {
@@ -132,12 +135,31 @@ impl Store {
         nas_id: Option<&str>,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
+        self.audit_search_for_nas_page(token, filter, nas_id, limit, 0)
+    }
+
+    /// Page redacted acceptance history optionally scoped to one exact NAS ID,
+    /// skipping `offset` newest matching traces so older history is reachable.
+    pub fn audit_search_for_nas_page(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        nas_id: Option<&str>,
+        limit: u16,
+        offset: u32,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        if offset > MAX_AUDIT_SEARCH_OFFSET {
+            return Err(AuditError::Invalid);
+        }
         valid_nas_scope(nas_id)?;
         self.search_as(
             OperatorAuth::Token(token),
             filter,
             nas_id,
-            ConsolePage::first(limit),
+            ConsolePage {
+                limit,
+                offset: u64::from(offset),
+            },
             true,
         )
         .map(|page| page.data)
@@ -176,12 +198,31 @@ impl Store {
         nas_id: Option<&str>,
         limit: u16,
     ) -> Result<Vec<AuditEvent>, AuditError> {
+        self.viewer_audit_search_for_nas_page(token, filter, nas_id, limit, 0)
+    }
+
+    /// Page read-only integration (MCP) audit search results, optionally scoped
+    /// to one exact NAS ID. Administrator credentials are refused.
+    pub fn viewer_audit_search_for_nas_page(
+        &self,
+        token: &[u8; 32],
+        filter: AuditFilter,
+        nas_id: Option<&str>,
+        limit: u16,
+        offset: u32,
+    ) -> Result<Vec<AuditEvent>, AuditError> {
+        if offset > MAX_AUDIT_SEARCH_OFFSET {
+            return Err(AuditError::Invalid);
+        }
         valid_nas_scope(nas_id)?;
         self.search_as(
             OperatorAuth::Token(token),
             filter,
             nas_id,
-            ConsolePage::first(limit),
+            ConsolePage {
+                limit,
+                offset: u64::from(offset),
+            },
             false,
         )
         .map(|page| page.data)

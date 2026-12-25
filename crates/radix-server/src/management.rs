@@ -7,15 +7,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn search_with_nas(
+pub(crate) fn search_with_nas_page(
     database: &Path,
     token: &[u8; 32],
     address: AuditFilter,
     nas_id: Option<&str>,
     limit: u16,
+    offset: u32,
 ) -> Result<Value, AuditError> {
     let store = Store::open_readonly(database)?;
-    let events = store.audit_search_for_nas(token, address, nas_id, limit)?;
+    let events = store.audit_search_for_nas_page(token, address, nas_id, limit, offset)?;
     Ok(project(events, true))
 }
 
@@ -48,6 +49,8 @@ struct Search {
     limit: u16,
     #[serde(default)]
     nas_id: Option<String>,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -135,12 +138,13 @@ pub(crate) fn audit(database: &Path, token: &[u8; 32], body: &[u8]) -> Response 
     let Ok(filter) = query.address.parse() else {
         return Response::Malformed;
     };
-    match search_with_nas(
+    match search_with_nas_page(
         database,
         token,
         filter,
         query.nas_id.as_deref(),
         query.limit,
+        query.offset.unwrap_or(0),
     ) {
         Ok(rows) => Response::Json(rows),
         Err(AuditError::Forbidden) => Response::Denied,
