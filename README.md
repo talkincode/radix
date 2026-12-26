@@ -80,6 +80,8 @@ The self-check runs offline after the build. To start a loopback server or test 
 
 English is the authoritative documentation language. The [Chinese guides](README.zh-CN.md) cover setup and deployment.
 
+Before committing, install Python 3 and Gitleaks and run `python3 scripts/check_public.py install` once per clone. Follow the [local publication checks](CONTRIBUTING.md#local-publication-checks).
+
 ## Protocols and RouterOS manuals
 
 These references cover current and planned features. Check the [acceptance matrix](docs/roadmap.md#acceptance-matrix) for implementation and hardware test results.

@@ -84,6 +84,7 @@ Each row defines the required behavior. A gap leaves all applicable checks outst
 
 | Capability | Stage | Risk | Permissions | Writes | Successful E2E | Failure path | Roles | Recovery or rollback | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Public repository sanitization | Developer tooling | High | No | Clone configuration | Install hooks, commit synthetic examples and push to a local bare repository | Block sensitive staged data, messages, historical content, unreviewed assets and missing Gitleaks | N/A, local Git | Preserve existing hooks and refs on failure, sanitize and retry | [Offline Git tests](../tests/public_sanitization.py), [publication rules](../AGENTS.md#mandatory-pre-commit-sanitization) |
 | Version and offline check | M0 | Low | No | No | Report version and pass self-check | Invalid flags never start listeners | N/A | Read only | [CLI](../crates/radix-server/tests/cli.rs) |
 | Configuration and NAS snapshot | M0.1, M0.6 | High | Yes | Yes | Start and stop on signal | Port conflict or ambiguous source | Registered, disabled, unknown | Free port and restart | [UDP process](../tests/m0.py), [TCP conflict](../tests/radsec.py), [CLI](../crates/radix-server/tests/cli.rs) |
 | UDP and integrity | M0.2–M0.4 | High | Yes | Yes | Signed rejection and accounting acknowledgment on each stack | Drop bad signatures, wrong ports and malformed attributes | Valid vs invalid sender | Replay response and distinguish fresh requests with reused IDs | [Process and radclient](../tests/m0.py), partial A02, A08 |

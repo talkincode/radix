@@ -6,6 +6,16 @@ The core defines the public API. Document compatibility changes so downstream us
 
 Do not depend on GitHub Actions workflows for development, verification, synchronization, or release readiness. Run builds, test suites, container builds, and acceptance checks locally (using local Linux containers or toolchains when host OS differences apply), and treat GitHub Actions as optional mirror CI rather than a merge or verification blocker.
 
+## Mandatory pre-commit sanitization
+
+This repository is public. Install the [local publication checks](CONTRIBUTING.md#local-publication-checks) in every clone before committing. Run `python3 scripts/check_public.py install` at the repository root and verify `git config --get core.hooksPath` returns `.githooks`. Keep the hooks active for commits, merges, patch application and pushes. Never bypass a check or depend on remote scanning.
+
+1. Before each commit, inspect `git status --short`, `git diff --cached --stat` and `git diff --cached` locally, including names, new files, deletions and generated content. Check the author and committer identities, commit message, branch and tag names. Apply the same review to PRs, issues, release notes and attachments before publishing.
+2. Remove passwords, RADIUS shared secrets, tokens, keys, certificates, authorization headers, cookies, enrollment links, database files, configuration exports, captures and raw logs. Keep customer data, private implementation details, internal links, SSH aliases, personal paths and real contact information out of public material. Review screenshots and metadata privately.
+3. Replace real IP and MAC addresses, hostnames, serials, identities, port names, session and trace identifiers and site topology with documented examples or run-scoped aliases. Use documentation prefixes and reserved example domains. Keep mappings private. Preserve observed outcomes and gaps under the [hardware evidence rules](docs/a08-evidence-template.md).
+4. Run `python3 scripts/check_public.py staged` on the final index. The hooks repeat the check, inspect the message and check outgoing revisions. Stop on a finding, missing dependency or scan error. Sanitize, stage again and repeat the review. Constrain any reviewed fixture exception to its specific purpose and test it. Never suppress a complete directory or print matched content.
+5. For material already published, follow [private reporting](SECURITY.md#report-privately). Arrange revocation or rotation of exposed credentials. A later deletion leaves prior versions accessible. Obtain explicit authorization before rewriting shared history.
+
 ## Language
 
 English is authoritative for specifications, architecture, roadmaps, acceptance evidence and developer guidance. Write code comments, API documentation, CLI output, logs, error messages, commits, issues and pull requests in English. Default future management interfaces to English and keep display strings localizable.

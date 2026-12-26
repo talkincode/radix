@@ -4,9 +4,9 @@
 
 ## Test Configuration (Sanitized)
 
-- **Server:** `radix-server` listening strictly on `[fd00:250:2::2]:2083` (`auth_bind = []`, `acct_bind = []`), `post_quantum = "preferred"`, pinned client certificate fingerprint, ECDSA P-256 CA/server/client certificates valid `2026-12-01` to `2027-12-31` (covering both the Linux host clock and the RB4011 clock).
-- **Server SAN:** `IP:fd00:250:2::2`, `DNS:radix-radsec.pilot`.
-- **RB4011 `/radius`:** `service=dot1x`, `protocol=radsec`, `authentication-port=2083`, `accounting-port=2083`, `address=fd00:250:2::2`, `src-address=fd00:250:2::1`, `certificate=radix-radsec-client`, `secret=radsec`.
+- **Server:** `radix-server` listening strictly on the server's IPv6 address at TCP port `2083` (`auth_bind = []`, `acct_bind = []`), `post_quantum = "preferred"`, pinned client certificate fingerprint, ECDSA P-256 CA/server/client certificates valid `2026-12-01` to `2027-12-31` (covering both the Linux host clock and the RB4011 clock).
+- **Server SAN:** The certificate included the server's IPv6 address and its pilot DNS name. This record omits both values.
+- **RB4011 `/radius`:** `service=dot1x`, `protocol=radsec`, `authentication-port=2083`, `accounting-port=2083`. The NAS used a client certificate. The source was the NAS IPv6 address and the destination was the server IPv6 address.
 
 ## Observed Wire Behavior
 

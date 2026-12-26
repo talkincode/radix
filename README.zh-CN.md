@@ -74,6 +74,8 @@ cargo run --locked --bin radix-server -- --self-check
 - [M6 可选运维接口](docs/m6.md)
 - [参与贡献](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
+提交前请安装 Python 3 和 Gitleaks，在每个新克隆的仓库根目录执行一次 `python3 scripts/check_public.py install`，并按[本地脱敏检查说明](CONTRIBUTING.md#local-publication-checks)复核待提交的内容。
+
 ## 协议规范与 RouterOS 手册
 
 以下资料涵盖已实现和规划中的功能。实现进度和实机验证结果请查阅[验收矩阵](docs/roadmap.md#acceptance-matrix)。
