@@ -72,6 +72,8 @@ Edit the file and restart to change the snapshot. The server binds every listene
 
 ## Optional RadSec transport
 
+RouterOS 7.25.3 failed the [RadSec trial](field-evidence/a08-a12-ipv6-radsec-routeros-2026-12-22.md). Its ClientHello omitted TLS 1.3 negotiation and TLS 1.2 Extended Master Secret. Keep EMS required. For this wired profile the [IPv6 RADIUS/UDP trial](field-evidence/a08-ipv6-udp-routeros-2026-12-22.md) used `require-message-auth=yes-for-request-resp` and `require_accounting_selectors = true`.
+
 RadSec authenticates the NAS over mutual TLS. Enable `[eap_tls]` separately for device authentication. Add this table to the configuration, adjusting the TCP listeners for the available address families.
 
 ```toml

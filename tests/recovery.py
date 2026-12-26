@@ -335,21 +335,52 @@ def exercise(binary, root):
         with m2.accounting(lab.V6) as send:
             m2.acknowledge(send, m2.request(m2.START, grant, addresses=(m2.FIRST, m2.V4_HOST)))
             m2.acknowledge(send, m2.request(m2.INTERIM, grant, addresses=(m2.ROTATED,)))
+        retired = retire_test_trace(db)
         before = checkpoint(db)
         backup(db, stale)
+        native_stale = root / "before-revocation.db"
+        run_cli(cli, ["backup", "--database", str(live / "test.db"),
+                      "--output", str(native_stale)], m3.ADMIN)
         assert b"permission denied" in m3.revoke(cli, live / "test.db", m3.VIEWER)[1]
         assert checkpoint(db) == before
         m3.revoke(cli, live / "test.db", expected=1)
         assert sorted(db.execute("""SELECT cert_id,reason FROM certificate_revocations
                                    JOIN revocation_outbox USING(cert_id)""")) == [
             ("a", "lost"), ("renewed", "retired")]
-        retired = retire_test_trace(db)
         preserved = bindings(db)
         expected = checkpoint(db)
         backup(db, latest)
         reject_sequence_drift(db, root, target, expected)
         reject_registry_drift(db, root, target, expected)
         reject_schema_drift(db, root, target, expected)
+
+    # Recover the killed server's WAL before taking an independent checkpoint.
+    # Neither pruning nor a new authentication can advance the revision here.
+    native_latest = root / "after-revocation.db"
+    trusted = root / "after-revocation.json"
+    restored = root / "native-boot"
+    restored.mkdir(mode=0o700)
+    with lab.server(driver, live, [lab.V4, lab.V6], fragment_size=300) as db:
+        assert checkpoint(db) == expected
+        for command, output in (("checkpoint", trusted), ("backup", native_latest)):
+            run_cli(cli, [command, "--database", str(live / "test.db"),
+                          "--output", str(output)], m3.ADMIN)
+    destination = restored / "test.db"
+    for source, code in ((native_stale, 1), (native_latest, 0)):
+        run_cli(cli, ["restore-check", "--backup", str(source),
+                      "--checkpoint", str(trusted), "--restore-to", str(destination)],
+                m3.ADMIN, expected=code)
+        assert destination.exists() == (code == 0)
+    for filename in ("server.key", "server.pem", "ca.pem", "peer", "a.pem", "a.key",
+                     "renewed.pem", "renewed.key", "b.pem", "b.key"):
+        shutil.copy(live / filename, restored)
+    with lab.server(driver, restored, [lab.V4, lab.V6], fragment_size=300) as db:
+        assert checkpoint(db) == expected
+        for ip in (lab.V4, lab.V6):
+            for cert in ("a", "renewed"):
+                m1.authenticate(restored, db, ip, "TLS1.3", cert=cert, expected="reject_revoked")
+            m1.authenticate(restored, db, ip, "TLS1.3", cert="b", expected_vlan=20)
+    print("Post-crash checkpoint refused pre-revocation backup and restored A denial and B access")
 
     # Treat the original database as lost. Retain the lab keys and client
     # fixtures separately. Never copy the SQLite files or WAL.

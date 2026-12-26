@@ -72,6 +72,8 @@ target/debug/radix-server tls-approve --config ./radix.toml --expected-version "
 
 ## 可选的 RadSec 传输
 
+RouterOS 7.25.3 未通过 [RadSec 实测](../field-evidence/a08-a12-ipv6-radsec-routeros-2026-12-22.md)。其 ClientHello 未提供 TLS 1.3 协商和 TLS 1.2 扩展主密钥（EMS）。请保留 EMS 强制要求。该有线场景的 [IPv6 RADIUS/UDP 实测](../field-evidence/a08-ipv6-udp-routeros-2026-12-22.md) 使用了 `require-message-auth=yes-for-request-resp` 和 `require_accounting_selectors = true`。
+
 RadSec 通过双向 TLS 认证 NAS。终端认证需单独启用 `[eap_tls]`。在配置中加入下表，按可用地址族调整 TCP 监听地址。
 
 ```toml
